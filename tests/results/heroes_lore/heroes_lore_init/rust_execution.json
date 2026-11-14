@@ -1,7 +1,7 @@
 {
   "game_id": "heroes_lore",
   "scenario_type": "INIT",
-  "scenario_file": "/Users/foolvan/Desktop/Rust_j2me_emulator/tests/scenarios/heroes_lore_init.json",
+  "scenario_file": "tests/scenarios/heroes_lore_init.json",
   "jar_file": "heroes_lore.jar",
   "jar_sha256": "f7348e00fe222af207638880cc4baaa642dd1bb5a25ef9c55acc52b239611b90",
   "resolution": {
@@ -9,8 +9,8 @@
     "height": 320
   },
   "total_ticks_executed": 250,
-  "wall_time_ms": 53.661167000000006,
-  "ticks_per_sec": 4658.862525296924,
+  "wall_time_ms": 45.107875,
+  "ticks_per_sec": 5542.269503939168,
   "instructions_executed": 438153,
   "snapshots": [
     {
@@ -56,20 +56,44 @@
       "input_affected_game_state": false,
       "audio_generated": true,
       "rms_write_read_ok": true,
+      "rms_accessed": true,
+      "rms_records_present": true,
+      "rms_round_trip_verified": true,
       "guest_exception": false,
       "host_crash": false,
       "auto_heal_occurred": false,
       "wall_timeout": false,
       "deadlock_suspected": false
     },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": false,
+      "input_consumption": false,
+      "input_success": false,
+      "gameplay_progress": false,
+      "audio_success": true,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": true
+    },
     "instructions_executed": 438153,
     "fb_publishes_count": 75,
     "fb_changes_count": 37,
     "input_events_count": 0,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [
+      "javax/microedition/rms/RecordStoreNotFoundException"
+    ],
     "auto_healing_events": [],
     "last_uncaught_exception": null,
     "host_crash_error": null,
-    "blocker_summary": []
+    "blocker_summary": [],
+    "last_input_event": null,
+    "last_native_call": "RecordStore.addRecord",
+    "active_displayable_class": "bg",
+    "guest_call_stack": []
   },
   "peak_heap_objects": 1194,
   "final_heap_objects": 1194,

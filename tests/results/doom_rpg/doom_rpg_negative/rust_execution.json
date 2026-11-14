@@ -1,0 +1,137 @@
+{
+  "game_id": "doom_rpg",
+  "scenario_type": "GAMEPLAY",
+  "scenario_file": "tests/scenarios/doom_rpg_negative.json",
+  "jar_file": "doom_rpg.jar",
+  "jar_sha256": "a07ff089ec4b124220a52008ab3adaa205c51f40476c64258d91006604bbc6b3",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "total_ticks_executed": 800,
+  "wall_time_ms": 10.176084,
+  "ticks_per_sec": 78615.70325087725,
+  "instructions_executed": 14452,
+  "snapshots": [
+    {
+      "tick": 120,
+      "png_file": "rust_tick_0120.png",
+      "raw_file": "rust_tick_0120.raw",
+      "raw_sha256": "d5452e900b6bfb7f2f042fd6f9c8e193e990f55074850223c78a274a026023d2",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 2443
+    },
+    {
+      "tick": 220,
+      "png_file": "rust_tick_0220.png",
+      "raw_file": "rust_tick_0220.raw",
+      "raw_sha256": "d5452e900b6bfb7f2f042fd6f9c8e193e990f55074850223c78a274a026023d2",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 2443
+    },
+    {
+      "tick": 350,
+      "png_file": "rust_tick_0350.png",
+      "raw_file": "rust_tick_0350.raw",
+      "raw_sha256": "dcfb38ba8a265754149e17ebafc5ebaeec3a6ec25e857f0dc13d0af8258f493f",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 2070
+    },
+    {
+      "tick": 500,
+      "png_file": "rust_tick_0500.png",
+      "raw_file": "rust_tick_0500.raw",
+      "raw_sha256": "d3a8c923c8e6c2bff78cddcd2fe6edf35ac6e8d8c8586e0186a6a5bf52d9f814",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 860
+    },
+    {
+      "tick": 600,
+      "png_file": "rust_tick_0600.png",
+      "raw_file": "rust_tick_0600.raw",
+      "raw_sha256": "d3a8c923c8e6c2bff78cddcd2fe6edf35ac6e8d8c8586e0186a6a5bf52d9f814",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 860
+    },
+    {
+      "tick": 700,
+      "png_file": "rust_tick_0700.png",
+      "raw_file": "rust_tick_0700.raw",
+      "raw_sha256": "d3a8c923c8e6c2bff78cddcd2fe6edf35ac6e8d8c8586e0186a6a5bf52d9f814",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 860
+    },
+    {
+      "tick": 800,
+      "png_file": "rust_tick_0800.png",
+      "raw_file": "rust_tick_0800.raw",
+      "raw_sha256": "cfd2a70c6a1882eb4605a00b784272f1379d284c26643d95b5290e9aae0c4ae5",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 9514
+    }
+  ],
+  "criteria_report": {
+    "verdict": "Partial",
+    "strict_mode": true,
+    "criteria": {
+      "jar_parsed": true,
+      "midlet_initialized": true,
+      "thread_running": true,
+      "thread_sleeping": true,
+      "thread_terminated": false,
+      "framebuffer_published": true,
+      "framebuffer_changed": true,
+      "input_delivered": false,
+      "input_affected_game_state": false,
+      "audio_generated": false,
+      "rms_write_read_ok": true,
+      "rms_accessed": false,
+      "rms_records_present": false,
+      "rms_round_trip_verified": true,
+      "guest_exception": false,
+      "host_crash": false,
+      "auto_heal_occurred": false,
+      "wall_timeout": false,
+      "deadlock_suspected": false
+    },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": false,
+      "input_consumption": false,
+      "input_success": false,
+      "gameplay_progress": false,
+      "audio_success": false,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": false
+    },
+    "instructions_executed": 14452,
+    "fb_publishes_count": 8,
+    "fb_changes_count": 4,
+    "input_events_count": 0,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [],
+    "auto_healing_events": [],
+    "last_uncaught_exception": null,
+    "host_crash_error": null,
+    "blocker_summary": [],
+    "last_input_event": null,
+    "last_native_call": null,
+    "active_displayable_class": "k",
+    "guest_call_stack": []
+  },
+  "peak_heap_objects": 60,
+  "final_heap_objects": 60,
+  "gc_count": 0,
+  "verdict": "Partial",
+  "passed": false
+}

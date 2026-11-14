@@ -8,8 +8,8 @@
     "height": 320
   },
   "scenario_type": "GAMEPLAY",
-  "description": "Dismiss copyright, select New Game, start Sector 1, step forward (-1), turn right (-4), interact (-5).",
-  "total_ticks": 500,
+  "description": "Dismiss copyright, select New Game, start Sector 1, step forward (-1), turn right (-4), interact (-5) in 3D Raycasting dungeon.",
+  "total_ticks": 800,
   "tick_step_ms": 16.66667,
   "inputs": [
     {
@@ -49,37 +49,97 @@
       "free_key": "Enter"
     },
     {
-      "tick": 260,
-      "key": -1,
-      "action": "press",
-      "free_key": "ArrowUp"
-    },
-    {
-      "tick": 300,
-      "key": -1,
-      "action": "release",
-      "free_key": "ArrowUp"
-    },
-    {
-      "tick": 330,
-      "key": -4,
-      "action": "press",
-      "free_key": "ArrowRight"
-    },
-    {
-      "tick": 360,
-      "key": -4,
-      "action": "release",
-      "free_key": "ArrowRight"
-    },
-    {
-      "tick": 400,
+      "tick": 240,
       "key": -5,
       "action": "press",
       "free_key": "Enter"
     },
     {
-      "tick": 420,
+      "tick": 245,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 300,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 305,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 360,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 365,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 450,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 455,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 550,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 555,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 600,
+      "key": -1,
+      "action": "press",
+      "free_key": "ArrowUp"
+    },
+    {
+      "tick": 640,
+      "key": -1,
+      "action": "release",
+      "free_key": "ArrowUp"
+    },
+    {
+      "tick": 680,
+      "key": -4,
+      "action": "press",
+      "free_key": "ArrowRight"
+    },
+    {
+      "tick": 720,
+      "key": -4,
+      "action": "release",
+      "free_key": "ArrowRight"
+    },
+    {
+      "tick": 760,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 780,
       "key": -5,
       "action": "release",
       "free_key": "Enter"
@@ -89,7 +149,15 @@
     120,
     220,
     350,
-    500
+    500,
+    600,
+    700,
+    800
   ],
-  "expected_behavior": "Dismiss copyright, select New Game, start Sector 1, step forward (-1), turn right (-4), interact (-5)."
+  "expected_checkpoints": [
+    600,
+    700,
+    800
+  ],
+  "expected_behavior": "Dismiss copyright, select New Game, start Sector 1, step forward (-1), turn right (-4), interact (-5) in 3D Raycasting dungeon."
 }

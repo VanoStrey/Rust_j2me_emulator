@@ -1,53 +1,80 @@
 {
   "game_id": "doom_rpg",
   "scenario_type": "GAMEPLAY",
-  "scenario_file": "/Users/foolvan/Desktop/Rust_j2me_emulator/tests/scenarios/doom_rpg_gameplay.json",
+  "scenario_file": "tests/scenarios/doom_rpg_gameplay.json",
   "jar_file": "doom_rpg.jar",
   "jar_sha256": "a07ff089ec4b124220a52008ab3adaa205c51f40476c64258d91006604bbc6b3",
   "resolution": {
     "width": 240,
     "height": 320
   },
-  "total_ticks_executed": 500,
-  "wall_time_ms": 40.265125,
-  "ticks_per_sec": 12417.693972140903,
-  "instructions_executed": 270546,
+  "total_ticks_executed": 800,
+  "wall_time_ms": 406.685792,
+  "ticks_per_sec": 1967.1206020396207,
+  "instructions_executed": 2470119,
   "snapshots": [
     {
       "tick": 120,
       "png_file": "rust_tick_0120.png",
       "raw_file": "rust_tick_0120.raw",
-      "raw_sha256": "e20bc18ebebaa586528805c2383e3c8289cdbfdf29c7c86e5ab05040e788dd39",
-      "width": 240,
-      "height": 320,
+      "raw_sha256": "dcfb38ba8a265754149e17ebafc5ebaeec3a6ec25e857f0dc13d0af8258f493f",
+      "width": 128,
+      "height": 128,
       "non_black_pixels": 2070
     },
     {
       "tick": 220,
       "png_file": "rust_tick_0220.png",
       "raw_file": "rust_tick_0220.raw",
-      "raw_sha256": "85f6150cbf9e10bd00fded09916714297671153061dfabcecacfa2b7586d8501",
-      "width": 240,
-      "height": 320,
+      "raw_sha256": "cfd2a70c6a1882eb4605a00b784272f1379d284c26643d95b5290e9aae0c4ae5",
+      "width": 128,
+      "height": 128,
       "non_black_pixels": 9514
     },
     {
       "tick": 350,
       "png_file": "rust_tick_0350.png",
       "raw_file": "rust_tick_0350.raw",
-      "raw_sha256": "a00ac42493494e232c0baffbe74b4a21292e1102001ecfbeed7c0cdee75f2202",
-      "width": 240,
-      "height": 320,
-      "non_black_pixels": 12130
+      "raw_sha256": "cba8cd62a0bbad477a0e7c889862dd2c22d47d3c5bf1cbb138608a6314a4b76c",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 8180
     },
     {
       "tick": 500,
       "png_file": "rust_tick_0500.png",
       "raw_file": "rust_tick_0500.raw",
-      "raw_sha256": "953a6aa462db897533ca0d9b3b01f8ead3acf96f0acd9637044d63af15f608ee",
-      "width": 240,
-      "height": 320,
-      "non_black_pixels": 12740
+      "raw_sha256": "afb8e46f28d5d53661009a4d78d6a23fa75d73b6dbd6abd73ec16b89ac52dc9b",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 16350
+    },
+    {
+      "tick": 600,
+      "png_file": "rust_tick_0600.png",
+      "raw_file": "rust_tick_0600.raw",
+      "raw_sha256": "4914b2e7dc9b8adb6c2f8276a0df613d9315d9fcc0187fbc02048914900ce1f5",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 16350
+    },
+    {
+      "tick": 700,
+      "png_file": "rust_tick_0700.png",
+      "raw_file": "rust_tick_0700.raw",
+      "raw_sha256": "a98af274e660d3f817f9a8ded233b0f7211447f101dadad99981004df4a2af85",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 16350
+    },
+    {
+      "tick": 800,
+      "png_file": "rust_tick_0800.png",
+      "raw_file": "rust_tick_0800.raw",
+      "raw_sha256": "200279db070c16ed514a850a52b616ddd02053e68dec2be970f2f5df9c83b51e",
+      "width": 128,
+      "height": 128,
+      "non_black_pixels": 16384
     }
   ],
   "criteria_report": {
@@ -62,26 +89,50 @@
       "framebuffer_published": true,
       "framebuffer_changed": true,
       "input_delivered": true,
-      "input_affected_game_state": false,
-      "audio_generated": false,
-      "rms_write_read_ok": false,
+      "input_affected_game_state": true,
+      "audio_generated": true,
+      "rms_write_read_ok": true,
+      "rms_accessed": false,
+      "rms_records_present": false,
+      "rms_round_trip_verified": true,
       "guest_exception": false,
       "host_crash": false,
       "auto_heal_occurred": false,
       "wall_timeout": false,
       "deadlock_suspected": false
     },
-    "instructions_executed": 270546,
-    "fb_publishes_count": 16,
-    "fb_changes_count": 8,
-    "input_events_count": 12,
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": true,
+      "input_consumption": true,
+      "input_success": true,
+      "gameplay_progress": true,
+      "audio_success": true,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": true
+    },
+    "instructions_executed": 2470119,
+    "fb_publishes_count": 896,
+    "fb_changes_count": 180,
+    "input_events_count": 22,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [
+      "javax/microedition/rms/RecordStoreNotFoundException"
+    ],
     "auto_healing_events": [],
     "last_uncaught_exception": null,
     "host_crash_error": null,
-    "blocker_summary": []
+    "blocker_summary": [],
+    "last_input_event": "key=-5 (release) at t=12983ms",
+    "last_native_call": "RecordStore.openRecordStore(Config)",
+    "active_displayable_class": "k",
+    "guest_call_stack": []
   },
-  "peak_heap_objects": 1752,
-  "final_heap_objects": 1752,
+  "peak_heap_objects": 2035,
+  "final_heap_objects": 2035,
   "gc_count": 0,
   "verdict": "Pass",
   "passed": true

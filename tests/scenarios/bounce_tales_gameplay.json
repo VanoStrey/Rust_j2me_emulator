@@ -8,8 +8,8 @@
     "height": 320
   },
   "scenario_type": "GAMEPLAY",
-  "description": "Start game, select Level 1, roll right (6), jump (5), and roll left (4).",
-  "total_ticks": 450,
+  "description": "Start game, dismiss dialogs, enter Level 1, roll right (6), jump (5), and roll left (4).",
+  "total_ticks": 690,
   "tick_step_ms": 16.66667,
   "inputs": [
     {
@@ -50,36 +50,84 @@
     },
     {
       "tick": 240,
-      "key": 54,
+      "key": -5,
       "action": "press",
-      "free_key": "Digit6"
+      "free_key": "Enter"
+    },
+    {
+      "tick": 245,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
     },
     {
       "tick": 300,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 305,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 360,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 365,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 420,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 425,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 480,
+      "key": 54,
+      "action": "press",
+      "free_key": "Digit6"
+    },
+    {
+      "tick": 540,
       "key": 53,
       "action": "press",
       "free_key": "Digit5"
     },
     {
-      "tick": 330,
+      "tick": 570,
       "key": 53,
       "action": "release",
       "free_key": "Digit5"
     },
     {
-      "tick": 380,
+      "tick": 600,
       "key": 54,
       "action": "release",
       "free_key": "Digit6"
     },
     {
-      "tick": 390,
+      "tick": 610,
       "key": 52,
       "action": "press",
       "free_key": "Digit4"
     },
     {
-      "tick": 430,
+      "tick": 670,
       "key": 52,
       "action": "release",
       "free_key": "Digit4"
@@ -89,7 +137,15 @@
     120,
     240,
     360,
-    450
+    450,
+    570,
+    630,
+    690
   ],
-  "expected_behavior": "Start game, select Level 1, roll right (6), jump (5), and roll left (4)."
+  "expected_checkpoints": [
+    570,
+    630,
+    690
+  ],
+  "expected_behavior": "Start game, select Level 1, roll right (6), jump (5), and roll left (4) on active Level 1 terrain."
 }

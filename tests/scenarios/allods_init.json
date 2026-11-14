@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "game_id": "allods",
+  "jar_file": "allods.jar",
+  "jar_sha256": "728688b083f59db8f6e202f3ec0fe6944c3c7d026cc6b608f5c7fdf1921ddcd0",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "scenario_type": "INIT",
+  "description": "Cold boot through Nival Interactive splash screen to Title Screen with 'Press any key' prompt.",
+  "total_ticks": 200,
+  "tick_step_ms": 16.66667,
+  "inputs": [],
+  "snapshot_ticks": [
+    50,
+    100,
+    180
+  ],
+  "expected_behavior": "Cold boot through Nival Interactive splash screen to Title Screen."
+}

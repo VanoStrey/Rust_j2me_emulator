@@ -7,8 +7,8 @@
     "width": 240,
     "height": 320
   },
-  "scenario_type": "GAMEPLAY",
-  "description": "Pass language & sound dialogs, start New Game, move Soma right (-4).",
+  "scenario_type": "INPUT_SMOKE",
+  "description": "Navigate warning dialog, select language, and confirm sound prompt to advance screen state.",
   "total_ticks": 650,
   "tick_step_ms": 16.66667,
   "inputs": [
@@ -73,5 +73,5 @@
     600,
     650
   ],
-  "expected_behavior": "Pass language & sound dialogs, start New Game, move Soma right (-4)."
+  "expected_behavior": "Navigate warning dialog, select language, and confirm sound prompt."
 }

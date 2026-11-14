@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "game_id": "allods",
+  "jar_file": "allods.jar",
+  "jar_sha256": "728688b083f59db8f6e202f3ec0fe6944c3c7d026cc6b608f5c7fdf1921ddcd0",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "scenario_type": "INPUT_SMOKE",
+  "description": "Advance past title splash with FIRE key, navigate Main Menu options to party selection.",
+  "total_ticks": 500,
+  "tick_step_ms": 16.66667,
+  "inputs": [
+    {
+      "tick": 90,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 100,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 160,
+      "key": -2,
+      "action": "press",
+      "free_key": "Down"
+    },
+    {
+      "tick": 170,
+      "key": -2,
+      "action": "release",
+      "free_key": "Down"
+    },
+    {
+      "tick": 240,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 250,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    }
+  ],
+  "snapshot_ticks": [
+    80,
+    150,
+    230,
+    450
+  ],
+  "expected_behavior": "Transitions from splash screen to Main Menu and advances into party selection."
+}

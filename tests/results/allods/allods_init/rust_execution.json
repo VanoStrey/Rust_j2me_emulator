@@ -1,0 +1,103 @@
+{
+  "game_id": "allods",
+  "scenario_type": "INIT",
+  "scenario_file": "tests/scenarios/allods_init.json",
+  "jar_file": "allods.jar",
+  "jar_sha256": "728688b083f59db8f6e202f3ec0fe6944c3c7d026cc6b608f5c7fdf1921ddcd0",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "total_ticks_executed": 200,
+  "wall_time_ms": 239.9395,
+  "ticks_per_sec": 833.543455746136,
+  "instructions_executed": 8281963,
+  "snapshots": [
+    {
+      "tick": 50,
+      "png_file": "rust_tick_0050.png",
+      "raw_file": "rust_tick_0050.raw",
+      "raw_sha256": "7a30a8d6953ecb98024be448154aa605aaa0ab84a45d9350349ddcfc0bc7e463",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 36608
+    },
+    {
+      "tick": 100,
+      "png_file": "rust_tick_0100.png",
+      "raw_file": "rust_tick_0100.raw",
+      "raw_sha256": "43b4ced7396b8908e67b82e440479ed778d1943d16b13a4d5fb67ff91eb53188",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 36608
+    },
+    {
+      "tick": 180,
+      "png_file": "rust_tick_0180.png",
+      "raw_file": "rust_tick_0180.raw",
+      "raw_sha256": "43b4ced7396b8908e67b82e440479ed778d1943d16b13a4d5fb67ff91eb53188",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 36608
+    }
+  ],
+  "criteria_report": {
+    "verdict": "Pass",
+    "strict_mode": true,
+    "criteria": {
+      "jar_parsed": true,
+      "midlet_initialized": true,
+      "thread_running": true,
+      "thread_sleeping": true,
+      "thread_terminated": false,
+      "framebuffer_published": true,
+      "framebuffer_changed": true,
+      "input_delivered": false,
+      "input_affected_game_state": false,
+      "audio_generated": false,
+      "rms_write_read_ok": true,
+      "rms_accessed": false,
+      "rms_records_present": false,
+      "rms_round_trip_verified": true,
+      "guest_exception": false,
+      "host_crash": false,
+      "auto_heal_occurred": false,
+      "wall_timeout": false,
+      "deadlock_suspected": false
+    },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": false,
+      "input_consumption": false,
+      "input_success": false,
+      "gameplay_progress": false,
+      "audio_success": false,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": true
+    },
+    "instructions_executed": 8281963,
+    "fb_publishes_count": 50,
+    "fb_changes_count": 11,
+    "input_events_count": 0,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [
+      "java/io/EOFException"
+    ],
+    "auto_healing_events": [],
+    "last_uncaught_exception": null,
+    "host_crash_error": null,
+    "blocker_summary": [],
+    "last_input_event": null,
+    "last_native_call": null,
+    "active_displayable_class": "m",
+    "guest_call_stack": []
+  },
+  "peak_heap_objects": 1751,
+  "final_heap_objects": 1751,
+  "gc_count": 0,
+  "verdict": "Pass",
+  "passed": true
+}

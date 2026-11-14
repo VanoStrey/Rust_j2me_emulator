@@ -45,6 +45,8 @@ pub struct DifferentialScenario {
     pub snapshot_ticks: Vec<usize>,
     #[serde(default)]
     pub expected_behavior: Option<String>,
+    #[serde(default)]
+    pub expected_checkpoints: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,7 +312,57 @@ pub fn run_scenario(
     let wall_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let ticks_per_sec = (scenario.total_ticks as f64) / (wall_time_ms / 1000.0).max(0.001);
 
-    let criteria_report = emu.evaluate_observability(false);
+    // Verify visual evolution across snapshots (if captured)
+    let has_non_black = snapshots.iter().any(|s| s.non_black_pixels > 0);
+    let snapshots_evolved = if snapshots.len() > 1 {
+        let first_sha = &snapshots[0].raw_sha256;
+        snapshots.iter().skip(1).any(|s| &s.raw_sha256 != first_sha)
+    } else {
+        has_non_black
+    };
+
+    let sc_upper = scenario.scenario_type.to_ascii_uppercase();
+    let checkpoints_met = if sc_upper == "GAMEPLAY" {
+        if !scenario.expected_checkpoints.is_empty() {
+            let all_checkpoints_have_snapshots = scenario.expected_checkpoints.iter().all(|&cp_tick| {
+                snapshots.iter().any(|s| s.tick >= cp_tick && s.non_black_pixels > 0)
+            });
+            let cp_snapshots: Vec<&ScenarioSnapshotMeta> = snapshots
+                .iter()
+                .filter(|s| scenario.expected_checkpoints.iter().any(|&cp_tick| s.tick >= cp_tick))
+                .collect();
+            let cp_evolved = if cp_snapshots.len() > 1 {
+                let first_cp_sha = &cp_snapshots[0].raw_sha256;
+                cp_snapshots.iter().skip(1).any(|s| &s.raw_sha256 != first_cp_sha)
+            } else {
+                !cp_snapshots.is_empty()
+            };
+            has_non_black && all_checkpoints_have_snapshots && cp_evolved
+        } else {
+            let last_input_tick = scenario.inputs.iter().map(|i| i.tick).max().unwrap_or(0);
+            let post_input_snapshots: Vec<&ScenarioSnapshotMeta> =
+                snapshots.iter().filter(|s| s.tick >= last_input_tick).collect();
+            let post_input_evolved = if post_input_snapshots.len() > 1 {
+                let first_sha = &post_input_snapshots[0].raw_sha256;
+                post_input_snapshots.iter().skip(1).any(|s| &s.raw_sha256 != first_sha)
+            } else {
+                false
+            };
+            has_non_black && post_input_evolved
+        }
+    } else {
+        has_non_black && snapshots_evolved
+    };
+
+    // Verify RMS round-trip integrity on emulator storage
+    let rms_ok = emu.context.rms.verify_round_trip();
+    emu.context.rms_round_trip_verified = rms_ok;
+
+    let criteria_report = emu.evaluate_observability_for_scenario(
+        &scenario.scenario_type,
+        false,
+        checkpoints_met,
+    );
     let passed = criteria_report.verdict == TestVerdict::Pass;
     let verdict_str = format!("{:?}", criteria_report.verdict);
 

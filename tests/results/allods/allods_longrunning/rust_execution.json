@@ -1,0 +1,114 @@
+{
+  "game_id": "allods",
+  "scenario_type": "LONGRUNNING",
+  "scenario_file": "tests/scenarios/allods_longrunning.json",
+  "jar_file": "allods.jar",
+  "jar_sha256": "728688b083f59db8f6e202f3ec0fe6944c3c7d026cc6b608f5c7fdf1921ddcd0",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "total_ticks_executed": 1200,
+  "wall_time_ms": 1215.3380419999999,
+  "ticks_per_sec": 987.3796084135084,
+  "instructions_executed": 11343785,
+  "snapshots": [
+    {
+      "tick": 100,
+      "png_file": "rust_tick_0100.png",
+      "raw_file": "rust_tick_0100.raw",
+      "raw_sha256": "07017a6908097b46decde4398d68db64104fd04212738e315261a5725d2775ca",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 33189
+    },
+    {
+      "tick": 400,
+      "png_file": "rust_tick_0400.png",
+      "raw_file": "rust_tick_0400.raw",
+      "raw_sha256": "07017a6908097b46decde4398d68db64104fd04212738e315261a5725d2775ca",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 33189
+    },
+    {
+      "tick": 800,
+      "png_file": "rust_tick_0800.png",
+      "raw_file": "rust_tick_0800.raw",
+      "raw_sha256": "2b13cdc9e68f998874c03fe1da3c2c0785328dbcf4bcb422a180d887aba8f0e6",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 33189
+    },
+    {
+      "tick": 1150,
+      "png_file": "rust_tick_1150.png",
+      "raw_file": "rust_tick_1150.raw",
+      "raw_sha256": "3639612e965bea9de5885acaff49219797858dce9537d49e33a406b69bdec7e7",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 32277
+    }
+  ],
+  "criteria_report": {
+    "verdict": "Pass",
+    "strict_mode": true,
+    "criteria": {
+      "jar_parsed": true,
+      "midlet_initialized": true,
+      "thread_running": true,
+      "thread_sleeping": true,
+      "thread_terminated": false,
+      "framebuffer_published": true,
+      "framebuffer_changed": true,
+      "input_delivered": true,
+      "input_affected_game_state": true,
+      "audio_generated": true,
+      "rms_write_read_ok": true,
+      "rms_accessed": true,
+      "rms_records_present": true,
+      "rms_round_trip_verified": true,
+      "guest_exception": false,
+      "host_crash": false,
+      "auto_heal_occurred": false,
+      "wall_timeout": false,
+      "deadlock_suspected": false
+    },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": true,
+      "input_consumption": true,
+      "input_success": true,
+      "gameplay_progress": true,
+      "audio_success": true,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": true
+    },
+    "instructions_executed": 11343785,
+    "fb_publishes_count": 308,
+    "fb_changes_count": 66,
+    "input_events_count": 8,
+    "swallowed_exceptions_count": 3,
+    "unique_swallowed_classes": [
+      "java/io/EOFException",
+      "java/lang/ArrayIndexOutOfBoundsException",
+      "javax/microedition/rms/RecordStoreNotFoundException"
+    ],
+    "auto_healing_events": [],
+    "last_uncaught_exception": null,
+    "host_crash_error": null,
+    "blocker_summary": [],
+    "last_input_event": "key=-5 (release) at t=15150ms",
+    "last_native_call": "RecordStore.setRecord",
+    "active_displayable_class": "m",
+    "guest_call_stack": []
+  },
+  "peak_heap_objects": 3908,
+  "final_heap_objects": 2902,
+  "gc_count": 0,
+  "verdict": "Pass",
+  "passed": true
+}

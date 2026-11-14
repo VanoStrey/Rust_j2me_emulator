@@ -8273,8 +8273,10 @@ impl NativeBridge {
                         );
                     }
 
+                    context.last_native_call = Some(format!("RecordStore.openRecordStore({})", name));
                     match context.rms.open(&name, create) {
                         Ok(_) => {
+                            context.rms_accessed_ok = true;
                             let rs_id = heap.alloc_instance("javax/microedition/rms/RecordStore");
                             let str_id = heap.alloc_string(&name);
                             heap.set_field(rs_id, "name", JavaValue::Object(Some(str_id)));
@@ -8350,6 +8352,9 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Int(next_id)));
                 }
                 "getRecord" => {
+                    context.rms_accessed_ok = true;
+                    context.rms_reads_count += 1;
+                    context.last_native_call = Some("RecordStore.getRecord".to_string());
                     let name = Self::get_rms_name(receiver, heap);
                     let record_id = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     if record_id < 1 {
@@ -8416,6 +8421,9 @@ impl NativeBridge {
                     ));
                 }
                 "addRecord" => {
+                    context.rms_accessed_ok = true;
+                    context.rms_writes_count += 1;
+                    context.last_native_call = Some("RecordStore.addRecord".to_string());
                     let name = Self::get_rms_name(receiver, heap);
                     let byte_arr_id = args.first().and_then(|v| v.as_object().ok()).flatten();
                     let offset = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
@@ -8443,6 +8451,9 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Int(0)));
                 }
                 "setRecord" => {
+                    context.rms_accessed_ok = true;
+                    context.rms_writes_count += 1;
+                    context.last_native_call = Some("RecordStore.setRecord".to_string());
                     let name = Self::get_rms_name(receiver, heap);
                     let record_id = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     if record_id < 1 {

@@ -1,0 +1,250 @@
+[
+  {
+    "id": "bounce_tales",
+    "name": "Bounce Tales",
+    "file": "bounce_tales.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 44.22000000476837,
+      "median": 9.599999964237213,
+      "p95": 182.4000000357628,
+      "p99": 182.4000000357628,
+      "min": 9.399999976158142,
+      "max": 182.4000000357628,
+      "stddev": 69.09079245560979
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.27055555555555555,
+      "median": 0.30000001192092896,
+      "p95": 0.3999999761581421,
+      "p99": 0.40000003576278687,
+      "min": 0,
+      "max": 0.699999988079071,
+      "stddev": 0.06523225316246377
+    },
+    "throughputTicksPerSec": 3696.098562628337,
+    "maxMemoryPages": 130,
+    "avgPublishes": 360,
+    "avgNonBlackPixels": 76800,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "castlevania",
+    "name": "Castlevania: Order of Shadows",
+    "file": "castlevania.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 12.760000002384185,
+      "median": 12.800000011920929,
+      "p95": 13,
+      "p99": 13,
+      "min": 12.5,
+      "max": 13,
+      "stddev": 0.16248077014703033
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.8374444443649716,
+      "median": 0,
+      "p95": 5.599999964237213,
+      "p99": 7.399999976158142,
+      "min": 0,
+      "max": 8.300000011920929,
+      "stddev": 1.850984159081242
+    },
+    "throughputTicksPerSec": 1194.1090620743125,
+    "maxMemoryPages": 140,
+    "avgPublishes": 25,
+    "avgNonBlackPixels": 10156,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "cyberpunk",
+    "name": "Cyberpunk: Arasaka Plot",
+    "file": "cyberpunk.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 11.520000004768372,
+      "median": 11.5,
+      "p95": 11.699999988079071,
+      "p99": 11.699999988079071,
+      "min": 11.399999976158142,
+      "max": 11.699999988079071,
+      "stddev": 0.11661903503471664
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.14211111121707493,
+      "median": 0,
+      "p95": 0.8999999761581421,
+      "p99": 1.699999988079071,
+      "min": 0,
+      "max": 7.5,
+      "stddev": 0.593215334486564
+    },
+    "throughputTicksPerSec": 7036.747453705422,
+    "maxMemoryPages": 140,
+    "avgPublishes": 70,
+    "avgNonBlackPixels": 6561,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "doom_rpg",
+    "name": "Doom RPG",
+    "file": "doom_rpg.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 9.400000011920929,
+      "median": 9.300000011920929,
+      "p95": 9.800000011920929,
+      "p99": 9.800000011920929,
+      "min": 9.100000023841858,
+      "max": 9.800000011920929,
+      "stddev": 0.2607680989509868
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.0023333332273695203,
+      "median": 0,
+      "p95": 0,
+      "p99": 0.10000002384185791,
+      "min": 0,
+      "max": 0.10000002384185791,
+      "stddev": 0.01509598848007792
+    },
+    "throughputTicksPerSec": 428571.4480341706,
+    "maxMemoryPages": 140,
+    "avgPublishes": 2,
+    "avgNonBlackPixels": 2443,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "gravity_defied",
+    "name": "Gravity Defied",
+    "file": "gravity_defied.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 3.219999980926514,
+      "median": 3.199999988079071,
+      "p95": 3.399999976158142,
+      "p99": 3.399999976158142,
+      "min": 3.099999964237213,
+      "max": 3.399999976158142,
+      "stddev": 0.09797959117133724
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.03800000005298191,
+      "median": 0,
+      "p95": 0.2999999523162842,
+      "p99": 0.30000001192092896,
+      "min": 0,
+      "max": 0.30000001192092896,
+      "stddev": 0.08628376945646767
+    },
+    "throughputTicksPerSec": 26315.78943699314,
+    "maxMemoryPages": 140,
+    "avgPublishes": 32,
+    "avgNonBlackPixels": 76149,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "heroes_lore",
+    "name": "Heroes Lore: Wind of Soltia",
+    "file": "heroes_lore.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 26.4200000166893,
+      "median": 26.400000035762787,
+      "p95": 26.69999998807907,
+      "p99": 26.69999998807907,
+      "min": 26.30000001192093,
+      "max": 26.69999998807907,
+      "stddev": 0.1469693741847005
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.0781111110581292,
+      "median": 0,
+      "p95": 0.19999998807907104,
+      "p99": 1.699999988079071,
+      "min": 0,
+      "max": 3,
+      "stddev": 0.2691938350748099
+    },
+    "throughputTicksPerSec": 12802.27596885434,
+    "maxMemoryPages": 158,
+    "avgPublishes": 58,
+    "avgNonBlackPixels": 76800,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "prince_sands",
+    "name": "Prince of Persia: The Two Thrones",
+    "file": "prince_sands.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 3.439999985694885,
+      "median": 3.399999976158142,
+      "p95": 3.5,
+      "p99": 3.5,
+      "min": 3.399999976158142,
+      "max": 3.5,
+      "stddev": 0.04898980653574084
+    },
+    "vmStepLatencyMs": {
+      "mean": 0.20377777781751422,
+      "median": 0,
+      "p95": 0.800000011920929,
+      "p99": 0.8999999761581421,
+      "min": 0,
+      "max": 0.9000000357627869,
+      "stddev": 0.33523980732597186
+    },
+    "throughputTicksPerSec": 4907.306433067072,
+    "maxMemoryPages": 158,
+    "avgPublishes": 50,
+    "avgNonBlackPixels": 4748,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  },
+  {
+    "id": "allods",
+    "name": "Allods",
+    "file": "allods.jar",
+    "runsCount": 5,
+    "loadTimeMs": {
+      "mean": 12.240000009536743,
+      "median": 12.200000047683716,
+      "p95": 12.399999976158142,
+      "p99": 12.399999976158142,
+      "min": 12.199999988079071,
+      "max": 12.399999976158142,
+      "stddev": 0.0799999833107039
+    },
+    "vmStepLatencyMs": {
+      "mean": 1.3651111112038294,
+      "median": 0,
+      "p95": 5.5,
+      "p99": 5.699999988079071,
+      "min": 0,
+      "max": 6.099999964237213,
+      "stddev": 2.364126451241758
+    },
+    "throughputTicksPerSec": 732.5411036455088,
+    "maxMemoryPages": 179,
+    "avgPublishes": 46,
+    "avgNonBlackPixels": 36608,
+    "rmsPersistenceVerified": true,
+    "uncaughtExceptions": 0,
+    "passed": true
+  }
+]

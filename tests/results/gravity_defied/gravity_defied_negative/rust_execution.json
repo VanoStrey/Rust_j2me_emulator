@@ -1,0 +1,137 @@
+{
+  "game_id": "gravity_defied",
+  "scenario_type": "GAMEPLAY",
+  "scenario_file": "tests/scenarios/gravity_defied_negative.json",
+  "jar_file": "gravity_defied.jar",
+  "jar_sha256": "8c120d5eee9875061078d47016d9a850f0ceb1ec9d4b923e585d48d8d8b83f88",
+  "resolution": {
+    "width": 176,
+    "height": 220
+  },
+  "total_ticks_executed": 700,
+  "wall_time_ms": 271.578292,
+  "ticks_per_sec": 2577.5255998737925,
+  "instructions_executed": 3352591,
+  "snapshots": [
+    {
+      "tick": 120,
+      "png_file": "rust_tick_0120.png",
+      "raw_file": "rust_tick_0120.raw",
+      "raw_sha256": "82840b8c89ccbdf3c49b57408c7f09ab6cb204fbb579524f7258478682518702",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 73597
+    },
+    {
+      "tick": 200,
+      "png_file": "rust_tick_0200.png",
+      "raw_file": "rust_tick_0200.raw",
+      "raw_sha256": "fdd4ed0e5355c18fe39d919e0bf73b7b78ee2c0c568f05e84cae7d908611dd4e",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 76149
+    },
+    {
+      "tick": 350,
+      "png_file": "rust_tick_0350.png",
+      "raw_file": "rust_tick_0350.raw",
+      "raw_sha256": "fdd4ed0e5355c18fe39d919e0bf73b7b78ee2c0c568f05e84cae7d908611dd4e",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 76149
+    },
+    {
+      "tick": 500,
+      "png_file": "rust_tick_0500.png",
+      "raw_file": "rust_tick_0500.raw",
+      "raw_sha256": "44be7c5a2c97f6988edbc5410e1faa9572f698957e51f8fce71d092637a3871c",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72636
+    },
+    {
+      "tick": 570,
+      "png_file": "rust_tick_0570.png",
+      "raw_file": "rust_tick_0570.raw",
+      "raw_sha256": "76b72cc613a4caaf587faca65c3b776b6770dbeb4dfc70fe8be089f6604d13d0",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72636
+    },
+    {
+      "tick": 630,
+      "png_file": "rust_tick_0630.png",
+      "raw_file": "rust_tick_0630.raw",
+      "raw_sha256": "464dff010e96a12c41e0cd1f7c137d984395be7f397d7b19242669c2a5167373",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72636
+    },
+    {
+      "tick": 700,
+      "png_file": "rust_tick_0700.png",
+      "raw_file": "rust_tick_0700.raw",
+      "raw_sha256": "4c728a6e9e2fea83d1f4a6e2385f9a2374b0bd3f988dee7ea78cc61457adcd95",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72636
+    }
+  ],
+  "criteria_report": {
+    "verdict": "Partial",
+    "strict_mode": true,
+    "criteria": {
+      "jar_parsed": true,
+      "midlet_initialized": true,
+      "thread_running": true,
+      "thread_sleeping": false,
+      "thread_terminated": false,
+      "framebuffer_published": true,
+      "framebuffer_changed": true,
+      "input_delivered": false,
+      "input_affected_game_state": false,
+      "audio_generated": false,
+      "rms_write_read_ok": true,
+      "rms_accessed": true,
+      "rms_records_present": false,
+      "rms_round_trip_verified": true,
+      "guest_exception": false,
+      "host_crash": false,
+      "auto_heal_occurred": false,
+      "wall_timeout": false,
+      "deadlock_suspected": false
+    },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": false,
+      "input_consumption": false,
+      "input_success": false,
+      "gameplay_progress": false,
+      "audio_success": false,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": false
+    },
+    "instructions_executed": 3352591,
+    "fb_publishes_count": 176,
+    "fb_changes_count": 117,
+    "input_events_count": 0,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [],
+    "auto_healing_events": [],
+    "last_uncaught_exception": null,
+    "host_crash_error": null,
+    "blocker_summary": [],
+    "last_input_event": null,
+    "last_native_call": "RecordStore.openRecordStore(GDTRStates)",
+    "active_displayable_class": "i",
+    "guest_call_stack": []
+  },
+  "peak_heap_objects": 2078,
+  "final_heap_objects": 2078,
+  "gc_count": 0,
+  "verdict": "Partial",
+  "passed": false
+}

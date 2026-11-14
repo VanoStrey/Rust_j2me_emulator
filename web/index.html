@@ -1055,7 +1055,7 @@
       });
     });
 
-    // --- 2. Zero-Copy Authentic Framerate Pacing & Audio Loop ---
+    // --- 2. Authentic Framerate Pacing & Audio Loop (WASM-to-JS buffer copy) ---
     function renderLoop(timestamp) {
       frameCounter++;
       if (timestamp - lastFpsUpdate >= 1000) {

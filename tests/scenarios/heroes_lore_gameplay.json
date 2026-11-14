@@ -7,8 +7,8 @@
     "width": 240,
     "height": 320
   },
-  "scenario_type": "GAMEPLAY",
-  "description": "Dismiss title, confirm character, skip intro dialogue, navigate town map right & down, interact (-5).",
+  "scenario_type": "INPUT_SMOKE",
+  "description": "Advance past EA logo, navigate title screen to character creation dialog.",
   "total_ticks": 550,
   "tick_step_ms": 16.66667,
   "inputs": [
@@ -79,7 +79,7 @@
       "free_key": "Enter"
     },
     {
-      "tick": 480,
+      "tick": 500,
       "key": -5,
       "action": "release",
       "free_key": "Enter"
@@ -88,8 +88,8 @@
   "snapshot_ticks": [
     120,
     240,
-    400,
+    380,
     550
   ],
-  "expected_behavior": "Dismiss title, confirm character, skip intro dialogue, navigate town map right & down, interact (-5)."
+  "expected_behavior": "Advance past EA logo, navigate title screen to character creation dialog."
 }

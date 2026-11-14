@@ -8,8 +8,8 @@
     "height": 220
   },
   "scenario_type": "GAMEPLAY",
-  "description": "Select 100cc Track, start race, apply throttle (3), lean forward (6), and lean back (4).",
-  "total_ticks": 500,
+  "description": "Select 100cc Track, start race, enter Track 1, apply throttle (3), lean forward (6), and lean back (4).",
+  "total_ticks": 700,
   "tick_step_ms": 16.66667,
   "inputs": [
     {
@@ -65,13 +65,57 @@
       "key": 52,
       "action": "release",
       "free_key": "Digit4"
+    },
+    {
+      "tick": 550,
+      "key": 51,
+      "action": "press",
+      "free_key": "Digit3"
+    },
+    {
+      "tick": 600,
+      "key": 54,
+      "action": "press",
+      "free_key": "Digit6"
+    },
+    {
+      "tick": 640,
+      "key": 54,
+      "action": "release",
+      "free_key": "Digit6"
+    },
+    {
+      "tick": 650,
+      "key": 52,
+      "action": "press",
+      "free_key": "Digit4"
+    },
+    {
+      "tick": 690,
+      "key": 52,
+      "action": "release",
+      "free_key": "Digit4"
+    },
+    {
+      "tick": 695,
+      "key": 51,
+      "action": "release",
+      "free_key": "Digit3"
     }
   ],
   "snapshot_ticks": [
     120,
     200,
     350,
-    500
+    500,
+    570,
+    630,
+    700
   ],
-  "expected_behavior": "Select 100cc Track, start race, apply throttle (3), lean forward (6), and lean back (4)."
+  "expected_checkpoints": [
+    570,
+    630,
+    700
+  ],
+  "expected_behavior": "Select 100cc Track, start race, apply throttle (3), lean forward (6), and lean back (4) in active physics simulation."
 }

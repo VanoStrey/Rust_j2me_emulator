@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0",
+  "game_id": "allods",
+  "jar_file": "allods.jar",
+  "jar_sha256": "728688b083f59db8f6e202f3ec0fe6944c3c7d026cc6b608f5c7fdf1921ddcd0",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "scenario_type": "LONGRUNNING",
+  "description": "Extended 1200 tick execution testing stability, memory retention, and repeated keypad inputs.",
+  "total_ticks": 1200,
+  "tick_step_ms": 16.66667,
+  "inputs": [
+    {
+      "tick": 90,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 100,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 300,
+      "key": -2,
+      "action": "press",
+      "free_key": "Down"
+    },
+    {
+      "tick": 310,
+      "key": -2,
+      "action": "release",
+      "free_key": "Down"
+    },
+    {
+      "tick": 600,
+      "key": -1,
+      "action": "press",
+      "free_key": "Up"
+    },
+    {
+      "tick": 610,
+      "key": -1,
+      "action": "release",
+      "free_key": "Up"
+    },
+    {
+      "tick": 900,
+      "key": -5,
+      "action": "press",
+      "free_key": "Enter"
+    },
+    {
+      "tick": 910,
+      "key": -5,
+      "action": "release",
+      "free_key": "Enter"
+    }
+  ],
+  "snapshot_ticks": [
+    100,
+    400,
+    800,
+    1150
+  ],
+  "expected_behavior": "Stable execution across 1200 ticks without resource leaks or VM stalls."
+}

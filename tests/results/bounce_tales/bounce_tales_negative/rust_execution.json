@@ -1,0 +1,139 @@
+{
+  "game_id": "bounce_tales",
+  "scenario_type": "GAMEPLAY",
+  "scenario_file": "tests/scenarios/bounce_tales_negative.json",
+  "jar_file": "bounce_tales.jar",
+  "jar_sha256": "f768bbd2366f6d739d170b8cfa8383a98c4830d03555f5b44a0ab88c61a8028e",
+  "resolution": {
+    "width": 240,
+    "height": 320
+  },
+  "total_ticks_executed": 690,
+  "wall_time_ms": 1437.776375,
+  "ticks_per_sec": 479.9077325220343,
+  "instructions_executed": 12376284,
+  "snapshots": [
+    {
+      "tick": 120,
+      "png_file": "rust_tick_0120.png",
+      "raw_file": "rust_tick_0120.raw",
+      "raw_sha256": "dce466b174e37a918f5677615d2f1155d0a29f7d376631c133cf522e3fa5dac3",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 76800
+    },
+    {
+      "tick": 240,
+      "png_file": "rust_tick_0240.png",
+      "raw_file": "rust_tick_0240.raw",
+      "raw_sha256": "47708c005bdba08d3cfe550153c3759b5f2ad5b347d3634c8a4a312bb4db2b73",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    },
+    {
+      "tick": 360,
+      "png_file": "rust_tick_0360.png",
+      "raw_file": "rust_tick_0360.raw",
+      "raw_sha256": "d631f6f1a7adc9d386559e8f4b362f530f6fb9090a8a5bb1e40fd4e80146bd34",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    },
+    {
+      "tick": 450,
+      "png_file": "rust_tick_0450.png",
+      "raw_file": "rust_tick_0450.raw",
+      "raw_sha256": "17d440ce946e206b664791b34528c21cb126a914c99999c8cea4ab5516f90855",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    },
+    {
+      "tick": 570,
+      "png_file": "rust_tick_0570.png",
+      "raw_file": "rust_tick_0570.raw",
+      "raw_sha256": "d631f6f1a7adc9d386559e8f4b362f530f6fb9090a8a5bb1e40fd4e80146bd34",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    },
+    {
+      "tick": 630,
+      "png_file": "rust_tick_0630.png",
+      "raw_file": "rust_tick_0630.raw",
+      "raw_sha256": "c335056d363220111aaa81c47fbe96040a1235f12f8054034c12fa2f4531dbaf",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    },
+    {
+      "tick": 690,
+      "png_file": "rust_tick_0690.png",
+      "raw_file": "rust_tick_0690.raw",
+      "raw_sha256": "5113a17dc3ef398905d0e98230846d2ff724a1ee301ad6638d9a16000f541b81",
+      "width": 240,
+      "height": 320,
+      "non_black_pixels": 72243
+    }
+  ],
+  "criteria_report": {
+    "verdict": "Partial",
+    "strict_mode": true,
+    "criteria": {
+      "jar_parsed": true,
+      "midlet_initialized": true,
+      "thread_running": true,
+      "thread_sleeping": true,
+      "thread_terminated": false,
+      "framebuffer_published": true,
+      "framebuffer_changed": true,
+      "input_delivered": false,
+      "input_affected_game_state": false,
+      "audio_generated": true,
+      "rms_write_read_ok": true,
+      "rms_accessed": false,
+      "rms_records_present": false,
+      "rms_round_trip_verified": true,
+      "guest_exception": false,
+      "host_crash": false,
+      "auto_heal_occurred": false,
+      "wall_timeout": false,
+      "deadlock_suspected": false
+    },
+    "dimensions": {
+      "load_success": true,
+      "lifecycle_success": true,
+      "render_success": true,
+      "input_delivery": false,
+      "input_consumption": false,
+      "input_success": false,
+      "gameplay_progress": false,
+      "audio_success": true,
+      "rms_success": true,
+      "stability_success": true,
+      "compatibility_success": false
+    },
+    "instructions_executed": 12376284,
+    "fb_publishes_count": 1372,
+    "fb_changes_count": 195,
+    "input_events_count": 0,
+    "swallowed_exceptions_count": 0,
+    "unique_swallowed_classes": [
+      "javax/microedition/rms/RecordStoreNotFoundException"
+    ],
+    "auto_healing_events": [],
+    "last_uncaught_exception": null,
+    "host_crash_error": null,
+    "blocker_summary": [],
+    "last_input_event": null,
+    "last_native_call": "RecordStore.openRecordStore(game)",
+    "active_displayable_class": "p",
+    "guest_call_stack": []
+  },
+  "peak_heap_objects": 3088,
+  "final_heap_objects": 2769,
+  "gc_count": 0,
+  "verdict": "Partial",
+  "passed": false
+}

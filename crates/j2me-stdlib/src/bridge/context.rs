@@ -60,6 +60,11 @@ pub struct VmContext {
     pub input_delivered_count: u64,
     pub input_affected_game_state: bool,
     pub rms_accessed_ok: bool,
+    pub rms_round_trip_verified: bool,
+    pub rms_writes_count: u64,
+    pub rms_reads_count: u64,
+    pub last_input_event: Option<String>,
+    pub last_native_call: Option<String>,
     pub strict_mode: bool,
     pub repaints_this_tick: u32,
     pub max_repaints_per_tick: u32,
@@ -164,6 +169,21 @@ impl std::fmt::Display for TestVerdict {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityDimensionsReport {
+    pub load_success: bool,
+    pub lifecycle_success: bool,
+    pub render_success: bool,
+    pub input_delivery: bool,
+    pub input_consumption: bool,
+    pub input_success: bool,
+    pub gameplay_progress: bool,
+    pub audio_success: bool,
+    pub rms_success: bool,
+    pub stability_success: bool,
+    pub compatibility_success: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeObservabilityCriteria {
     pub jar_parsed: bool,
     pub midlet_initialized: bool,
@@ -176,6 +196,12 @@ pub struct RuntimeObservabilityCriteria {
     pub input_affected_game_state: bool,
     pub audio_generated: bool,
     pub rms_write_read_ok: bool,
+    #[serde(default)]
+    pub rms_accessed: bool,
+    #[serde(default)]
+    pub rms_records_present: bool,
+    #[serde(default)]
+    pub rms_round_trip_verified: bool,
     pub guest_exception: bool,
     pub host_crash: bool,
     pub auto_heal_occurred: bool,
@@ -188,6 +214,8 @@ pub struct RuntimeObservabilityReport {
     pub verdict: TestVerdict,
     pub strict_mode: bool,
     pub criteria: RuntimeObservabilityCriteria,
+    #[serde(default)]
+    pub dimensions: CompatibilityDimensionsReport,
     pub instructions_executed: u64,
     pub fb_publishes_count: u64,
     pub fb_changes_count: u64,
@@ -198,6 +226,14 @@ pub struct RuntimeObservabilityReport {
     pub last_uncaught_exception: Option<GuestExceptionRecord>,
     pub host_crash_error: Option<String>,
     pub blocker_summary: Vec<String>,
+    #[serde(default)]
+    pub last_input_event: Option<String>,
+    #[serde(default)]
+    pub last_native_call: Option<String>,
+    #[serde(default)]
+    pub active_displayable_class: Option<String>,
+    #[serde(default)]
+    pub guest_call_stack: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -354,6 +390,11 @@ impl VmContext {
             input_delivered_count: 0,
             input_affected_game_state: false,
             rms_accessed_ok: false,
+            rms_round_trip_verified: false,
+            rms_writes_count: 0,
+            rms_reads_count: 0,
+            last_input_event: None,
+            last_native_call: None,
             strict_mode: false,
             repaints_this_tick: 0,
             max_repaints_per_tick: 1,

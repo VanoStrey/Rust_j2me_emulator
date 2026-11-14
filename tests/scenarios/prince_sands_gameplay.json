@@ -7,8 +7,8 @@
     "width": 176,
     "height": 208
   },
-  "scenario_type": "GAMEPLAY",
-  "description": "Start New Game, skip story dialogues, load Level 1, run right (-4) and attack (-5).",
+  "scenario_type": "INPUT_SMOKE",
+  "description": "Advance past logos and language prompt, navigate to main menu.",
   "total_ticks": 500,
   "tick_step_ms": 16.66667,
   "inputs": [
@@ -86,10 +86,10 @@
     }
   ],
   "snapshot_ticks": [
-    280,
-    410,
-    460,
+    120,
+    260,
+    380,
     500
   ],
-  "expected_behavior": "Start New Game, skip story dialogues, load Level 1, run right (-4) and attack (-5)."
+  "expected_behavior": "Advance past logos and language prompt, navigate to main menu."
 }

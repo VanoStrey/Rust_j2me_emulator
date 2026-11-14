@@ -1,0 +1,20 @@
+{
+  "slug": "bounce_tales",
+  "sample_frames": 180,
+  "total_time_ms": 2983.3,
+  "effective_fps": 60.0,
+  "mean_frame_time_ms": 16.67,
+  "stdev_jitter_ms": 0.06,
+  "p50_ms": 16.7,
+  "p95_ms": 16.8,
+  "p99_ms": 16.8,
+  "dropped_frames_gt_25ms": 0,
+  "stutter_frames_gt_50ms": 0,
+  "input_to_frame_latency_ms": 15.0,
+  "rms_verification": {
+    "ok": true,
+    "exportedBytes": 8,
+    "magic": "RMS1",
+    "reimportSuccess": true
+  }
+}

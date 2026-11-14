@@ -1,3 +1,4 @@
+use j2me_core::heap::object::ObjectId;
 use j2me_core::heap::Heap;
 use j2me_core::threads::green_thread::{GreenThread, ThreadId};
 use j2me_core::vm::class_loader::ClassLoader;
@@ -276,4 +277,135 @@ fn test_strict_mode_prevents_auto_healing_and_returns_unhandled_exception() {
     );
     assert_eq!(thread.auto_healing_count, 0, "Auto-healing count must remain 0 in strict mode");
 }
+
+#[test]
+fn test_gameplay_scenario_requires_input_reaction_and_progress_for_pass() {
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    emu.is_running = true;
+    emu.context.current_displayable = Some(ObjectId(1));
+    emu.midlet_obj = Some(ObjectId(2));
+
+    // Simulate active execution with 1 visual frame change
+    emu.context.framebuffer[0] = 0xFFFFFFFF;
+    emu.context.framebuffer_changes_count = 1;
+    emu.context.fb_publishes_count = 1;
+
+    let dummy_frame = Frame::new(
+        "Game".to_string(),
+        "run".to_string(),
+        "()V".to_string(),
+        Arc::new(vec![Instruction::Nop]),
+        1,
+        1,
+        vec![],
+        Arc::new(HashMap::new()),
+    );
+    let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), dummy_frame, None);
+    thread.instructions_executed = 100;
+    emu.scheduler.threads.push(thread);
+
+    // 1. For INIT scenario: this qualifies as PASS
+    let init_rep = emu.evaluate_observability_for_scenario("INIT", false, true);
+    assert_eq!(init_rep.verdict, TestVerdict::Pass);
+    assert!(init_rep.dimensions.lifecycle_success);
+    assert!(init_rep.dimensions.render_success);
+
+    // 2. For GAMEPLAY scenario without input: MUST NOT be PASS
+    let gp_no_input = emu.evaluate_observability_for_scenario("GAMEPLAY", false, true);
+    assert_eq!(
+        gp_no_input.verdict,
+        TestVerdict::Partial,
+        "GAMEPLAY without input must yield PARTIAL, never PASS"
+    );
+    assert!(!gp_no_input.dimensions.input_success);
+    assert!(!gp_no_input.dimensions.compatibility_success);
+
+    // 3. Deliver input, but simulate that game did NOT consume it (input_affected_game_state = false)
+    emu.context.input_delivered_count = 5;
+    emu.context.input_affected_game_state = false;
+    let gp_unresponsive = emu.evaluate_observability_for_scenario("GAMEPLAY", false, true);
+    assert_eq!(
+        gp_unresponsive.verdict,
+        TestVerdict::Partial,
+        "GAMEPLAY where input does not affect state must yield PARTIAL, never PASS"
+    );
+    assert!(!gp_unresponsive.dimensions.input_success);
+    assert!(!gp_unresponsive.dimensions.compatibility_success);
+
+    // 4. Now simulate game consumed input, but visual checkpoints were NOT met
+    emu.context.input_affected_game_state = true;
+    let gp_no_checkpoints = emu.evaluate_observability_for_scenario("GAMEPLAY", false, false);
+    assert_eq!(
+        gp_no_checkpoints.verdict,
+        TestVerdict::Partial,
+        "GAMEPLAY without checkpoints met must yield PARTIAL"
+    );
+    assert!(gp_no_checkpoints.dimensions.input_success);
+    assert!(!gp_no_checkpoints.dimensions.gameplay_progress);
+
+    // 5. Game consumed input AND checkpoints met => genuine PASS
+    let gp_pass = emu.evaluate_observability_for_scenario("GAMEPLAY", false, true);
+    assert_eq!(
+        gp_pass.verdict,
+        TestVerdict::Pass,
+        "Genuine gameplay progression and input reaction awards PASS"
+    );
+    assert!(gp_pass.dimensions.input_success);
+    assert!(gp_pass.dimensions.gameplay_progress);
+    assert!(gp_pass.dimensions.compatibility_success);
+}
+
+#[test]
+fn test_rms_observability_true_round_trip() {
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+
+    // Initial state: RMS not accessed, no records
+    let rep0 = emu.evaluate_observability(false);
+    assert!(!rep0.criteria.rms_accessed);
+    assert!(!rep0.criteria.rms_records_present);
+    assert!(!rep0.criteria.rms_round_trip_verified);
+    assert!(!rep0.dimensions.rms_success);
+
+    // Perform verified round-trip
+    let verified = emu.context.rms.verify_round_trip();
+    assert!(verified);
+    emu.context.rms_round_trip_verified = verified;
+
+    let rep1 = emu.evaluate_observability(false);
+    assert!(rep1.criteria.rms_round_trip_verified);
+    assert!(rep1.dimensions.rms_success);
+}
+
+#[test]
+fn test_emu_tick_advances_virtual_clock_by_milliseconds() {
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    emu.is_running = true;
+    assert_eq!(emu.scheduler.current_time_ms, 0);
+
+    // 1. A single frame tick of 16.66667 ms advances virtual clock by 16 ms
+    emu.tick(16.66667);
+    assert_eq!(emu.scheduler.current_time_ms, 16);
+
+    // 2. Next frame tick advances by 17 ms (due to sub-ms accumulation: 16.667 * 2 = 33.333 -> 33 ms)
+    emu.tick(16.66667);
+    assert_eq!(emu.scheduler.current_time_ms, 33);
+
+    // 3. Exactly 60 ticks of 16.66667 ms (1 second at 60 FPS) advances clock by exactly 1000 ms
+    for _ in 2..60 {
+        emu.tick(16.66667);
+    }
+    assert_eq!(
+        emu.scheduler.current_time_ms, 1000,
+        "60 ticks of 16.67ms must advance virtual clock by exactly 1000ms"
+    );
+
+    // 4. Critical regression check: passing seconds (e.g. 0.01667) instead of milliseconds
+    // fails to advance the whole millisecond clock because 0.016 ms < 1.0 ms
+    emu.tick(0.01667);
+    assert_eq!(
+        emu.scheduler.current_time_ms, 1000,
+        "Passing seconds (0.016) fails to advance virtual clock"
+    );
+}
+
 
