@@ -93,7 +93,9 @@ impl RmsManager {
                 return Err(format!("RecordStoreNotFound: {}", name));
             }
         }
-        Ok(self.stores.get_mut(name).unwrap())
+        self.stores
+            .get_mut(name)
+            .ok_or_else(|| format!("RecordStoreNotFound: {}", name))
     }
 
     /// Names of currently open stores, for diagnostics.

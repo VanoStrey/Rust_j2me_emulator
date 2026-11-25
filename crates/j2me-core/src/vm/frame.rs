@@ -71,61 +71,59 @@ impl Frame {
 
     #[inline]
     pub fn pop_int(&mut self) -> Result<i32, String> {
-        match self.pop() {
-            Ok(JavaValue::Int(v)) => Ok(v),
-            Ok(JavaValue::Object(None)) => Ok(0),
-            Ok(JavaValue::Object(Some(id))) => Ok(id.0 as i32),
-            Ok(JavaValue::Long(v)) => Ok(v as i32),
-            Ok(JavaValue::Float(v)) => Ok(v as i32),
-            Ok(JavaValue::Double(v)) => Ok(v as i32),
-            Err(_) => Ok(0),
+        match self.pop()? {
+            JavaValue::Int(v) => Ok(v),
+            JavaValue::Object(None) => Ok(0),
+            JavaValue::Object(Some(id)) => Ok(id.0 as i32),
+            JavaValue::Long(v) => Ok(v as i32),
+            JavaValue::Float(v) => Ok(v as i32),
+            JavaValue::Double(v) => Ok(v as i32),
         }
     }
 
     #[inline]
     pub fn pop_long(&mut self) -> Result<i64, String> {
-        match self.pop() {
-            Ok(JavaValue::Long(v)) => Ok(v),
-            Ok(JavaValue::Int(v)) => Ok(v as i64),
-            Ok(JavaValue::Object(None)) => Ok(0),
-            Ok(JavaValue::Object(Some(id))) => Ok(id.0 as i64),
-            Ok(JavaValue::Float(v)) => Ok(v as i64),
-            Ok(JavaValue::Double(v)) => Ok(v as i64),
-            Err(_) => Ok(0),
+        match self.pop()? {
+            JavaValue::Long(v) => Ok(v),
+            JavaValue::Int(v) => Ok(v as i64),
+            JavaValue::Object(None) => Ok(0),
+            JavaValue::Object(Some(id)) => Ok(id.0 as i64),
+            JavaValue::Float(v) => Ok(v as i64),
+            JavaValue::Double(v) => Ok(v as i64),
         }
     }
 
     #[inline]
     pub fn pop_float(&mut self) -> Result<f32, String> {
-        match self.pop() {
-            Ok(JavaValue::Float(v)) => Ok(v),
-            Ok(JavaValue::Int(v)) => Ok(v as f32),
-            Ok(JavaValue::Long(v)) => Ok(v as f32),
-            Ok(JavaValue::Double(v)) => Ok(v as f32),
-            _ => Ok(0.0),
+        match self.pop()? {
+            JavaValue::Float(v) => Ok(v),
+            JavaValue::Int(v) => Ok(v as f32),
+            JavaValue::Long(v) => Ok(v as f32),
+            JavaValue::Double(v) => Ok(v as f32),
+            JavaValue::Object(_) => Ok(0.0),
         }
     }
 
     #[inline]
     pub fn pop_double(&mut self) -> Result<f64, String> {
-        match self.pop() {
-            Ok(JavaValue::Double(v)) => Ok(v),
-            Ok(JavaValue::Int(v)) => Ok(v as f64),
-            Ok(JavaValue::Long(v)) => Ok(v as f64),
-            Ok(JavaValue::Float(v)) => Ok(v as f64),
-            _ => Ok(0.0),
+        match self.pop()? {
+            JavaValue::Double(v) => Ok(v),
+            JavaValue::Int(v) => Ok(v as f64),
+            JavaValue::Long(v) => Ok(v as f64),
+            JavaValue::Float(v) => Ok(v as f64),
+            JavaValue::Object(_) => Ok(0.0),
         }
     }
 
     #[inline]
     pub fn pop_ref(&mut self) -> Result<Option<ObjectId>, String> {
-        match self.pop() {
-            Ok(JavaValue::Object(v)) => Ok(v),
-            Ok(JavaValue::Int(0)) => Ok(None),
-            Ok(JavaValue::Int(v)) => Ok(Some(ObjectId(v as u32))),
-            Ok(JavaValue::Long(0)) => Ok(None),
-            Ok(JavaValue::Long(v)) => Ok(Some(ObjectId(v as u32))),
-            _ => Ok(None),
+        match self.pop()? {
+            JavaValue::Object(v) => Ok(v),
+            JavaValue::Int(0) => Ok(None),
+            JavaValue::Int(v) => Ok(Some(ObjectId(v as u32))),
+            JavaValue::Long(0) => Ok(None),
+            JavaValue::Long(v) => Ok(Some(ObjectId(v as u32))),
+            JavaValue::Float(_) | JavaValue::Double(_) => Ok(None),
         }
     }
 

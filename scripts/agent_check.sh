@@ -44,8 +44,7 @@ if re.search(r"\bstatic\s+mut\b", wasm_prod):
     print("FAIL [G-04]: Forbidden `static mut` detected in crates/j2me-wasm/src/lib.rs", file=sys.stderr)
     sys.exit(1)
 
-# 3. Ratchet ceiling on unvalidated pointer C-ABI exports (Phase 0 ceiling = 2; Stage 1 ratchets to 0)
-MAX_UNVALIDATED_WASM_PTR_EXPORTS = 2
+# 3. Zero unvalidated pointer C-ABI exports in j2me-wasm
 unvalidated = []
 for ch in wasm_prod.split("#[no_mangle]")[1:]:
     m = re.search(r'pub extern "C" fn ([a-zA-Z0-9_]+)\(([^)]*)\)', ch)
@@ -58,33 +57,32 @@ for ch in wasm_prod.split("#[no_mangle]")[1:]:
             for tok in ("validate_slice", "validate_mut_slice", "is_valid_memory_range", "emu_load_jar_with_filename")
         ):
             unvalidated.append(fn_name)
-if len(unvalidated) > MAX_UNVALIDATED_WASM_PTR_EXPORTS:
+if unvalidated:
     print(
-        f"FAIL [G-04]: Unvalidated WASM pointer exports ({len(unvalidated)}: {unvalidated}) exceed ratchet ceiling {MAX_UNVALIDATED_WASM_PTR_EXPORTS}",
+        f"FAIL [G-04]: Unvalidated WASM pointer exports forbidden ({len(unvalidated)}: {unvalidated})",
         file=sys.stderr,
     )
     sys.exit(1)
 
-# 4. Ratchet ceiling on guest-path `.unwrap()` in interpreter.rs & frame.rs (Phase 0 ceiling = 104; Stage 1 ratchets to 0)
-MAX_INTERPRETER_UNWRAPS = 104
-interp_prod = Path("crates/j2me-core/src/vm/interpreter.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
-frame_prod = Path("crates/j2me-core/src/vm/frame.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
-interp_unwraps = len(re.findall(r"\.unwrap\(\)|\.expect\(", interp_prod))
-frame_unwraps = len(re.findall(r"\.unwrap\(\)|\.expect\(", frame_prod))
-if frame_unwraps > 0:
-    print(f"FAIL [G-02]: Forbidden .unwrap()/.expect() in frame.rs ({frame_unwraps})", file=sys.stderr)
-    sys.exit(1)
-if interp_unwraps > MAX_INTERPRETER_UNWRAPS:
+# 4. Zero production `.unwrap()` / `.expect()` across j2me-core, j2me-stdlib, and j2me-wasm
+panic_sites = []
+for crate in ("crates/j2me-core/src", "crates/j2me-stdlib/src", "crates/j2me-wasm/src"):
+    for rs in sorted(Path(crate).rglob("*.rs")):
+        prod = rs.read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+        for idx, line in enumerate(prod.splitlines(), start=1):
+            code = line.split("//")[0]
+            if ".unwrap()" in code or ".expect(" in code:
+                panic_sites.append(f"{rs}:{idx}: {line.strip()}")
+
+if panic_sites:
     print(
-        f"FAIL [G-02]: interpreter.rs .unwrap()/.expect() count ({interp_unwraps}) exceeds ratchet ceiling {MAX_INTERPRETER_UNWRAPS}",
+        f"FAIL [G-02]: Forbidden production .unwrap()/.expect() found ({len(panic_sites)} sites):\n  "
+        + "\n  ".join(panic_sites[:10]),
         file=sys.stderr,
     )
     sys.exit(1)
 
-print(
-    f"OK: Static guards passed (interp_unwraps={interp_unwraps}/{MAX_INTERPRETER_UNWRAPS}, "
-    f"unvalidated_wasm_ptrs={len(unvalidated)}/{MAX_UNVALIDATED_WASM_PTR_EXPORTS}, zero static mut)."
-)
+print("OK: Static guards passed (0 production .unwrap()/.expect() across core/stdlib/wasm, 0 unvalidated WASM ptrs, 0 static mut).")
 PY
 
 echo "=== [3/5] Gate G-05a: Workspace Clippy & Type Check (-D warnings) ==="

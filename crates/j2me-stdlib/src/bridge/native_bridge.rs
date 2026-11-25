@@ -2339,11 +2339,8 @@ impl NativeBridge {
                 }
                 "intern" => {
                     if let Some(r_id) = receiver {
-                        if let Some(s) = heap.get_string_utf8(r_id) {
-                            let interned = heap.intern_string(&s);
-                            return Ok(Some(JavaValue::Object(Some(interned))));
-                        }
-                        return Ok(Some(JavaValue::Object(Some(r_id))));
+                        let interned = heap.intern_existing_string(r_id);
+                        return Ok(Some(JavaValue::Object(Some(interned))));
                     }
                     return Ok(Some(JavaValue::NULL));
                 }
@@ -2571,11 +2568,10 @@ impl NativeBridge {
                     let dst_arr_id = args.get(2).and_then(|v| v.as_object().ok()).flatten();
                     let dst_begin = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
 
-                    if dst_arr_id.is_none() {
+                    let Some(aid) = dst_arr_id else {
                         let exc = heap.alloc_instance("java/lang/NullPointerException");
                         return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
-                    }
-                    let aid = dst_arr_id.unwrap();
+                    };
                     let cur_s = heap
                         .get_field(r_id, "str")
                         .as_object()
@@ -7327,16 +7323,16 @@ impl NativeBridge {
                     let tw = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let th = args.get(4).and_then(|v| v.as_int().ok()).unwrap_or(0);
 
-                    if img_id.is_none() {
+                    let Some(img_obj_id) = img_id else {
                         let exc = heap.alloc_instance("java/lang/NullPointerException");
                         return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
-                    }
+                    };
                     if cols <= 0 || rows <= 0 || tw <= 0 || th <= 0 {
                         let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                         return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
                     }
 
-                    if let Some(img) = context.images.get(&img_id.unwrap()) {
+                    if let Some(img) = context.images.get(&img_obj_id) {
                         if img.width % tw != 0 || img.height % th != 0 {
                             let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                             return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
@@ -7576,15 +7572,15 @@ impl NativeBridge {
                     let tw = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let th = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
 
-                    if img_id.is_none() {
+                    let Some(img_obj_id) = img_id else {
                         let exc = heap.alloc_instance("java/lang/NullPointerException");
                         return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
-                    }
+                    };
                     if tw <= 0 || th <= 0 {
                         let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                         return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
                     }
-                    let new_num_static = if let Some(img) = context.images.get(&img_id.unwrap()) {
+                    let new_num_static = if let Some(img) = context.images.get(&img_obj_id) {
                         if img.width % tw != 0 || img.height % th != 0 {
                             let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                             return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
@@ -8269,8 +8265,7 @@ impl NativeBridge {
                 "createImage" => {
                     if descriptor.starts_with("([BII)")
                         || (args.len() == 3
-                            && args[0].as_object().is_ok()
-                            && args[0].as_object().unwrap().is_some())
+                            && matches!(args[0].as_object(), Ok(Some(_))))
                     {
                         let byte_arr_id = args[0].as_object().ok().flatten();
                         let offset = args[1].as_int().unwrap_or(0);

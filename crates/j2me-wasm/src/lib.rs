@@ -20,19 +20,34 @@ struct WasmState {
     allocations: HashMap<usize, usize>,
 }
 
+#[inline]
+fn is_allocated_range_in(allocations: &HashMap<usize, usize>, addr: usize, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    for (&base, &size) in allocations {
+        if let Some(alloc_end) = base.checked_add(size) {
+            if addr >= base && end <= alloc_end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl WasmState {
+    fn is_allocated_range(&self, addr: usize, len: usize) -> bool {
+        is_allocated_range_in(&self.allocations, addr, len)
+    }
+
     fn is_valid_memory_range(&self, addr: usize, len: usize) -> bool {
+        if self.is_allocated_range(addr, len) {
+            return true;
+        }
         let end = match addr.checked_add(len) {
             Some(e) => e,
             None => return false,
         };
-        for (&base, &size) in &self.allocations {
-            if let Some(alloc_end) = base.checked_add(size) {
-                if addr >= base && end <= alloc_end {
-                    return true;
-                }
-            }
-        }
         if let Some(ref emu) = self.emulator {
             let fb_base = emu.framebuffer_ptr() as usize;
             let fb_len = emu.framebuffer_len();
@@ -51,11 +66,59 @@ thread_local! {
 }
 
 #[inline]
+fn is_within_wasm_linear_memory(addr: usize, byte_len: usize) -> bool {
+    let Some(end) = addr.checked_add(byte_len) else {
+        return false;
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mem_bytes = core::arch::wasm32::memory_size(0).saturating_mul(65536);
+        if end > mem_bytes {
+            return false;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = end;
+    }
+    true
+}
+
+#[inline]
 fn validate_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
-    if ptr.is_null() || len == 0 || len > MAX_ABI_BUFFER_SIZE || (ptr as usize).checked_add(len).is_none() {
+    if ptr.is_null()
+        || len == 0
+        || len > MAX_ABI_BUFFER_SIZE
+        || !is_within_wasm_linear_memory(ptr as usize, len)
+    {
         return None;
     }
     Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Validates a mutable destination buffer (`*mut T`, `elem_count` elements) against:
+/// 1. Non-null & non-zero element count,
+/// 2. Natural alignment of `T`,
+/// 3. Byte-size overflow & `MAX_ABI_BUFFER_SIZE` (64 MiB),
+/// 4. WASM linear memory ceiling (`memory_size(0) * 64 KiB`), and
+/// 5. Tracked `emu_alloc_buffer` bounds in `WasmState::allocations`.
+#[inline]
+fn validate_mut_slice<'a, T>(
+    allocations: &HashMap<usize, usize>,
+    ptr: *mut T,
+    elem_count: usize,
+) -> Option<&'a mut [T]> {
+    let byte_len = elem_count.checked_mul(std::mem::size_of::<T>())?;
+    if ptr.is_null()
+        || elem_count == 0
+        || byte_len > MAX_ABI_BUFFER_SIZE
+        || !(ptr as usize).is_multiple_of(std::mem::align_of::<T>())
+        || !is_within_wasm_linear_memory(ptr as usize, byte_len)
+        || !is_allocated_range_in(allocations, ptr as usize, byte_len)
+    {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, elem_count) })
 }
 
 #[no_mangle]
@@ -300,20 +363,31 @@ pub extern "C" fn emu_set_sample_rate(sample_rate: u32) {
     });
 }
 
-/// Read audio samples (f32 PCM) directly into buffer allocated by JS
+/// Enable (`1`) or mute (`0`) emulator audio synthesis and flush queued samples when muted
 #[no_mangle]
-pub extern "C" fn emu_read_audio_samples(dest_ptr: *mut f32, max_samples: usize) -> usize {
-    if dest_ptr.is_null()
-        || max_samples == 0
-        || max_samples > 16 * 1024 * 1024
-        || !(dest_ptr as usize).is_multiple_of(std::mem::align_of::<f32>())
-    {
-        return 0;
-    }
-    let dest = unsafe { std::slice::from_raw_parts_mut(dest_ptr, max_samples) };
+pub extern "C" fn emu_set_sound(enabled: i32) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if let Some(ref mut emu) = st.emulator {
+            emu.set_sound_enabled(enabled != 0);
+        }
+    });
+}
+
+/// Read audio samples (f32 PCM) directly into a tracked buffer allocated via `emu_alloc_buffer`
+#[no_mangle]
+pub extern "C" fn emu_read_audio_samples(dest_ptr: *mut f32, max_samples: usize) -> usize {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let WasmState {
+            ref allocations,
+            ref mut emulator,
+            ..
+        } = *st;
+        let Some(dest) = validate_mut_slice(allocations, dest_ptr, max_samples) else {
+            return 0;
+        };
+        if let Some(ref mut emu) = emulator {
             emu.read_audio_samples(dest)
         } else {
             0
@@ -529,17 +603,13 @@ pub extern "C" fn emu_destroy() {
     });
 }
 
-/// Telemetry: Total virtual instructions executed
+/// Telemetry: Total virtual instructions executed (cumulative across live and completed threads)
 #[no_mangle]
 pub extern "C" fn emu_get_instructions_executed() -> u64 {
     STATE.with(|s| {
         let st = s.borrow();
         if let Some(ref emu) = st.emulator {
-            emu.scheduler
-                .threads
-                .iter()
-                .map(|t| t.instructions_executed)
-                .sum()
+            emu.scheduler.total_instructions()
         } else {
             0
         }
@@ -710,19 +780,17 @@ pub extern "C" fn emu_force_gc() -> usize {
 /// Telemetry: Write audio ring buffer statistics: [generated, consumed, dropped, underrun, overflow]
 #[no_mangle]
 pub extern "C" fn emu_get_audio_stats(out_stats: *mut u32) {
-    if out_stats.is_null() || !(out_stats as usize).is_multiple_of(std::mem::align_of::<u32>()) {
-        return;
-    }
     STATE.with(|s| {
         let st = s.borrow();
+        let Some(stats) = validate_mut_slice(&st.allocations, out_stats, 5) else {
+            return;
+        };
         if let Some(ref emu) = st.emulator {
-            unsafe {
-                *out_stats.add(0) = emu.context.audio.generated_samples as u32;
-                *out_stats.add(1) = emu.context.audio.consumed_samples as u32;
-                *out_stats.add(2) = emu.context.audio.dropped_samples as u32;
-                *out_stats.add(3) = emu.context.audio.underrun_count as u32;
-                *out_stats.add(4) = emu.context.audio.overflow_count as u32;
-            }
+            stats[0] = emu.context.audio.generated_samples as u32;
+            stats[1] = emu.context.audio.consumed_samples as u32;
+            stats[2] = emu.context.audio.dropped_samples as u32;
+            stats[3] = emu.context.audio.underrun_count as u32;
+            stats[4] = emu.context.audio.overflow_count as u32;
         }
     });
 }
@@ -1163,5 +1231,59 @@ mod tests {
         assert_eq!(emu_export_rms_len(), 0);
         assert_eq!(emu_get_framebuffer_len(), 0);
         assert!(emu_get_framebuffer_ptr().is_null());
+    }
+
+    #[test]
+    fn test_wasm_abi_audio_and_stats_reject_untracked_unaligned_and_oob_pointers() {
+        emu_init(240, 320, 44100);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if let Some(ref mut emu) = st.emulator {
+                emu.context.audio.write_sample(0.5);
+                emu.context.audio.write_sample(-0.25);
+            }
+        });
+
+        // 1. Untracked stack pointers MUST be rejected without writing
+        let mut rogue_samples = [99.0f32; 4];
+        assert_eq!(emu_read_audio_samples(rogue_samples.as_mut_ptr(), 4), 0);
+        assert_eq!(rogue_samples[0], 99.0);
+
+        let mut rogue_stats = [0xDEADBEEFu32; 5];
+        emu_get_audio_stats(rogue_stats.as_mut_ptr());
+        assert_eq!(rogue_stats[0], 0xDEADBEEF);
+
+        // 2. Tracked buffer: OOB length and unaligned pointers rejected; in-bounds succeeds
+        let audio_buf = emu_alloc_buffer(8 * std::mem::size_of::<f32>());
+        assert!(!audio_buf.is_null());
+        // OOB (requesting 9 samples in an 8-sample allocation) -> rejected
+        assert_eq!(emu_read_audio_samples(audio_buf as *mut f32, 9), 0);
+        // Unaligned (+1 byte) -> rejected
+        assert_eq!(
+            emu_read_audio_samples(unsafe { audio_buf.add(1) } as *mut f32, 2),
+            0
+        );
+        // Valid in-bounds -> reads 2 queued samples
+        assert_eq!(emu_read_audio_samples(audio_buf as *mut f32, 4), 2);
+
+        let stats_buf = emu_alloc_buffer(5 * std::mem::size_of::<u32>());
+        assert!(!stats_buf.is_null());
+        emu_get_audio_stats(stats_buf as *mut u32);
+        assert_eq!(emu_read_memory_u32(stats_buf as *const u32), 2); // 2 generated samples
+
+        // 3. Sound mute/unmute & cumulative instruction count across reaped threads
+        emu_set_sound(0);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let emu = st.emulator.as_mut().unwrap();
+            assert!(!emu.context.sound_enabled);
+            emu.scheduler.total_completed_instructions = 12345;
+        });
+        assert_eq!(emu_get_instructions_executed(), 12345);
+        emu_set_sound(1);
+
+        emu_free_buffer(audio_buf, 8 * std::mem::size_of::<f32>());
+        emu_free_buffer(stats_buf, 5 * std::mem::size_of::<u32>());
+        emu_destroy();
     }
 }

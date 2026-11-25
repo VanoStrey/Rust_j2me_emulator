@@ -182,6 +182,22 @@ impl Heap {
         id
     }
 
+    /// JLS §3.10.5 `String.intern()`: returns the canonical pooled `ObjectId` if an equal live
+    /// string is already pooled; otherwise registers `id` itself into `string_pool` and returns `id`.
+    pub fn intern_existing_string(&mut self, id: ObjectId) -> ObjectId {
+        let Some(s) = self.get_string_utf8(id) else {
+            return id;
+        };
+        if let Some(&existing_id) = self.string_pool.get(&s) {
+            if matches!(self.get(existing_id), Some(ObjectData::String(existing)) if existing == &s)
+            {
+                return existing_id;
+            }
+        }
+        self.string_pool.insert(s, id);
+        id
+    }
+
     pub fn alloc_array(&mut self, data: ArrayData) -> ObjectId {
         let default_desc = match &data {
             ArrayData::Boolean(_) => "[Z",

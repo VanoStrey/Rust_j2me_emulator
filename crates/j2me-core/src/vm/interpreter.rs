@@ -37,28 +37,38 @@ impl Interpreter {
         max_instructions: usize,
     ) -> StepResult {
         let mut executed = 0;
+        macro_rules! pop_val {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(e) => return StepResult::Error(e),
+                }
+            };
+        }
+
         let mut cached_code: Option<(usize, usize, Arc<Vec<Instruction>>)> = None;
 
         while executed < max_instructions {
-            if thread.call_stack.is_empty() {
+            let Some((top_pc, top_len, top_sync_m)) = thread
+                .call_stack
+                .last()
+                .map(|f| (f.pc, f.instructions.len(), f.sync_monitor))
+            else {
                 thread.state = ThreadState::Terminated;
                 return StepResult::ThreadFinished;
-            }
+            };
 
-            if thread.call_stack.last().unwrap().pc
-                >= thread.call_stack.last().unwrap().instructions.len()
-            {
+            if top_pc >= top_len {
                 // Reached end of method without explicit return
-                let sync_m = thread.call_stack.last().unwrap().sync_monitor;
                 thread.call_stack.pop();
                 if thread.call_stack.is_empty() {
-                    if let Some(m) = sync_m {
+                    if let Some(m) = top_sync_m {
                         thread.pending_monitor_releases.push(m);
                     }
                     thread.state = ThreadState::Terminated;
                     return StepResult::ThreadFinished;
                 }
-                if let Some(m) = sync_m {
+                if let Some(m) = top_sync_m {
                     return StepResult::MonitorExit(m);
                 }
                 cached_code = None;
@@ -67,7 +77,10 @@ impl Interpreter {
 
             let (instructions, pc) = {
                 let stack_len = thread.call_stack.len();
-                let frame = thread.call_stack.last_mut().unwrap();
+                let Some(frame) = thread.call_stack.last_mut() else {
+                    thread.state = ThreadState::Terminated;
+                    return StepResult::ThreadFinished;
+                };
                 let pc = frame.pc;
                 frame.pc += 1;
                 let ptr = Arc::as_ptr(&frame.instructions) as usize;
@@ -81,7 +94,9 @@ impl Interpreter {
                 };
                 (arc, pc)
             };
-            let instr = &instructions[pc];
+            let Some(instr) = instructions.get(pc) else {
+                return StepResult::Error(format!("Bytecode PC {} out of bounds", pc));
+            };
             executed += 1;
             thread.instructions_executed += 1;
 
@@ -102,7 +117,10 @@ impl Interpreter {
                 _ => {}
             }
 
-            let frame = thread.call_stack.last_mut().unwrap();
+            let Some(frame) = thread.call_stack.last_mut() else {
+                thread.state = ThreadState::Terminated;
+                return StepResult::ThreadFinished;
+            };
             let cur_pc = frame.pc.saturating_sub(1);
 
             match *instr {
@@ -694,198 +712,198 @@ impl Interpreter {
 
                 // Arithmetic
                 Instruction::IAdd => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a.wrapping_add(b)));
                 }
                 Instruction::LAdd => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a.wrapping_add(b)));
                 }
                 Instruction::FAdd => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(a + b));
                 }
                 Instruction::DAdd => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(a + b));
                 }
 
                 Instruction::ISub => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a.wrapping_sub(b)));
                 }
                 Instruction::LSub => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a.wrapping_sub(b)));
                 }
                 Instruction::FSub => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(a - b));
                 }
                 Instruction::DSub => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(a - b));
                 }
 
                 Instruction::IMul => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a.wrapping_mul(b)));
                 }
                 Instruction::LMul => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a.wrapping_mul(b)));
                 }
                 Instruction::FMul => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(a * b));
                 }
                 Instruction::DMul => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(a * b));
                 }
 
                 Instruction::IDiv => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     if b == 0 {
                         return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Int(a.wrapping_div(b)));
                 }
                 Instruction::LDiv => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     if b == 0 {
                         return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Long(a.wrapping_div(b)));
                 }
                 Instruction::FDiv => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(a / b));
                 }
                 Instruction::DDiv => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(a / b));
                 }
 
                 Instruction::IRem => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     if b == 0 {
                         return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Int(a.wrapping_rem(b)));
                 }
                 Instruction::LRem => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     if b == 0 {
                         return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Long(a.wrapping_rem(b)));
                 }
                 Instruction::FRem => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(a % b));
                 }
                 Instruction::DRem => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(a % b));
                 }
 
                 Instruction::INeg => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a.wrapping_neg()));
                 }
                 Instruction::LNeg => {
-                    let a = frame.pop_long().unwrap();
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a.wrapping_neg()));
                 }
                 Instruction::FNeg => {
-                    let a = frame.pop_float().unwrap();
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Float(-a));
                 }
                 Instruction::DNeg => {
-                    let a = frame.pop_double().unwrap();
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Double(-a));
                 }
 
                 // Shifts & Bitwise
                 Instruction::IShl => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a << (b & 0x1F)));
                 }
                 Instruction::LShl => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a << (b & 0x3F)));
                 }
                 Instruction::IShr => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a >> (b & 0x1F)));
                 }
                 Instruction::LShr => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a >> (b & 0x3F)));
                 }
                 Instruction::IUShr => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(((a as u32) >> (b & 0x1F)) as i32));
                 }
                 Instruction::LUShr => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(((a as u64) >> (b & 0x3F)) as i64));
                 }
                 Instruction::IAnd => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a & b));
                 }
                 Instruction::LAnd => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a & b));
                 }
                 Instruction::IOr => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a | b));
                 }
                 Instruction::LOr => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a | b));
                 }
                 Instruction::IXor => {
-                    let b = frame.pop_int().unwrap();
-                    let a = frame.pop_int().unwrap();
+                    let b = pop_val!(frame.pop_int());
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a ^ b));
                 }
                 Instruction::LXor => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Long(a ^ b));
                 }
                 Instruction::IInc { index, const_val } => {
@@ -895,70 +913,70 @@ impl Interpreter {
 
                 // Conversions
                 Instruction::I2L => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Long(a as i64));
                 }
                 Instruction::I2F => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Float(a as f32));
                 }
                 Instruction::I2D => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Double(a as f64));
                 }
                 Instruction::L2I => {
-                    let a = frame.pop_long().unwrap();
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Int(a as i32));
                 }
                 Instruction::L2F => {
-                    let a = frame.pop_long().unwrap();
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Float(a as f32));
                 }
                 Instruction::L2D => {
-                    let a = frame.pop_long().unwrap();
+                    let a = pop_val!(frame.pop_long());
                     frame.push(JavaValue::Double(a as f64));
                 }
                 Instruction::F2I => {
-                    let a = frame.pop_float().unwrap();
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Int(a as i32));
                 }
                 Instruction::F2L => {
-                    let a = frame.pop_float().unwrap();
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Long(a as i64));
                 }
                 Instruction::F2D => {
-                    let a = frame.pop_float().unwrap();
+                    let a = pop_val!(frame.pop_float());
                     frame.push(JavaValue::Double(a as f64));
                 }
                 Instruction::D2I => {
-                    let a = frame.pop_double().unwrap();
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Int(a as i32));
                 }
                 Instruction::D2L => {
-                    let a = frame.pop_double().unwrap();
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Long(a as i64));
                 }
                 Instruction::D2F => {
-                    let a = frame.pop_double().unwrap();
+                    let a = pop_val!(frame.pop_double());
                     frame.push(JavaValue::Float(a as f32));
                 }
                 Instruction::I2B => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a as i8 as i32));
                 }
                 Instruction::I2C => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a as u16 as i32));
                 }
                 Instruction::I2S => {
-                    let a = frame.pop_int().unwrap();
+                    let a = pop_val!(frame.pop_int());
                     frame.push(JavaValue::Int(a as i16 as i32));
                 }
 
                 // Comparisons
                 Instruction::LCmp => {
-                    let b = frame.pop_long().unwrap();
-                    let a = frame.pop_long().unwrap();
+                    let b = pop_val!(frame.pop_long());
+                    let a = pop_val!(frame.pop_long());
                     let res = if a > b {
                         1
                     } else if a < b {
@@ -969,8 +987,8 @@ impl Interpreter {
                     frame.push(JavaValue::Int(res));
                 }
                 Instruction::FCmpL => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     let res = if a.is_nan() || b.is_nan() {
                         -1
                     } else if a > b {
@@ -983,8 +1001,8 @@ impl Interpreter {
                     frame.push(JavaValue::Int(res));
                 }
                 Instruction::FCmpG => {
-                    let b = frame.pop_float().unwrap();
-                    let a = frame.pop_float().unwrap();
+                    let b = pop_val!(frame.pop_float());
+                    let a = pop_val!(frame.pop_float());
                     let res = if a.is_nan() || b.is_nan() || a > b {
                         1
                     } else if a < b {
@@ -995,8 +1013,8 @@ impl Interpreter {
                     frame.push(JavaValue::Int(res));
                 }
                 Instruction::DCmpL => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     let res = if a.is_nan() || b.is_nan() || a < b {
                         -1
                     } else if a > b {
@@ -1007,8 +1025,8 @@ impl Interpreter {
                     frame.push(JavaValue::Int(res));
                 }
                 Instruction::DCmpG => {
-                    let b = frame.pop_double().unwrap();
-                    let a = frame.pop_double().unwrap();
+                    let b = pop_val!(frame.pop_double());
+                    let a = pop_val!(frame.pop_double());
                     let res = if a.is_nan() || b.is_nan() || a > b {
                         1
                     } else if a < b {
@@ -1230,7 +1248,7 @@ impl Interpreter {
                     high,
                     ref targets,
                 } => {
-                    let val = frame.pop_int().unwrap();
+                    let val = pop_val!(frame.pop_int());
                     let target = if val >= low && val <= high {
                         let idx = (val as i64 - low as i64) as usize;
                         targets.get(idx).copied().unwrap_or(default_target)
@@ -1245,7 +1263,7 @@ impl Interpreter {
                     default_target,
                     ref pairs,
                 } => {
-                    let val = frame.pop_int().unwrap();
+                    let val = pop_val!(frame.pop_int());
                     let mut target = default_target;
                     for &(k, t) in pairs {
                         if k == val {
@@ -1540,7 +1558,7 @@ impl Interpreter {
                     frame.push(JavaValue::Object(Some(id)));
                 }
                 Instruction::NewArray(atype) => {
-                    let count = frame.pop_int().unwrap();
+                    let count = pop_val!(frame.pop_int());
                     if count < 0 {
                         let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
                         return Self::handle_athrow(thread, heap, class_loader, exc);
@@ -1565,7 +1583,7 @@ impl Interpreter {
                     frame.push(JavaValue::Object(Some(id)));
                 }
                 Instruction::ANewArray(ref elem_cls) => {
-                    let count = frame.pop_int().unwrap();
+                    let count = pop_val!(frame.pop_int());
                     if count < 0 {
                         let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
                         return Self::handle_athrow(thread, heap, class_loader, exc);
@@ -1621,7 +1639,7 @@ impl Interpreter {
                     }
                 }
                 Instruction::InstanceOf(ref target_class) => {
-                    let obj_ref = frame.pop_ref().unwrap();
+                    let obj_ref = pop_val!(frame.pop_ref());
                     let is_inst = obj_ref.is_some_and(|id| {
                         Self::check_object_is_instance(heap, class_loader, id, target_class)
                     });
@@ -2120,7 +2138,9 @@ impl Interpreter {
             if let Some(ref ev) = thread.last_exception_event {
                 thread.auto_healing_events.push(ev.clone());
             }
-            let failing_frame = thread.call_stack.pop().unwrap();
+            let Some(failing_frame) = thread.call_stack.pop() else {
+                return StepResult::UnhandledException(exc_id);
+            };
             if let Some(m) = failing_frame.sync_monitor {
                 thread.pending_monitor_releases.push(m);
             }
@@ -2276,5 +2296,52 @@ mod tests {
         assert!(matches!(res, StepResult::ThreadFinished));
         assert_eq!(thread.pending_monitor_releases, vec![mon_id]);
         assert_eq!(thread.state, ThreadState::Terminated);
+    }
+
+    #[test]
+    fn test_strict_mode_empty_stack_ops_return_error_without_panic() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let bad_ops = vec![
+            Instruction::IAdd,
+            Instruction::LAdd,
+            Instruction::FAdd,
+            Instruction::DAdd,
+            Instruction::INeg,
+            Instruction::IShl,
+            Instruction::I2L,
+            Instruction::LCmp,
+            Instruction::TableSwitch {
+                default_target: 0,
+                low: 0,
+                high: 0,
+                targets: vec![0],
+            },
+            Instruction::NewArray(10),
+            Instruction::ANewArray("java/lang/Object".to_string()),
+            Instruction::InstanceOf("java/lang/Object".to_string()),
+        ];
+
+        for op in bad_ops {
+            let frame = Frame::new(
+                "Malformed".to_string(),
+                "bad".to_string(),
+                "()V".to_string(),
+                Arc::new(vec![op.clone(), Instruction::Return]),
+                1,
+                2,
+                Vec::new(),
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), frame, None);
+            thread.strict_mode = true;
+            let res = Interpreter::step_slice(&mut thread, &mut cl, &mut heap, 5);
+            assert!(
+                matches!(res, StepResult::Error(_)),
+                "Expected StepResult::Error on empty stack for {:?}, got {:?}",
+                op,
+                res
+            );
+        }
     }
 }
