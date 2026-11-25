@@ -12,6 +12,16 @@ impl GarbageCollector {
         class_loader: &ClassLoader,
         extra_roots: &[ObjectId],
     ) -> usize {
+        Self::collect_with_edges(heap, threads, class_loader, extra_roots, &[])
+    }
+
+    pub fn collect_with_edges(
+        heap: &mut Heap,
+        threads: &[GreenThread],
+        class_loader: &ClassLoader,
+        extra_roots: &[ObjectId],
+        native_edges: &[(ObjectId, ObjectId)],
+    ) -> usize {
         let mut roots = Vec::new();
 
         // 1. Thread call stacks (frames, operand stacks, locals)
@@ -69,7 +79,7 @@ impl GarbageCollector {
         // 3. Extra native roots
         roots.extend_from_slice(extra_roots);
 
-        // Run mark-and-sweep
-        heap.collect_garbage(&roots)
+        // Run mark-and-sweep with conditional native edges
+        heap.collect_garbage_with_edges(&roots, native_edges)
     }
 }

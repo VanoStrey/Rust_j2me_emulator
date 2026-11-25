@@ -103,6 +103,7 @@ pub struct VmContext {
     pub draw_string_count: u32,
     pub draw_pixels_count: u32,
     next_player_id: i32,
+    pub sound_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,9 +450,26 @@ impl VmContext {
             draw_string_count: 0,
             draw_pixels_count: 0,
             next_player_id: 1,
+            sound_enabled: true,
         };
         ctx.render_standby();
         ctx
+    }
+
+    /// Total unique native pixel buffer memory (in bytes) across offscreen `Image`s and `GameCanvas` backing stores.
+    pub fn native_pixel_bytes(&self) -> usize {
+        let mut seen_arcs = std::collections::HashSet::with_capacity(self.images.len());
+        let mut total = 0usize;
+        for img in self.images.values() {
+            let ptr = std::sync::Arc::as_ptr(&img.pixels.0) as usize;
+            if seen_arcs.insert(ptr) {
+                total = total.saturating_add(img.pixels.len().saturating_mul(4));
+            }
+        }
+        for buf in self.game_canvas_buffers.values() {
+            total = total.saturating_add(buf.len().saturating_mul(4));
+        }
+        total
     }
 
     pub fn add_command(

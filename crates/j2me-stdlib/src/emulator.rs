@@ -88,6 +88,8 @@ pub struct EmulatorSaveState {
     pub rms: crate::midp::rms::record_store::RmsManager,
 }
 
+pub const DEFAULT_GC_BYTE_WATERMARK: usize = 4 * 1024 * 1024;
+
 pub struct J2meEmulator {
     pub heap: Heap,
     pub class_loader: ClassLoader,
@@ -101,6 +103,7 @@ pub struct J2meEmulator {
     /// Last displayable the input queue was bound to; a change flushes it.
     last_displayable: Option<ObjectId>,
     pub gc_count: usize,
+    pub next_gc_bytes: usize,
     pub target_fps: u32,
     pub max_repaints_per_tick: u32,
 }
@@ -167,8 +170,23 @@ impl J2meEmulator {
             input: KeyInput::new(),
             last_displayable: None,
             gc_count: 0,
+            next_gc_bytes: DEFAULT_GC_BYTE_WATERMARK,
             target_fps: 30,
             max_repaints_per_tick: 1,
+        }
+    }
+
+    /// Total estimated guest heap + native offscreen pixel memory in bytes.
+    pub fn total_managed_bytes(&self) -> usize {
+        self.heap
+            .estimated_bytes()
+            .saturating_add(self.context.native_pixel_bytes())
+    }
+
+    pub fn set_sound_enabled(&mut self, enabled: bool) {
+        self.context.sound_enabled = enabled;
+        if !enabled {
+            self.context.audio.clear();
         }
     }
 
@@ -1031,9 +1049,10 @@ impl J2meEmulator {
             eprintln!("[STATE] t={} {:?}", self.scheduler.current_time_ms, states);
         }
 
-        // Mark-and-Sweep Garbage Collection (periodic or on heap threshold)
+        // Mark-and-Sweep Garbage Collection (periodic, object count, or adaptive byte watermark)
         if (self.scheduler.current_time_ms % 4000 < 20 && self.heap.live_objects() > 2000)
             || self.heap.live_objects() > 25000
+            || self.total_managed_bytes() >= self.next_gc_bytes
         {
             self.force_gc();
         }
@@ -1044,16 +1063,21 @@ impl J2meEmulator {
             + self.context.audio_sample_remainder;
         let audio_samples_per_frame = exact_samples.floor().max(0.0) as usize;
         self.context.audio_sample_remainder = exact_samples - (audio_samples_per_frame as f64);
-        let active_player_keys: Vec<j2me_core::heap::object::ObjectId> =
-            self.context.players.keys().copied().collect();
 
-        // Honest synchronous component-wise mixing across all active players
-        let mut mixed_frame = vec![0.0f32; audio_samples_per_frame];
-        let mut any_player_rendered = false;
-        let mut player_buf = Vec::with_capacity(audio_samples_per_frame);
+        let has_started_player = audio_samples_per_frame > 0
+            && self
+                .context
+                .players
+                .values()
+                .any(|p| p.state == crate::media::manager::STATE_STARTED);
 
-        for key in active_player_keys {
-            if let Some(player) = self.context.players.get_mut(&key) {
+        if has_started_player {
+            // Honest synchronous component-wise mixing across all active players
+            let mut mixed_frame = vec![0.0f32; audio_samples_per_frame];
+            let mut any_player_rendered = false;
+            let mut player_buf = Vec::with_capacity(audio_samples_per_frame);
+
+            for player in self.context.players.values_mut() {
                 if player.state == crate::media::manager::STATE_STARTED {
                     player_buf.clear();
                     player.render_audio_samples(audio_samples_per_frame, &mut player_buf);
@@ -1067,11 +1091,11 @@ impl J2meEmulator {
                     }
                 }
             }
-        }
 
-        if any_player_rendered {
-            for s in mixed_frame {
-                self.context.audio.write_sample(s.clamp(-1.0, 1.0));
+            if any_player_rendered && self.context.sound_enabled {
+                for s in mixed_frame {
+                    self.context.audio.write_sample(s.clamp(-1.0, 1.0));
+                }
             }
         }
         self.context.audio_time_us += t_audio.elapsed_micros();
@@ -1121,103 +1145,125 @@ impl J2meEmulator {
     pub fn force_gc(&mut self) -> usize {
         self.gc_count += 1;
         let mut roots = Vec::new();
+        let mut native_edges = Vec::new();
+
+        // 1. Strong runtime roots: active displayable, MIDlet instance, UI event queue, active timers,
+        // actively playing audio Players, and contended/owned monitors.
         if let Some(id) = self.context.current_displayable {
             roots.push(id);
         }
         if let Some(id) = self.midlet_obj {
             roots.push(id);
         }
-        for &p_id in self.context.players.keys() {
-            roots.push(p_id);
+        self.context.ui_queue.gc_roots(&mut roots);
+        self.context.timers.gc_roots(&mut roots);
+
+        for (&p_id, player) in &self.context.players {
+            if player.state == crate::media::manager::STATE_STARTED {
+                roots.push(p_id);
+            }
         }
-        for &mon_id in self.scheduler.monitors.keys() {
-            roots.push(mon_id);
+        for (&mon_id, mon) in &self.scheduler.monitors {
+            if mon.owner.is_some() || !mon.wait_set.is_empty() || !mon.entry_set.is_empty() {
+                roots.push(mon_id);
+            }
         }
+        if let Some(
+            crate::bridge::context::GraphicsTarget::Image(id)
+            | crate::bridge::context::GraphicsTarget::GameCanvas(id),
+        ) = self.context.m3g_bound_target
+        {
+            roots.push(id);
+        }
+
+        // 2. Conditional native peer edges (`parent -> child` traversed iff `parent` is marked live).
+        // Native peer keys themselves are NOT pinned as strong roots so unreachable objects are swept.
         for (&g_id, gc) in &self.context.graphics_contexts {
-            if self.heap.get(g_id).is_some() {
-                match gc.target {
-                    crate::bridge::context::GraphicsTarget::Image(img_id) => {
-                        roots.push(img_id);
-                    }
-                    crate::bridge::context::GraphicsTarget::GameCanvas(cid) => {
-                        roots.push(cid);
-                    }
-                    _ => {}
+            match gc.target {
+                crate::bridge::context::GraphicsTarget::Image(img_id) => {
+                    native_edges.push((g_id, img_id));
                 }
+                crate::bridge::context::GraphicsTarget::GameCanvas(cid) => {
+                    native_edges.push((g_id, cid));
+                }
+                _ => {}
+            }
+        }
+        for (&dg_id, &g_id) in &self.context.dg_to_graphics {
+            native_edges.push((dg_id, g_id));
+        }
+        for (&disp_id, cmds) in &self.context.displayable_commands {
+            if let Some(listener) = cmds.listener {
+                native_edges.push((disp_id, listener));
+            }
+            for &cmd_id in &cmds.commands {
+                native_edges.push((disp_id, cmd_id));
             }
         }
         for (&l_id, list) in &self.context.lists {
-            roots.push(l_id);
             if let Some(cmd) = list.select_command {
-                roots.push(cmd);
+                native_edges.push((l_id, cmd));
             }
             for elem in &list.elements {
                 if let Some(img) = elem.image_part {
-                    roots.push(img);
+                    native_edges.push((l_id, img));
                 }
             }
         }
-        for &tb_id in self.context.text_boxes.keys() {
-            roots.push(tb_id);
-        }
         for (&f_id, form) in &self.context.forms {
-            roots.push(f_id);
             for &item_id in &form.items {
-                roots.push(item_id);
+                native_edges.push((f_id, item_id));
             }
         }
-        for &si_id in self.context.string_items.keys() {
-            roots.push(si_id);
+        for (&si_id, si) in &self.context.string_items {
+            if let Some(font_id) = si.font {
+                native_edges.push((si_id, font_id));
+            }
         }
         for (&tl_id, tl) in &self.context.tiled_layers {
-            roots.push(tl_id);
             if let Some(iid) = tl.image_id {
-                roots.push(iid);
+                native_edges.push((tl_id, iid));
             }
-        }
-        for &spr_id in self.context.sprites.keys() {
-            roots.push(spr_id);
-        }
-        for &d_id in self.context.dates.keys() {
-            roots.push(d_id);
-        }
-        for &vc_id in self.context.volume_controls.keys() {
-            roots.push(vc_id);
-        }
-        for (&p_id, &vc_id) in &self.context.player_volume_controls {
-            roots.push(p_id);
-            roots.push(vc_id);
-        }
-        for (&parent_id, children) in &self.context.m3g_children {
-            roots.push(parent_id);
-            for &c in children {
-                roots.push(c);
-            }
-        }
-        for &md_id in self.context.message_digests.keys() {
-            roots.push(md_id);
         }
         for (&lm_id, lm) in &self.context.layer_managers {
-            roots.push(lm_id);
             for &layer_id in &lm.layers {
-                roots.push(layer_id);
+                native_edges.push((lm_id, layer_id));
             }
         }
-        let collected = j2me_core::gc::GarbageCollector::collect(
+        for (&parent_id, children) in &self.context.m3g_children {
+            for &c in children {
+                native_edges.push((parent_id, c));
+                native_edges.push((c, parent_id));
+            }
+        }
+        for (&p_id, &vc_id) in &self.context.player_volume_controls {
+            native_edges.push((p_id, vc_id));
+            native_edges.push((vc_id, p_id));
+        }
+        for (&vc_id, vc) in &self.context.volume_controls {
+            if let Some(p_id) = vc.player_obj {
+                native_edges.push((vc_id, p_id));
+            }
+        }
+
+        let collected = j2me_core::gc::GarbageCollector::collect_with_edges(
             &mut self.heap,
             &self.scheduler.threads,
             &self.class_loader,
             &roots,
+            &native_edges,
         );
+
+        // 3. Sweep unmarked native peers across all VmContext & Scheduler maps.
         self.context
             .images
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context
             .graphics_contexts
             .retain(|id, _| self.heap.get(*id).is_some());
-        self.context
-            .dg_to_graphics
-            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context.dg_to_graphics.retain(|dg_id, g_id| {
+            self.heap.get(*dg_id).is_some() && self.heap.get(*g_id).is_some()
+        });
         self.context
             .lists
             .retain(|id, _| self.heap.get(*id).is_some());
@@ -1245,19 +1291,42 @@ impl J2meEmulator {
         self.context
             .m3g_transforms
             .retain(|id, _| self.heap.get(*id).is_some());
-        self.context
-            .m3g_children
-            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context.m3g_children.retain(|id, children| {
+            if self.heap.get(*id).is_none() {
+                return false;
+            }
+            children.retain(|c| self.heap.get(*c).is_some());
+            true
+        });
         self.context
             .volume_controls
             .retain(|id, _| self.heap.get(*id).is_some());
+        self.context.player_volume_controls.retain(|p_id, vc_id| {
+            self.heap.get(*p_id).is_some() && self.heap.get(*vc_id).is_some()
+        });
         self.context
-            .player_volume_controls
+            .players
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context
             .message_digests
             .retain(|id, _| self.heap.get(*id).is_some());
+        self.context.displayable_commands.retain(|id, cmds| {
+            if self.heap.get(*id).is_none() {
+                return false;
+            }
+            cmds.commands.retain(|c| self.heap.get(*c).is_some());
+            if let Some(l) = cmds.listener {
+                if self.heap.get(l).is_none() {
+                    cmds.listener = None;
+                }
+            }
+            true
+        });
         self.context.timers.purge_dead_objects(&self.heap);
+        self.scheduler.monitors.retain(|id, m| {
+            self.heap.get(*id).is_some()
+                && (m.owner.is_some() || !m.wait_set.is_empty() || !m.entry_set.is_empty())
+        });
 
         let active_gc_targets: std::collections::HashSet<j2me_core::heap::object::ObjectId> = self
             .context
@@ -1274,6 +1343,11 @@ impl J2meEmulator {
         self.context
             .game_canvas_suppress_keys
             .retain(|id, _| self.heap.get(*id).is_some());
+
+        let live_bytes = self.total_managed_bytes();
+        self.next_gc_bytes = live_bytes
+            .saturating_add(live_bytes / 2)
+            .max(DEFAULT_GC_BYTE_WATERMARK);
 
         collected
     }

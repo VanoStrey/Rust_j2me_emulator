@@ -368,8 +368,15 @@ impl NativeBridge {
                     let id = heap.alloc_instance("java/lang/Runtime");
                     return Ok(Some(JavaValue::Object(Some(id))));
                 }
-                "totalMemory" => return Ok(Some(JavaValue::Long(32 * 1024 * 1024))), // 32MB
-                "freeMemory" => return Ok(Some(JavaValue::Long(16 * 1024 * 1024))),  // 16MB
+                "totalMemory" => return Ok(Some(JavaValue::Long(16 * 1024 * 1024))), // 16 MiB ceiling
+                "freeMemory" => {
+                    let used = heap
+                        .estimated_bytes()
+                        .saturating_add(context.native_pixel_bytes());
+                    let total = 16usize * 1024 * 1024;
+                    let free = total.saturating_sub(used).max(256 * 1024);
+                    return Ok(Some(JavaValue::Long(free as i64)));
+                }
                 "gc" => return Ok(None),
                 _ => {}
             }
@@ -2331,8 +2338,11 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Object(Some(sid))));
                 }
                 "intern" => {
-                    // JLS: String.intern() returns the string instance itself
                     if let Some(r_id) = receiver {
+                        if let Some(s) = heap.get_string_utf8(r_id) {
+                            let interned = heap.intern_string(&s);
+                            return Ok(Some(JavaValue::Object(Some(interned))));
+                        }
                         return Ok(Some(JavaValue::Object(Some(r_id))));
                     }
                     return Ok(Some(JavaValue::NULL));

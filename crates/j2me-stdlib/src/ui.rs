@@ -316,6 +316,25 @@ impl UiEventQueue {
         self.events.clear();
         self.paint_pending = None;
     }
+
+    /// Collects all `ObjectId`s referenced by pending UI events (`CallSerially`, `Paint`, `Key`,
+    /// `Pointer`, `ShowNotify`, `HideNotify`) so GC never collects queued callbacks or targets.
+    pub fn gc_roots(&self, out: &mut Vec<ObjectId>) {
+        if let Some(p) = self.paint_pending {
+            out.push(p);
+        }
+        for ev in &self.events {
+            match *ev {
+                UiEvent::CallSerially(id)
+                | UiEvent::Paint(id)
+                | UiEvent::ShowNotify(id)
+                | UiEvent::HideNotify(id) => out.push(id),
+                UiEvent::Key { displayable, .. } | UiEvent::Pointer { displayable, .. } => {
+                    out.push(displayable);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

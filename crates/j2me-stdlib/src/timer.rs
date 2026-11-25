@@ -149,6 +149,25 @@ impl TimerManager {
         });
     }
 
+    /// Collects strong GC roots for all non-cancelled timers and their actively `Scheduled` tasks.
+    pub fn gc_roots(&self, out: &mut Vec<ObjectId>) {
+        for timer in self.timers.values() {
+            if timer.cancelled {
+                continue;
+            }
+            let mut has_scheduled = false;
+            for task in &timer.tasks {
+                if task.state == TaskState::Scheduled {
+                    out.push(task.task_id);
+                    has_scheduled = true;
+                }
+            }
+            if has_scheduled {
+                out.push(timer.timer_id);
+            }
+        }
+    }
+
     pub fn scheduled_execution_time(&self, task_id: ObjectId) -> Option<u64> {
         if let Some(timer_id) = self.task_to_timer.get(&task_id) {
             if let Some(timer) = self.timers.get(timer_id) {

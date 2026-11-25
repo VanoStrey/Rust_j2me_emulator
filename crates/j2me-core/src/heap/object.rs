@@ -1,6 +1,6 @@
 use super::value::JavaValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
@@ -35,6 +35,20 @@ impl ArrayData {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            ArrayData::Boolean(v) => v.len(),
+            ArrayData::Byte(v) => v.len(),
+            ArrayData::Char(v) => v.len() * 2,
+            ArrayData::Short(v) => v.len() * 2,
+            ArrayData::Int(v) => v.len() * 4,
+            ArrayData::Long(v) => v.len() * 8,
+            ArrayData::Float(v) => v.len() * 4,
+            ArrayData::Double(v) => v.len() * 8,
+            ArrayData::Reference(v) => v.len() * 4,
+        }
     }
 }
 
@@ -84,6 +98,14 @@ impl ObjectData {
         match self {
             ObjectData::Array(arr) => Some(arr),
             _ => None,
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            ObjectData::Instance(inst) => 32 + inst.class_name.len() + inst.fields.len() * 24,
+            ObjectData::Array(arr) => 24 + arr.byte_size(),
+            ObjectData::String(s) => 24 + s.len() * 2,
         }
     }
 }
@@ -377,44 +399,97 @@ impl Heap {
         }
     }
 
+    /// Estimated live guest heap bytes across all non-free object slots.
+    pub fn estimated_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .skip(1)
+            .filter_map(|s| s.as_ref())
+            .map(ObjectData::estimated_bytes)
+            .sum()
+    }
+
+    pub fn interned_string_count(&self) -> usize {
+        self.string_pool.len()
+    }
+
     /// Mark-and-sweep garbage collection from root ObjectIds
     pub fn collect_garbage(&mut self, roots: &[ObjectId]) -> usize {
-        let mut marked = HashSet::new();
-        let mut queue: Vec<ObjectId> = roots.to_vec();
-        for &interned_id in self.string_pool.values() {
-            queue.push(interned_id);
+        self.collect_garbage_with_edges(roots, &[])
+    }
+
+    /// Exact mark-and-sweep garbage collection with conditional native peer edges (`parent -> child`
+    /// traversed iff `parent` is marked live) and weak `string_pool` pruning.
+    pub fn collect_garbage_with_edges(
+        &mut self,
+        roots: &[ObjectId],
+        native_edges: &[(ObjectId, ObjectId)],
+    ) -> usize {
+        let slot_count = self.slots.len();
+        let mut marked = vec![false; slot_count];
+        let mut edge_map: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+        for &(src, dst) in native_edges {
+            if src.0 != 0 && dst.0 != 0 {
+                edge_map.entry(src).or_default().push(dst);
+            }
         }
 
+        let mut queue: Vec<ObjectId> = roots.to_vec();
+
         while let Some(id) = queue.pop() {
-            if marked.insert(id) {
-                if let Some(obj) = self.get(id) {
-                    match obj {
-                        ObjectData::Instance(inst) => {
-                            for val in inst.fields.values() {
-                                if let JavaValue::Object(Some(child_id)) = val {
-                                    if !marked.contains(child_id) {
-                                        queue.push(*child_id);
-                                    }
+            let idx = id.0 as usize;
+            if idx == 0 || idx >= slot_count || marked[idx] {
+                continue;
+            }
+            if self.slots[idx].is_none() {
+                continue;
+            }
+            marked[idx] = true;
+
+            if let Some(obj) = self.slots[idx].as_ref() {
+                match obj {
+                    ObjectData::Instance(inst) => {
+                        for val in inst.fields.values() {
+                            if let JavaValue::Object(Some(child_id)) = val {
+                                let cidx = child_id.0 as usize;
+                                if cidx > 0 && cidx < slot_count && !marked[cidx] {
+                                    queue.push(*child_id);
                                 }
                             }
                         }
-                        ObjectData::Array(ArrayData::Reference(refs)) => {
-                            for child in refs.iter().flatten() {
-                                if !marked.contains(child) {
-                                    queue.push(*child);
-                                }
+                    }
+                    ObjectData::Array(ArrayData::Reference(refs)) => {
+                        for child in refs.iter().flatten() {
+                            let cidx = child.0 as usize;
+                            if cidx > 0 && cidx < slot_count && !marked[cidx] {
+                                queue.push(*child);
                             }
                         }
-                        _ => {}
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(children) = edge_map.get(&id) {
+                for &child_id in children {
+                    let cidx = child_id.0 as usize;
+                    if cidx > 0 && cidx < slot_count && !marked[cidx] {
+                        queue.push(child_id);
                     }
                 }
             }
         }
 
+        // Weak intern table sweep: drop unmarked interned strings before freeing slots
+        self.string_pool.retain(|_, id| {
+            let idx = id.0 as usize;
+            idx > 0 && idx < slot_count && marked[idx]
+        });
+
         let mut collected = 0;
-        for i in 1..self.slots.len() {
-            let id = ObjectId(i as u32);
-            if self.slots[i].is_some() && !marked.contains(&id) {
+        for (i, is_marked) in marked.iter().enumerate().skip(1) {
+            if self.slots[i].is_some() && !*is_marked {
+                let id = ObjectId(i as u32);
                 self.slots[i] = None;
                 self.array_types.remove(&id);
                 self.free_list.push(id.0);
