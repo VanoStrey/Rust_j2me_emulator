@@ -17,32 +17,58 @@ static CP1251_TABLE: [u16; 128] = [
     0x044C, 0x044D, 0x044E, 0x044F,
 ];
 
-pub fn decode_bytes(bytes: &[u8], encoding: &str) -> String {
-    let enc = encoding.to_ascii_lowercase();
-    match enc.as_str() {
-        "windows-1251" | "cp1251" | "win-1251" => {
-            let mut u16_chars = Vec::with_capacity(bytes.len());
-            for &b in bytes {
-                if b < 0x80 {
-                    u16_chars.push(b as u16);
-                } else {
-                    u16_chars.push(CP1251_TABLE[(b - 0x80) as usize]);
-                }
-            }
-            String::from_utf16_lossy(&u16_chars)
+pub fn decode_cp1251(bytes: &[u8]) -> String {
+    let mut u16_chars = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 {
+            u16_chars.push(b as u16);
+        } else {
+            u16_chars.push(CP1251_TABLE[(b - 0x80) as usize]);
         }
-        "iso-8859-1" | "latin1" | "iso_8859_1" => bytes.iter().map(|&b| b as char).collect(),
+    }
+    String::from_utf16_lossy(&u16_chars)
+}
+
+pub fn decode_bytes(bytes: &[u8], encoding: &str) -> String {
+    let enc = encoding.trim().to_ascii_lowercase();
+    match enc.as_str() {
+        "windows-1251" | "cp1251" | "win-1251" | "cp-1251" => decode_cp1251(bytes),
+        "iso-8859-1" | "latin1" | "iso_8859_1" | "8859_1" | "ascii" | "us-ascii" => {
+            bytes.iter().map(|&b| b as char).collect()
+        }
+        "utf-16be" | "utf16be" | "unicodebigunmarked" => {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
+        "utf-16le" | "utf16le" | "unicodelittleunmarked" => {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
         _ => {
-            // Default to UTF-8 lossy
-            String::from_utf8_lossy(bytes).into_owned()
+            // Try strict/modified UTF-8 first; if invalid UTF-8 and high bytes look like CP1251, decode as CP1251
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                s.to_string()
+            } else {
+                decode_cp1251(bytes)
+            }
         }
     }
 }
 
 pub fn encode_string(s: &str, encoding: &str) -> Vec<u8> {
-    let enc = encoding.to_ascii_lowercase();
+    let enc = encoding.trim().to_ascii_lowercase();
     match enc.as_str() {
-        "windows-1251" | "cp1251" | "win-1251" => {
+        "windows-1251" | "cp1251" | "win-1251" | "cp-1251" => {
             let mut res = Vec::with_capacity(s.len());
             for ch in s.chars() {
                 let code = ch as u32;
@@ -64,7 +90,7 @@ pub fn encode_string(s: &str, encoding: &str) -> Vec<u8> {
             }
             res
         }
-        "iso-8859-1" | "latin1" => s
+        "iso-8859-1" | "latin1" | "iso_8859_1" | "8859_1" | "ascii" | "us-ascii" => s
             .chars()
             .map(|c| if (c as u32) < 256 { c as u8 } else { b'?' })
             .collect(),

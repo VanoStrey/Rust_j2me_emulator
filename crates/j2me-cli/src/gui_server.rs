@@ -80,6 +80,7 @@ fn handle_connection(
     jar_path: &Path,
     jad_path: Option<&Path>,
 ) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut buffer = [0u8; 4096];
     let n = match stream.read(&mut buffer) {
         Ok(n) if n > 0 => n,
@@ -117,16 +118,25 @@ fn handle_connection(
         return;
     }
 
-    // 2. Static web files
+    // 2. Static web files (with strict path traversal confinement)
     let rel_path = if req_path == "/" || req_path == "/index.html" {
         "index.html"
     } else {
         req_path.trim_start_matches('/')
     };
 
-    let target_file = web_dir.join(rel_path);
+    if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
+        send_404(&mut stream);
+        return;
+    }
 
-    if target_file.is_file() {
+    let target_file = web_dir.join(rel_path);
+    let allowed = match (web_dir.canonicalize(), target_file.canonicalize()) {
+        (Ok(base), Ok(target)) => target.starts_with(&base) && target.is_file(),
+        _ => false,
+    };
+
+    if allowed {
         let mime = get_mime_type(&target_file);
         serve_file(&mut stream, &target_file, mime, method == "HEAD");
     } else {
@@ -141,7 +151,6 @@ fn serve_file(stream: &mut TcpStream, file_path: &Path, mime: &str, head_only: b
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: {}\r\n\
                  Content-Length: {}\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
                  Cross-Origin-Opener-Policy: same-origin\r\n\
                  Cross-Origin-Embedder-Policy: require-corp\r\n\
                  Cache-Control: no-cache\r\n\

@@ -1,6 +1,7 @@
 use super::object::ObjectId;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum JavaValue {
     Int(i32),
     Long(i64),

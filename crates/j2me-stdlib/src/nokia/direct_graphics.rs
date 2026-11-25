@@ -87,9 +87,9 @@ impl DirectGraphics {
 
         let mut min_y = i32::MAX;
         let mut max_y = i32::MIN;
-        for i in 0..n_points {
-            min_y = min_y.min(y_points[i]);
-            max_y = max_y.max(y_points[i]);
+        for &yp in &y_points[..n_points] {
+            min_y = min_y.min(yp);
+            max_y = max_y.max(yp);
         }
 
         let abs_min_y = (min_y + g.trans_y).max(g.clip_y);
@@ -121,11 +121,23 @@ impl DirectGraphics {
             while idx + 1 < node_x.len() {
                 let x1 = (node_x[idx] + g.trans_x).max(g.clip_x);
                 let x2 = (node_x[idx + 1] + g.trans_x).min(g.clip_x + g.clip_w - 1);
+                let alpha = (color >> 24) & 0xFF;
 
-                for px in x1..=x2 {
-                    let pixel_idx = (y * g.width + px) as usize;
-                    if pixel_idx < pixels.len() {
-                        pixels[pixel_idx] = color;
+                if alpha == 0 {
+                    // fully transparent
+                } else if alpha == 255 {
+                    for px in x1..=x2 {
+                        let pixel_idx = (y * g.width + px) as usize;
+                        if pixel_idx < pixels.len() {
+                            pixels[pixel_idx] = color;
+                        }
+                    }
+                } else {
+                    for px in x1..=x2 {
+                        let pixel_idx = (y * g.width + px) as usize;
+                        if pixel_idx < pixels.len() {
+                            pixels[pixel_idx] = blend_pixels(pixels[pixel_idx], color);
+                        }
                     }
                 }
                 idx += 2;
@@ -134,6 +146,7 @@ impl DirectGraphics {
     }
 
     /// Nokia drawPixels for int array in ARGB8888 or other formats
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pixels_int(
         g: &Graphics,
         pixels: &mut [u32],
@@ -197,6 +210,7 @@ impl DirectGraphics {
     }
 
     /// Nokia drawPixels for short array in 4444, 565, 444, 1555 formats
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pixels_short(
         g: &Graphics,
         pixels: &mut [u32],
@@ -260,6 +274,7 @@ impl DirectGraphics {
     }
 
     /// Nokia drawPixels for byte array in gray and RGB332 formats
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pixels_byte(
         g: &Graphics,
         pixels: &mut [u32],
@@ -440,6 +455,7 @@ impl DirectGraphics {
     }
 
     /// Nokia getPixels for int array
+    #[allow(clippy::too_many_arguments)]
     pub fn get_pixels_int(
         g: &Graphics,
         pixels: &[u32],
@@ -491,6 +507,7 @@ impl DirectGraphics {
     }
 
     /// Nokia getPixels for short array
+    #[allow(clippy::too_many_arguments)]
     pub fn get_pixels_short(
         g: &Graphics,
         pixels: &[u32],
@@ -537,6 +554,7 @@ impl DirectGraphics {
     }
 
     /// Nokia getPixels for byte array
+    #[allow(clippy::too_many_arguments)]
     pub fn get_pixels_byte(
         g: &Graphics,
         pixels: &[u32],
@@ -596,7 +614,7 @@ impl DirectGraphics {
             return;
         }
 
-        let rot = manipulation & 0xFF;
+        let rot = manipulation & 0x1FFF;
         let (target_w, target_h) = match rot {
             90 | 270 => (img.height, img.width),
             _ => (img.width, img.height),
@@ -784,16 +802,22 @@ pub fn encode_short_pixel(r: u8, g: u8, b: u8, a: u8, format: i32) -> u16 {
 }
 
 #[inline(always)]
+fn div255_fast(x: u32) -> u8 {
+    let v = x + 128;
+    ((v + (v >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
 fn blend_pixels(bg: u32, fg: u32) -> u32 {
-    let (br, bg_g, bb, _) = unpack_rgba(bg);
+    let (br, bg_g, bb, ba) = unpack_rgba(bg);
     let (fr, fg_g, fb, fa) = unpack_rgba(fg);
     let alpha = fa as u32;
     let inv_alpha = 255 - alpha;
 
-    let r = ((fr as u32 * alpha + br as u32 * inv_alpha) / 255) as u8;
-    let g = ((fg_g as u32 * alpha + bg_g as u32 * inv_alpha) / 255) as u8;
-    let b = ((fb as u32 * alpha + bb as u32 * inv_alpha) / 255) as u8;
-    make_rgba(r, g, b, 255)
+    let r = div255_fast(fr as u32 * alpha + br as u32 * inv_alpha);
+    let g = div255_fast(fg_g as u32 * alpha + bg_g as u32 * inv_alpha);
+    let b = div255_fast(fb as u32 * alpha + bb as u32 * inv_alpha);
+    make_rgba(r, g, b, fa.max(ba))
 }
 
 #[inline(always)]
@@ -843,9 +867,9 @@ pub fn encode_byte_pixel(r: u8, g: u8, b: u8, _a: u8, format: i32) -> u8 {
             }
         }
         TYPE_BYTE_332_RGB => {
-            (((r as u8 >> 5) & 0x07) << 5)
-                | (((g as u8 >> 5) & 0x07) << 2)
-                | ((b as u8 >> 6) & 0x03)
+            (((r >> 5) & 0x07) << 5)
+                | (((g >> 5) & 0x07) << 2)
+                | ((b >> 6) & 0x03)
         }
         _ => ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8,
     }

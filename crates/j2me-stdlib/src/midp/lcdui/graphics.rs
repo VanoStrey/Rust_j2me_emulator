@@ -10,7 +10,7 @@ pub const TOP: i32 = 16;
 pub const BOTTOM: i32 = 32;
 pub const BASELINE: i32 = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Graphics {
     pub width: i32,
     pub height: i32,
@@ -117,28 +117,44 @@ impl Graphics {
     }
 
     pub fn fill_rect(&self, pixels: &mut [u32], x: i32, y: i32, w: i32, h: i32) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || self.width <= 0 || self.height <= 0 {
             return;
         }
         let abs_x = x + self.trans_x;
         let abs_y = y + self.trans_y;
 
-        let x1 = abs_x.max(self.clip_x);
-        let y1 = abs_y.max(self.clip_y);
-        let x2 = (abs_x + w).min(self.clip_x + self.clip_w);
-        let y2 = (abs_y + h).min(self.clip_y + self.clip_h);
+        let x1 = abs_x.max(self.clip_x).max(0);
+        let y1 = abs_y.max(self.clip_y).max(0);
+        let x2 = (abs_x + w).min(self.clip_x + self.clip_w).min(self.width);
+        let y2 = (abs_y + h).min(self.clip_y + self.clip_h).min(self.height);
+        if x1 >= x2 || y1 >= y2 {
+            return;
+        }
 
         let color = self.current_color;
         let (_, _, _, a) = unpack_rgba(color);
+        if a == 0 {
+            return;
+        }
 
-        for py in y1..y2 {
-            let row_start = (py * self.width) as usize;
-            for px in x1..x2 {
-                let idx = row_start + px as usize;
-                if a == 255 {
-                    pixels[idx] = color;
-                } else if a > 0 {
-                    pixels[idx] = blend_pixels(pixels[idx], color);
+        let stride = self.width as usize;
+        let x1_u = x1 as usize;
+        let x2_u = x2 as usize;
+
+        if a == 255 {
+            for py in y1 as usize..y2 as usize {
+                let row_start = py * stride;
+                let end = (row_start + x2_u).min(pixels.len());
+                let start = (row_start + x1_u).min(end);
+                pixels[start..end].fill(color);
+            }
+        } else {
+            for py in y1 as usize..y2 as usize {
+                let row_start = py * stride;
+                let end = (row_start + x2_u).min(pixels.len());
+                let start = (row_start + x1_u).min(end);
+                for dst in &mut pixels[start..end] {
+                    *dst = blend_pixels(*dst, color);
                 }
             }
         }
@@ -196,6 +212,7 @@ impl Graphics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_round_rect(
         &self,
         pixels: &mut [u32],
@@ -271,6 +288,7 @@ impl Graphics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_round_rect(
         &self,
         pixels: &mut [u32],
@@ -304,6 +322,7 @@ impl Graphics {
         self.draw_arc(pixels, x, y + h - ry * 2, rx * 2, ry * 2, 180, 90);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_arc(
         &self,
         pixels: &mut [u32],
@@ -351,6 +370,7 @@ impl Graphics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_arc(
         &self,
         pixels: &mut [u32],
@@ -361,7 +381,7 @@ impl Graphics {
         start_angle: i32,
         arc_angle: i32,
     ) {
-        if w <= 0 || h <= 0 || arc_angle == 0 {
+        if w <= 0 || h <= 0 || arc_angle == 0 || self.width <= 0 || self.height <= 0 {
             return;
         }
         let cx = x + self.trans_x + w / 2;
@@ -374,16 +394,24 @@ impl Graphics {
         let abs_x = x + self.trans_x;
         let abs_y = y + self.trans_y;
 
-        let x1 = abs_x.max(self.clip_x);
-        let y1 = abs_y.max(self.clip_y);
-        let x2 = (abs_x + w).min(self.clip_x + self.clip_w);
-        let y2 = (abs_y + h).min(self.clip_y + self.clip_h);
+        let x1 = abs_x.max(self.clip_x).max(0);
+        let y1 = abs_y.max(self.clip_y).max(0);
+        let x2 = (abs_x + w).min(self.clip_x + self.clip_w).min(self.width);
+        let y2 = (abs_y + h).min(self.clip_y + self.clip_h).min(self.height);
 
         let color = self.current_color;
         let (_, _, _, a) = unpack_rgba(color);
+        if a == 0 {
+            return;
+        }
 
-        let norm_start = ((start_angle % 360) + 360) % 360;
-        let norm_end = norm_start + arc_angle;
+        let (eff_start, eff_sweep) = if arc_angle < 0 {
+            (start_angle + arc_angle, -arc_angle)
+        } else {
+            (start_angle, arc_angle)
+        };
+        let norm_start = eff_start.rem_euclid(360);
+        let norm_end = norm_start + eff_sweep;
 
         for py in y1..y2 {
             let dy = (cy - py) as f32;
@@ -396,9 +424,9 @@ impl Graphics {
             for px in x1..x2 {
                 let dx = (px - cx) as f32;
                 if (dx * dx) / rx_sq + dy_term <= 1.0 {
-                    let angle_deg = dx.atan2(dy).to_degrees();
-                    let deg = (angle_deg as i32 + 360) % 360;
-                    if arc_angle.abs() < 360 {
+                    let angle_deg = dy.atan2(dx).to_degrees();
+                    let deg = (angle_deg.round() as i32).rem_euclid(360);
+                    if eff_sweep < 360 {
                         if norm_end <= 360 {
                             if deg < norm_start || deg > norm_end {
                                 continue;
@@ -412,7 +440,7 @@ impl Graphics {
                     if idx < pixels.len() {
                         if a == 255 {
                             pixels[idx] = color;
-                        } else if a > 0 {
+                        } else {
                             pixels[idx] = blend_pixels(pixels[idx], color);
                         }
                     }
@@ -421,6 +449,7 @@ impl Graphics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_triangle(
         &self,
         pixels: &mut [u32],
@@ -436,6 +465,7 @@ impl Graphics {
         self.draw_line(pixels, x3, y3, x1, y1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_triangle(
         &self,
         pixels: &mut [u32],
@@ -466,7 +496,7 @@ impl Graphics {
                 interpolate(y, p2, p3)
             };
             let (start_x, end_x) = if xa < xb { (xa, xb) } else { (xb, xa) };
-            self.draw_line(pixels, start_x, y, end_x, y);
+            self.fill_rect(pixels, start_x, y, (end_x - start_x) + 1, 1);
         }
     }
 
@@ -474,6 +504,7 @@ impl Graphics {
         self.draw_region(pixels, img, 0, 0, img.width, img.height, 0, x, y, anchor);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_region(
         &self,
         pixels: &mut [u32],
@@ -487,12 +518,12 @@ impl Graphics {
         dst_y: i32,
         anchor: i32,
     ) {
-        if src_w <= 0 || src_h <= 0 {
+        if src_w <= 0 || src_h <= 0 || self.width <= 0 || self.height <= 0 || img.width <= 0 || img.height <= 0 {
             return;
         }
 
         let (target_w, target_h) = match transform {
-            4 | 5 | 6 | 7 => (src_h, src_w),
+            4..=7 => (src_h, src_w),
             _ => (src_w, src_h),
         };
 
@@ -512,41 +543,86 @@ impl Graphics {
             draw_y -= target_h;
         }
 
-        // Render transformed region with clipping
-        for row in 0..src_h {
-            for col in 0..src_w {
-                let (dst_col, dst_row) = match transform {
-                    0 => (col, row),                               // TRANS_NONE
-                    1 => (col, target_h - 1 - row),                // TRANS_MIRROR_ROT180 (FLIP_Y)
-                    2 => (target_w - 1 - col, row),                // TRANS_MIRROR (FLIP_X)
-                    3 => (target_w - 1 - col, target_h - 1 - row), // TRANS_ROT180
-                    4 => (row, col),                               // TRANS_MIRROR_ROT270 (Transpose)
-                    5 => (target_w - 1 - row, col),                // TRANS_ROT90 (90 deg CW)
-                    6 => (row, target_h - 1 - col),                // TRANS_ROT270 (270 deg CW)
-                    7 => (target_w - 1 - row, target_h - 1 - col), // TRANS_MIRROR_ROT90 (Anti-transpose)
-                    _ => (col, row),
+        // Pre-clip destination bounding box against clip rect and framebuffer dimensions
+        let cx1 = self.clip_x.max(0);
+        let cy1 = self.clip_y.max(0);
+        let cx2 = (self.clip_x + self.clip_w).min(self.width);
+        let cy2 = (self.clip_y + self.clip_h).min(self.height);
+
+        let vis_x1 = draw_x.max(cx1);
+        let vis_y1 = draw_y.max(cy1);
+        let vis_x2 = (draw_x + target_w).min(cx2);
+        let vis_y2 = (draw_y + target_h).min(cy2);
+        if vis_x1 >= vis_x2 || vis_y1 >= vis_y2 {
+            return;
+        }
+
+        let src_slice = img.pixels.as_slice();
+        let img_w = img.width;
+        let fb_w = self.width;
+
+        if transform == 0 {
+            // Fast path for TRANS_NONE: contiguous row spans with zero inner transform branches
+            for screen_y in vis_y1..vis_y2 {
+                let row = screen_y - draw_y;
+                let sy = src_y + row;
+                if sy < 0 || sy >= img.height {
+                    continue;
+                }
+                let src_row_base = (sy * img_w) as usize;
+                let dst_row_base = (screen_y * fb_w) as usize;
+                for screen_x in vis_x1..vis_x2 {
+                    let col = screen_x - draw_x;
+                    let sx = src_x + col;
+                    if sx < 0 || sx >= img_w {
+                        continue;
+                    }
+                    let src_idx = src_row_base + sx as usize;
+                    let dst_idx = dst_row_base + screen_x as usize;
+                    if let (Some(&src_color), Some(dst_px)) =
+                        (src_slice.get(src_idx), pixels.get_mut(dst_idx))
+                    {
+                        let a = (src_color >> 24) as u8;
+                        if a == 255 {
+                            *dst_px = src_color;
+                        } else if a > 0 {
+                            *dst_px = blend_pixels(*dst_px, src_color);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // General path for transformed sprites, iterating only over pre-clipped visible destination pixels
+        for screen_y in vis_y1..vis_y2 {
+            let dst_row = screen_y - draw_y;
+            let dst_row_base = (screen_y * fb_w) as usize;
+            for screen_x in vis_x1..vis_x2 {
+                let dst_col = screen_x - draw_x;
+                let (col, row) = match transform {
+                    1 => (dst_col, target_h - 1 - dst_row),                // TRANS_MIRROR_ROT180 (FLIP_Y)
+                    2 => (target_w - 1 - dst_col, dst_row),                // TRANS_MIRROR (FLIP_X)
+                    3 => (target_w - 1 - dst_col, target_h - 1 - dst_row), // TRANS_ROT180
+                    4 => (dst_row, dst_col),                               // TRANS_MIRROR_ROT270 (Transpose)
+                    5 => (dst_row, src_h - 1 - dst_col),                   // TRANS_ROT90 (90 deg CW)
+                    6 => (src_w - 1 - dst_row, dst_col),                   // TRANS_ROT270 (270 deg CW)
+                    7 => (src_w - 1 - dst_row, src_h - 1 - dst_col),       // TRANS_MIRROR_ROT90 (Anti-transpose)
+                    _ => (dst_col, dst_row),
                 };
-
-                let screen_x = draw_x + dst_col;
-                let screen_y = draw_y + dst_row;
-
-                if screen_x >= self.clip_x
-                    && screen_x < self.clip_x + self.clip_w
-                    && screen_y >= self.clip_y
-                    && screen_y < self.clip_y + self.clip_h
-                {
-                    let src_idx = ((src_y + row) * img.width + (src_x + col)) as usize;
-                    if let Some(&src_color) = img.pixels.get(src_idx) {
-                        let (_, _, _, a) = unpack_rgba(src_color);
-                        if a > 0 {
-                            let dst_idx = (screen_y * self.width + screen_x) as usize;
-                            if dst_idx < pixels.len() {
-                                pixels[dst_idx] = if a == 255 {
-                                    src_color
-                                } else {
-                                    blend_pixels(pixels[dst_idx], src_color)
-                                };
-                            }
+                let sx = src_x + col;
+                let sy = src_y + row;
+                if sx >= 0 && sx < img_w && sy >= 0 && sy < img.height {
+                    let src_idx = (sy * img_w + sx) as usize;
+                    let dst_idx = dst_row_base + screen_x as usize;
+                    if let (Some(&src_color), Some(dst_px)) =
+                        (src_slice.get(src_idx), pixels.get_mut(dst_idx))
+                    {
+                        let a = (src_color >> 24) as u8;
+                        if a == 255 {
+                            *dst_px = src_color;
+                        } else if a > 0 {
+                            *dst_px = blend_pixels(*dst_px, src_color);
                         }
                     }
                 }
@@ -554,6 +630,7 @@ impl Graphics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_rgb(
         &self,
         pixels: &mut [u32],
@@ -566,39 +643,75 @@ impl Graphics {
         height: i32,
         process_alpha: bool,
     ) {
+        self.draw_rgb_signed(
+            pixels,
+            rgb_data,
+            offset as i32,
+            scanlength as i32,
+            x,
+            y,
+            width,
+            height,
+            process_alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgb_signed(
+        &self,
+        pixels: &mut [u32],
+        rgb_data: &[i32],
+        offset: i32,
+        scanlength: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        process_alpha: bool,
+    ) {
+        if width <= 0 || height <= 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
         let abs_x = x + self.trans_x;
         let abs_y = y + self.trans_y;
 
-        for row in 0..height {
-            let screen_y = abs_y + row;
-            if screen_y < self.clip_y || screen_y >= self.clip_y + self.clip_h {
-                continue;
-            }
+        let cx1 = self.clip_x.max(0);
+        let cy1 = self.clip_y.max(0);
+        let cx2 = (self.clip_x + self.clip_w).min(self.width);
+        let cy2 = (self.clip_y + self.clip_h).min(self.height);
 
-            for col in 0..width {
-                let screen_x = abs_x + col;
-                if screen_x < self.clip_x || screen_x >= self.clip_x + self.clip_w {
+        let vis_x1 = abs_x.max(cx1);
+        let vis_y1 = abs_y.max(cy1);
+        let vis_x2 = (abs_x + width).min(cx2);
+        let vis_y2 = (abs_y + height).min(cy2);
+        if vis_x1 >= vis_x2 || vis_y1 >= vis_y2 {
+            return;
+        }
+
+        for screen_y in vis_y1..vis_y2 {
+            let row = screen_y - abs_y;
+            let row_offset = (offset as i64) + (row as i64) * (scanlength as i64);
+            let dst_row_base = (screen_y * self.width) as usize;
+
+            for screen_x in vis_x1..vis_x2 {
+                let col = screen_x - abs_x;
+                let src_idx_i64 = row_offset + (col as i64);
+                if src_idx_i64 < 0 || (src_idx_i64 as usize) >= rgb_data.len() {
                     continue;
                 }
 
-                let src_idx = offset + (row as usize) * scanlength + col as usize;
-                if src_idx >= rgb_data.len() {
-                    continue;
-                }
-
-                let argb = rgb_data[src_idx];
+                let argb = rgb_data[src_idx_i64 as usize];
                 let a = if process_alpha {
                     ((argb >> 24) & 0xFF) as u8
                 } else {
                     255
                 };
-                let r = ((argb >> 16) & 0xFF) as u8;
-                let g = ((argb >> 8) & 0xFF) as u8;
-                let b = (argb & 0xFF) as u8;
-
                 if a > 0 {
+                    let r = ((argb >> 16) & 0xFF) as u8;
+                    let g = ((argb >> 8) & 0xFF) as u8;
+                    let b = (argb & 0xFF) as u8;
                     let color = make_rgba(r, g, b, a);
-                    let dst_idx = (screen_y * self.width + screen_x) as usize;
+                    let dst_idx = dst_row_base + screen_x as usize;
                     if dst_idx < pixels.len() {
                         pixels[dst_idx] = if a == 255 {
                             color
@@ -644,6 +757,7 @@ impl Graphics {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn copy_area(
         &self,
         pixels: &mut [u32],
@@ -712,14 +826,20 @@ impl Graphics {
 }
 
 #[inline(always)]
+fn div255_fast(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
 fn blend_pixels(bg: u32, fg: u32) -> u32 {
-    let (br, bg_g, bb, _) = unpack_rgba(bg);
+    let (br, bg_g, bb, ba) = unpack_rgba(bg);
     let (fr, fg_g, fb, fa) = unpack_rgba(fg);
     let alpha = fa as u32;
     let inv_alpha = 255 - alpha;
 
-    let r = ((fr as u32 * alpha + br as u32 * inv_alpha) / 255) as u8;
-    let g = ((fg_g as u32 * alpha + bg_g as u32 * inv_alpha) / 255) as u8;
-    let b = ((fb as u32 * alpha + bb as u32 * inv_alpha) / 255) as u8;
-    make_rgba(r, g, b, 255)
+    let r = div255_fast(fr as u32 * alpha + br as u32 * inv_alpha);
+    let g = div255_fast(fg_g as u32 * alpha + bg_g as u32 * inv_alpha);
+    let b = div255_fast(fb as u32 * alpha + bb as u32 * inv_alpha);
+    let out_a = fa.max(ba);
+    make_rgba(r, g, b, out_a)
 }

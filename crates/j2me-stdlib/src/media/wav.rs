@@ -25,14 +25,14 @@ impl WavDecoder {
             return Err("Invalid RIFF/WAVE magic bytes".to_string());
         }
 
-        let mut offset = 12;
+        let mut offset: usize = 12;
         let mut audio_format: u16 = 1;
         let mut channels: u16 = 1;
         let mut sample_rate: u32 = 44100;
         let mut bits_per_sample: u16 = 16;
         let mut raw_data: Option<&[u8]> = None;
 
-        while offset + 8 <= data.len() {
+        while offset.checked_add(8).is_some_and(|end| end <= data.len()) {
             let chunk_id = &data[offset..offset + 4];
             let chunk_size = u32::from_le_bytes([
                 data[offset + 4],
@@ -42,13 +42,16 @@ impl WavDecoder {
             ]) as usize;
             offset += 8;
 
-            if offset + chunk_size > data.len() {
-                // If chunk size extends beyond buffer, truncate to available bytes
-                if chunk_id == b"data" {
-                    raw_data = Some(&data[offset..]);
+            let chunk_end = match offset.checked_add(chunk_size) {
+                Some(end) if end <= data.len() => end,
+                _ => {
+                    // If chunk size extends beyond buffer, truncate to available bytes
+                    if chunk_id == b"data" {
+                        raw_data = Some(&data[offset..]);
+                    }
+                    break;
                 }
-                break;
-            }
+            };
 
             if chunk_id == b"fmt " && chunk_size >= 16 {
                 audio_format = u16::from_le_bytes([data[offset], data[offset + 1]]);
@@ -61,11 +64,15 @@ impl WavDecoder {
                 ]);
                 bits_per_sample = u16::from_le_bytes([data[offset + 14], data[offset + 15]]);
             } else if chunk_id == b"data" {
-                raw_data = Some(&data[offset..offset + chunk_size]);
+                raw_data = Some(&data[offset..chunk_end]);
             }
 
             // Subchunks are word-aligned
-            offset += (chunk_size + 1) & !1;
+            let padded_size = chunk_size.saturating_add(1) & !1;
+            match offset.checked_add(padded_size) {
+                Some(next) => offset = next,
+                None => break,
+            }
         }
 
         let pcm_bytes = raw_data.ok_or_else(|| "WAV missing 'data' chunk".to_string())?;
@@ -166,6 +173,166 @@ impl WavDecoder {
         }
 
         out
+    }
+
+    /// Decode an MP3 stream (MPEG-1/2/2.5 Layer 1/2/3) into mono `f32` PCM resampled to `target_sample_rate`.
+    pub fn parse_mp3(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
+        let decoded = nanomp3::decode_all::<f32>(data);
+        if decoded.samples.is_empty() || decoded.sample_rate == 0 {
+            return Err("Invalid or empty MP3 stream".to_string());
+        }
+        let mono = match decoded.channels {
+            Some(nanomp3::Channels::Stereo) => decoded
+                .samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (c[0] + c[1]) * 0.5)
+                .collect::<Vec<f32>>(),
+            _ => decoded.samples,
+        };
+        let resampled = if decoded.sample_rate != target_sample_rate && !mono.is_empty() {
+            Self::resample(&mono, decoded.sample_rate, target_sample_rate)
+        } else {
+            mono
+        };
+        Ok(Self {
+            sample_rate: target_sample_rate,
+            channels: 1,
+            bits_per_sample: 16,
+            samples: resampled,
+        })
+    }
+
+    /// Decode a 3GPP AMR-NB (`.amr`, `#!AMR\n`) file into mono `f32` PCM resampled to `target_sample_rate`.
+    pub fn parse_amr(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
+        let frames = amr_nb::rfc4867::read_storage(data).map_err(|e| e.to_string())?;
+        let mut dec = amr_nb::Decoder::new();
+        let mut pcm = [0i16; 160];
+        let mut mono = Vec::new();
+        for frame in frames {
+            match frame {
+                Ok(f) => {
+                    dec.decode(f.frame_type, f.mode, &f.bits, &mut pcm);
+                    mono.extend(pcm.iter().map(|&s| (s as f32) / 32768.0));
+                }
+                Err(amr_nb::rfc4867::Error::UnsupportedFrameType(_)) => {
+                    dec.decode(
+                        amr_nb::RxFrameType::NoData,
+                        amr_nb::Mode::MR475,
+                        &[0; amr_nb::MAX_SERIAL_SIZE],
+                        &mut pcm,
+                    );
+                    mono.extend(pcm.iter().map(|&s| (s as f32) / 32768.0));
+                }
+                Err(_) => break,
+            }
+        }
+        if mono.is_empty() {
+            return Err("AMR stream contained no decodable frames".to_string());
+        }
+        let resampled = if target_sample_rate != 8000 {
+            Self::resample(&mono, 8000, target_sample_rate)
+        } else {
+            mono
+        };
+        Ok(Self {
+            sample_rate: target_sample_rate,
+            channels: 1,
+            bits_per_sample: 16,
+            samples: resampled,
+        })
+    }
+
+    /// Synthesize a JSR-135 `ToneControl` sequence (`audio/x-tone-seq`) into mono `f32` PCM.
+    pub fn parse_tone_sequence(seq: &[i8], target_sample_rate: u32) -> Result<Self, String> {
+        let sr = target_sample_rate.max(8000) as f32;
+        let mut tempo: f32 = 30.0; // default 30 -> 120 BPM
+        let mut resolution: f32 = 64.0;
+        let mut volume: f32 = 100.0;
+        let mut samples = Vec::new();
+        let mut i = 0;
+
+        while i + 1 < seq.len() {
+            let cmd = seq[i];
+            let arg = seq[i + 1];
+            i += 2;
+            match cmd {
+                -2 => {} // VERSION
+                -3 => {
+                    if arg > 0 {
+                        tempo = arg as f32;
+                    }
+                }
+                -4 => {
+                    if arg > 0 {
+                        resolution = arg as f32;
+                    }
+                }
+                -7..=-5 => {} // BLOCK_START / BLOCK_END / PLAY_BLOCK
+                -8 => {
+                    volume = (arg as i32).clamp(0, 100) as f32;
+                }
+                -9 => {
+                    // REPEAT: arg = count, followed by note, duration
+                    if i + 1 < seq.len() {
+                        let count = (arg as i32).clamp(1, 32);
+                        let note = seq[i];
+                        let dur = seq[i + 1];
+                        i += 2;
+                        let dur_sec =
+                            (dur.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
+                        let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
+                        for _ in 0..count {
+                            Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
+                        }
+                    }
+                }
+                -1 => {
+                    // SILENCE
+                    let dur_sec = (arg.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
+                    samples.resize(samples.len() + n_samp, 0.0);
+                }
+                note if note >= 0 => {
+                    let dur_sec = (arg.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
+                    Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
+                }
+                _ => {}
+            }
+        }
+        if samples.is_empty() {
+            return Err("Empty tone sequence".to_string());
+        }
+        Ok(Self {
+            sample_rate: target_sample_rate,
+            channels: 1,
+            bits_per_sample: 16,
+            samples,
+        })
+    }
+
+    fn append_tone_note(samples: &mut Vec<f32>, note: i8, n_samp: usize, volume: f32, sr: f32) {
+        if note < 0 || n_samp == 0 {
+            samples.resize(samples.len() + n_samp, 0.0);
+            return;
+        }
+        let freq = 440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0);
+        let amp = (volume / 100.0) * 0.30;
+        let attack = (sr * 0.005).min(n_samp as f32 * 0.25) as usize;
+        let release = (sr * 0.010).min(n_samp as f32 * 0.25) as usize;
+        for s in 0..n_samp {
+            let env = if attack > 0 && s < attack {
+                s as f32 / attack as f32
+            } else if release > 0 && s + release >= n_samp {
+                (n_samp - 1 - s) as f32 / release as f32
+            } else {
+                1.0
+            };
+            let t = s as f32 / sr;
+            samples.push((amp * env * (2.0 * std::f32::consts::PI * freq * t).sin()).tanh());
+        }
     }
 }
 #[cfg(test)]

@@ -52,7 +52,10 @@ impl JarArchive {
 
         // Detect prepended / SFX / DoCoMo headers shifting central directory
         let mut shift = 0isize;
-        if cd_offset + 4 > bytes.len() || &bytes[cd_offset..cd_offset + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        let cd_valid = cd_offset
+            .checked_add(4)
+            .is_some_and(|end| end <= bytes.len() && bytes[cd_offset..end] == [0x50, 0x4b, 0x01, 0x02]);
+        if !cd_valid {
             for i in 0..bytes.len().saturating_sub(4) {
                 if bytes[i] == 0x50
                     && bytes[i + 1] == 0x4b
@@ -65,9 +68,9 @@ impl JarArchive {
             }
         }
 
-        let mut pos = (cd_offset as isize + shift).max(0) as usize;
+        let mut pos = (cd_offset as isize).saturating_add(shift).max(0) as usize;
         for _ in 0..total_entries {
-            if pos + 46 > bytes.len() {
+            if pos.checked_add(46).is_none_or(|end| end > bytes.len()) {
                 break;
             }
             let sig =
@@ -97,20 +100,30 @@ impl JarArchive {
                 bytes[pos + 44],
                 bytes[pos + 45],
             ]) as usize;
-            let local_header_offset = (raw_local_offset as isize + shift).max(0) as usize;
+            let local_header_offset = (raw_local_offset as isize).saturating_add(shift).max(0) as usize;
 
             let fname_start = pos + 46;
-            if fname_start + fname_len > bytes.len() {
-                break;
-            }
-            let name_bytes = &bytes[fname_start..fname_start + fname_len];
-            let name = String::from_utf8_lossy(name_bytes).to_string();
+            let fname_end = match fname_start.checked_add(fname_len) {
+                Some(end) if end <= bytes.len() => end,
+                _ => break,
+            };
+            let name_bytes = &bytes[fname_start..fname_end];
+            let name = Self::decode_text_utf8_or_cp1251(name_bytes);
 
             // Next entry in Central Directory
-            pos = fname_start + fname_len + extra_len + comment_len;
+            pos = match fname_end
+                .checked_add(extra_len)
+                .and_then(|p| p.checked_add(comment_len))
+            {
+                Some(next_pos) => next_pos,
+                None => break,
+            };
 
             // Extract file content from local header
-            if local_header_offset + 30 <= bytes.len() {
+            if local_header_offset
+                .checked_add(30)
+                .is_some_and(|end| end <= bytes.len())
+            {
                 let loc_fname_len = u16::from_le_bytes([
                     bytes[local_header_offset + 26],
                     bytes[local_header_offset + 27],
@@ -119,51 +132,59 @@ impl JarArchive {
                     bytes[local_header_offset + 28],
                     bytes[local_header_offset + 29],
                 ]) as usize;
-                let data_start = local_header_offset + 30 + loc_fname_len + loc_extra_len;
+                let data_start = match (local_header_offset + 30)
+                    .checked_add(loc_fname_len)
+                    .and_then(|p| p.checked_add(loc_extra_len))
+                {
+                    Some(ds) => ds,
+                    None => continue,
+                };
 
-                if data_start + compressed_size <= bytes.len() {
-                    let comp_data = &bytes[data_start..data_start + compressed_size];
-                    let uncomp_data = match method {
-                        0 => comp_data.to_vec(),
-                        8 => match miniz_oxide::inflate::decompress_to_vec(comp_data) {
-                            Ok(decomp) => decomp,
-                            Err(e) => {
-                                eprintln!("Failed to decompress entry {}: {:?}", name, e);
-                                Vec::new()
-                            }
-                        },
-                        _ => Vec::new(),
-                    };
+                if let Some(data_end) = data_start.checked_add(compressed_size) {
+                    if data_end <= bytes.len() {
+                        let comp_data = &bytes[data_start..data_end];
+                        let uncomp_data = match method {
+                            0 => comp_data.to_vec(),
+                            8 => miniz_oxide::inflate::decompress_to_vec(comp_data)
+                                .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
 
-                    // Normalize path (leading slash removed)
-                    let clean_name = name.trim_start_matches('/').to_string();
-                    entries.insert(clean_name, uncomp_data);
+                        // Normalize path (leading slash removed)
+                        let clean_name = name.trim_start_matches('/').to_string();
+                        entries.insert(clean_name, uncomp_data);
+                    }
                 }
             }
         }
 
         // Resilient fallback: scan local file headers directly if central directory yielded 0 entries
         if entries.is_empty() {
-            let mut i = 0;
-            while i + 30 <= bytes.len() {
+            let mut i: usize = 0;
+            while i.checked_add(30).is_some_and(|end| end <= bytes.len()) {
                 if bytes[i] == 0x50 && bytes[i + 1] == 0x4b && bytes[i + 2] == 0x03 && bytes[i + 3] == 0x04 {
                     let method = u16::from_le_bytes([bytes[i + 8], bytes[i + 9]]);
                     let comp_size = u32::from_le_bytes([bytes[i + 18], bytes[i + 19], bytes[i + 20], bytes[i + 21]]) as usize;
                     let fname_len = u16::from_le_bytes([bytes[i + 26], bytes[i + 27]]) as usize;
                     let extra_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
                     let name_start = i + 30;
-                    if name_start + fname_len <= bytes.len() {
-                        let name = String::from_utf8_lossy(&bytes[name_start..name_start + fname_len]).to_string();
-                        let data_start = name_start + fname_len + extra_len;
-                        if comp_size > 0 && data_start + comp_size <= bytes.len() {
-                            let comp_data = &bytes[data_start..data_start + comp_size];
-                            let uncomp = match method {
-                                0 => comp_data.to_vec(),
-                                8 => miniz_oxide::inflate::decompress_to_vec(comp_data).unwrap_or_default(),
-                                _ => Vec::new(),
-                            };
-                            let clean_name = name.trim_start_matches('/').to_string();
-                            entries.insert(clean_name, uncomp);
+                    if let Some(name_end) = name_start.checked_add(fname_len) {
+                        if name_end <= bytes.len() {
+                            let name = Self::decode_text_utf8_or_cp1251(&bytes[name_start..name_end]);
+                            if let Some(data_start) = name_end.checked_add(extra_len) {
+                                if let Some(data_end) = data_start.checked_add(comp_size) {
+                                    if comp_size > 0 && data_end <= bytes.len() {
+                                        let comp_data = &bytes[data_start..data_end];
+                                        let uncomp = match method {
+                                            0 => comp_data.to_vec(),
+                                            8 => miniz_oxide::inflate::decompress_to_vec(comp_data).unwrap_or_default(),
+                                            _ => Vec::new(),
+                                        };
+                                        let clean_name = name.trim_start_matches('/').to_string();
+                                        entries.insert(clean_name, uncomp);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -174,7 +195,7 @@ impl JarArchive {
         let mut manifest = entries
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
-            .map(|(_, data)| String::from_utf8_lossy(data))
+            .map(|(_, data)| Self::decode_text_utf8_or_cp1251(data))
             .map(|text| Manifest::parse(&text));
 
         // Auto-heal missing or incomplete manifest
@@ -263,5 +284,24 @@ impl JarArchive {
             .filter(|k| k.ends_with(".class"))
             .map(|k| k.trim_end_matches(".class").replace('/', "."))
             .collect()
+    }
+
+    pub fn decode_text_utf8_or_cp1251(bytes: &[u8]) -> String {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(bytes.len());
+        for &b in bytes {
+            let ch = match b {
+                0x00..=0x7F => b as char,
+                0xA8 => 'Ё',
+                0xB8 => 'ё',
+                0xB9 => '№',
+                0xC0..=0xFF => char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?'),
+                _ => b as char,
+            };
+            out.push(ch);
+        }
+        out
     }
 }

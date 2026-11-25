@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RecordStore {
     pub name: String,
     pub records: HashMap<i32, Vec<u8>>,
@@ -33,8 +33,8 @@ impl RecordStore {
     }
 
     pub fn set_record(&mut self, id: i32, data: &[u8]) -> bool {
-        if self.records.contains_key(&id) {
-            self.records.insert(id, data.to_vec());
+        if let Some(rec) = self.records.get_mut(&id) {
+            *rec = data.to_vec();
             self.version += 1;
             true
         } else {
@@ -75,7 +75,7 @@ impl RecordStore {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RmsManager {
     pub stores: HashMap<String, RecordStore>,
 }
@@ -174,7 +174,7 @@ impl RmsManager {
             store.next_id = next_id;
 
             for _ in 0..num_records {
-                if pos + 8 > bytes.len() {
+                if pos.checked_add(8).is_none_or(|end| end > bytes.len()) {
                     return Err("Truncated record header in RMS stream".to_string());
                 }
                 let rec_id = i32::from_le_bytes([
@@ -191,11 +191,12 @@ impl RmsManager {
                     bytes[pos + 3],
                 ]) as usize;
                 pos += 4;
-                if pos + rec_len > bytes.len() {
-                    return Err("Truncated record payload in RMS stream".to_string());
-                }
-                let data = bytes[pos..pos + rec_len].to_vec();
-                pos += rec_len;
+                let rec_end = match pos.checked_add(rec_len) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return Err("Truncated record payload in RMS stream".to_string()),
+                };
+                let data = bytes[pos..rec_end].to_vec();
+                pos = rec_end;
                 store.records.insert(rec_id, data);
             }
 

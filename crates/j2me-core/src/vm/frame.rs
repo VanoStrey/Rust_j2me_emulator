@@ -22,6 +22,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         class_name: String,
         method_name: String,

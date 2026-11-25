@@ -374,6 +374,7 @@ impl Default for Voice {
 }
 
 impl Voice {
+    #[allow(clippy::too_many_arguments)]
     fn note_on(
         &mut self,
         channel: u8,
@@ -382,7 +383,9 @@ impl Voice {
         program: u8,
         pitch_bend: f32,
         channel_volume: f32,
+        sample_rate: f32,
     ) {
+        let was_active = self.active && self.state != VoiceState::Off;
         self.active = true;
         self.channel = channel;
         self.note = note;
@@ -390,20 +393,25 @@ impl Voice {
         self.program = program;
         self.pitch_bend = pitch_bend;
         self.channel_volume = channel_volume.clamp(0.0, 1.0);
-        self.phase = 0.0;
+        if !was_active {
+            self.phase = 0.0;
+            self.envelope = 0.0;
+            self.lpf_state = 0.0;
+        } else {
+            // Smooth transition on voice steal / retrigger to avoid step discontinuity click
+            self.envelope = (self.envelope * 0.5).min(0.25);
+        }
         self.state = VoiceState::Attack;
         self.state_time = 0.0;
-        self.envelope = 0.0;
         self.pitch_decay = 1.0;
-        self.lpf_state = 0.0;
 
         // Base frequency
         self.base_freq = 440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0);
         self.freq = self.base_freq * 2.0f32.powf(pitch_bend / 12.0);
 
-        // Precompute low-pass filter alpha (nominal 44.1kHz sample rate)
+        // Precompute low-pass filter alpha for actual hardware sample rate
         let cutoff = (self.freq * 4.0).clamp(1200.0, 12000.0);
-        let dt = 1.0 / 44100.0;
+        let dt = 1.0 / sample_rate.max(8000.0);
         self.lpf_alpha = (2.0 * std::f32::consts::PI * cutoff * dt).clamp(0.01, 0.95);
 
         // Precompute ADSR envelope step rates
@@ -418,11 +426,11 @@ impl Voice {
         self.env_release_rate = (sustain_level.max(0.1) / release_time) * dt;
     }
 
-    fn update_pitch_bend(&mut self, pitch_bend: f32) {
+    fn update_pitch_bend(&mut self, pitch_bend: f32, sample_rate: f32) {
         self.pitch_bend = pitch_bend;
         self.freq = self.base_freq * 2.0f32.powf(pitch_bend / 12.0);
         let cutoff = (self.freq * 4.0).clamp(1200.0, 12000.0);
-        let dt = 1.0 / 44100.0;
+        let dt = 1.0 / sample_rate.max(8000.0);
         self.lpf_alpha = (2.0 * std::f32::consts::PI * cutoff * dt).clamp(0.01, 0.95);
     }
 
@@ -505,7 +513,7 @@ impl Voice {
 
     fn render_drum(&mut self, dt: f32) -> f32 {
         // Linear feedback shift register for noise
-        let bit = ((self.lfsr >> 0) ^ (self.lfsr >> 2) ^ (self.lfsr >> 3) ^ (self.lfsr >> 5)) & 1;
+        let bit = (self.lfsr ^ (self.lfsr >> 2) ^ (self.lfsr >> 3) ^ (self.lfsr >> 5)) & 1;
         self.lfsr = (self.lfsr >> 1) | (bit << 15);
         let noise = (self.lfsr as f32 / 32768.0) - 1.0;
 
@@ -640,7 +648,7 @@ pub struct MidiSynthesizer {
     channel_volumes: [f32; 16],// Volume scale (0.0..1.0) per channel
     current_tick: u64,
     event_idx: usize,
-    sample_rate: u32,
+    pub sample_rate: u32,
     tempo_us_per_quarter: u32,
     tick_accum: f64,
     pub loop_count: i32, // -1 = infinite, >0 = count, 0 = no loop
@@ -724,7 +732,7 @@ impl MidiSynthesizer {
             if self.media_time_ms() as f64 >= target {
                 break;
             }
-            let event = self.sequence.events[self.event_idx].event.clone();
+            let event = self.sequence.events[self.event_idx].event;
             if let MidiEventType::SetTempo { us_per_quarter } = event {
                 self.tempo_us_per_quarter = us_per_quarter;
             }
@@ -762,11 +770,12 @@ impl MidiSynthesizer {
         let ch_idx = (channel as usize).min(self.pitch_bends.len() - 1);
         let bend = self.pitch_bends[ch_idx];
         let vol = self.channel_volumes[ch_idx];
+        let sr = self.sample_rate as f32;
 
         // 1. Try to find an inactive voice
         for voice in &mut self.voices {
             if !voice.active {
-                voice.note_on(channel, note, velocity, program, bend, vol);
+                voice.note_on(channel, note, velocity, program, bend, vol, sr);
                 return;
             }
         }
@@ -774,7 +783,7 @@ impl MidiSynthesizer {
         // 2. Try to find a voice in Release state
         for voice in &mut self.voices {
             if voice.state == VoiceState::Release {
-                voice.note_on(channel, note, velocity, program, bend, vol);
+                voice.note_on(channel, note, velocity, program, bend, vol, sr);
                 return;
             }
         }
@@ -788,7 +797,7 @@ impl MidiSynthesizer {
                 min_idx = i;
             }
         }
-        self.voices[min_idx].note_on(channel, note, velocity, program, bend, vol);
+        self.voices[min_idx].note_on(channel, note, velocity, program, bend, vol, sr);
     }
 
     fn release_voice(&mut self, channel: u8, note: u8) {
@@ -886,9 +895,10 @@ impl MidiSynthesizer {
                             if ch_idx < self.pitch_bends.len() {
                                 let semitones = (value as f32 / 8192.0) * 2.0;
                                 self.pitch_bends[ch_idx] = semitones;
+                                let sr = self.sample_rate as f32;
                                 for voice in &mut self.voices {
                                     if voice.active && voice.channel == channel {
-                                        voice.update_pitch_bend(semitones);
+                                        voice.update_pitch_bend(semitones, sr);
                                     }
                                 }
                             }
@@ -1186,7 +1196,7 @@ mod tests {
     #[test]
     fn test_brass_waveform_dc_offset_is_zero_mean() {
         let mut voice = Voice::default();
-        voice.note_on(0, 60, 100, 56, 0.0, 1.0); // Trumpet (Brass family, program 56)
+        voice.note_on(0, 60, 100, 56, 0.0, 1.0, 44100.0); // Trumpet (Brass family, program 56)
         let sr = 44100.0;
         let mut sum = 0.0f32;
         let samples = 44100;

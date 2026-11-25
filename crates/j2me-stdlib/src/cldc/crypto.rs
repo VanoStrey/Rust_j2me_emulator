@@ -1,4 +1,4 @@
-/// Compact, zero-dependency MD5 (RFC 1321) and SHA-1 (FIPS 180-1) implementations.
+//! Compact, zero-dependency MD5 (RFC 1321) and SHA-1 (FIPS 180-1) implementations.
 
 pub fn md5_digest(data: &[u8]) -> [u8; 16] {
     let mut msg = data.to_vec();
@@ -45,7 +45,7 @@ pub fn md5_digest(data: &[u8]) -> [u8; 16] {
         0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
     ];
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([
@@ -113,7 +113,7 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h3: u32 = 0x10325476;
     let mut h4: u32 = 0xC3D2E1F0;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -133,7 +133,7 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
         let mut d = h3;
         let mut e = h4;
 
-        for i in 0..80 {
+        for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
                 20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
@@ -146,7 +146,7 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
                 .wrapping_add(f)
                 .wrapping_add(e)
                 .wrapping_add(k)
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);

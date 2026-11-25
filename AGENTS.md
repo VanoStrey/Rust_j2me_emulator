@@ -1,0 +1,72 @@
+# AGENTS.md — System Topology & Architectural Invariants for AI Agents
+
+> **Audience**: AI Coding Agents (Antigravity / LLM Pair Programmers).  
+> **Purpose**: Eliminates token-wasting exploratory file reads. Read this file first to instantly locate the exact file to edit, understand WASM ABI & VM state contracts, and follow the sacred architectural invariants.
+
+---
+
+## 1. Quick File-to-Feature Topology Map
+
+When asked to modify a feature, go directly to the designated file. Do NOT grep the entire repo:
+
+| User Feature / Area | Markup / UI | Styles / Shaders | Logic / Crate Implementation | Contracts / Types |
+|---|---|---|---|---|
+| **JVM Bytecode Interpreter (CLDC 1.1)** | — | — | `crates/j2me-core/src/vm/interpreter.rs` | `crates/j2me-core/src/vm/instruction.rs`, `frame.rs` |
+| **ClassFile Parser & Modified UTF-8** | — | — | `crates/j2me-core/src/classfile/reader.rs`, `constant_pool.rs` | `crates/j2me-core/src/classfile/types.rs` |
+| **ClassLoader & Hierarchy (`BUILTIN_SUPERS`)** | — | — | `crates/j2me-core/src/vm/class_loader.rs` | `crates/j2me-core/src/classfile/types.rs` |
+| **Cooperative Green Threads & Monitors** | — | — | `crates/j2me-core/src/threads/scheduler.rs`, `green_thread.rs` | `ThreadId`, `ThreadState`, `MonitorState` |
+| **Mark-and-Sweep GC & Heap Object Pool** | — | — | `crates/j2me-core/src/gc/mod.rs`, `crates/j2me-core/src/heap/object.rs` | `crates/j2me-core/src/heap/value.rs` (`ObjectId`, `JavaValue`) |
+| **JAR/ZIP & Manifest/JAD Resolution Detector** | — | — | `crates/j2me-core/src/jar/jar_loader.rs`, `manifest.rs`, `resolution_detector.rs` | `JarArchive`, `Manifest`, `ResolutionProfile` |
+| **MIDP 2.0 / Nokia / M3G Native Bridge** | — | — | `crates/j2me-stdlib/src/bridge/native_bridge.rs` | `crates/j2me-stdlib/src/bridge/context.rs` (`VmContext`) |
+| **Emulator Lifecycle, Tick & Save-States** | — | — | `crates/j2me-stdlib/src/emulator.rs` | `J2meEmulator`, `EmulatorSaveState` (`J2SS`) |
+| **2D Graphics, Sprites, Fonts & JPEG/PNG** | — | — | `crates/j2me-stdlib/src/midp/lcdui/graphics.rs`, `image.rs`, `font.rs`, `nokia/direct_graphics.rs` | `Graphics`, `Image`, `PixelBuffer`, `DirectGraphics` |
+| **3D Software Engine (JSR-184 M3G & Mascot v3)** | — | — | `crates/j2me-stdlib/src/m3d/mod.rs` | `SoftwareRenderer3D`, `Mat4`, `Vertex3D`, `MascotUtil3D` |
+| **Audio Engine (MIDI / WAV / MP3 / AMR / Tone)** | `market_ui/wasm/j2me_audio_worklet.js` | — | `crates/j2me-stdlib/src/media/manager.rs`, `midi.rs`, `wav.rs` | `MediaManager`, `AudioRingBuffer`, `MidiSynthesizer`, `WavDecoder` |
+| **RecordStore (RMS) Persistence** | — | — | `crates/j2me-stdlib/src/midp/rms/record_store.rs` | `RmsManager`, `RecordStore` |
+| **WASM C-ABI Exports & Memory Safety** | `web/index.html`, `market_ui/wasm/j2me_wasm.js` | — | `crates/j2me-wasm/src/lib.rs` | `WasmState` (`thread_local! RefCell`), `#[no_mangle] extern "C"` |
+| **Portal Integration Bridge (`j2me_market`)** | `/Users/foolvan/Desktop/j2me_market/market_ui/index.html` | — | `/Users/foolvan/Desktop/j2me_market/market_ui/js/emulator/WasmBridge.js`, `wasm/j2me_wasm.js` | `WasmEmulatorProvider`, `window.J2MEWasm` |
+| **CLI Harness, Batch Audit & Fuzzing** | — | — | `crates/j2me-cli/src/main.rs`, `market.rs`, `gui_server.rs`, `fuzzer/anomaly_sentinel.rs` | `AnomalySentinel`, `RuntimeObservabilityReport` |
+
+---
+
+## 2. Sacred Architectural Invariants (DO NOT VIOLATE)
+
+1. **Zero `static mut` & Zero Unchecked Raw Pointer Dereferences in WASM ABI**:
+   - All WASM state in `crates/j2me-wasm/src/lib.rs` MUST reside inside `thread_local! { static STATE: RefCell<WasmState> }`.
+   - Every C-ABI export receiving a pointer MUST validate alignment, nullity, and bounds via `validate_slice` / `validate_mut_slice` and clamp allocation sizes to `MAX_WASM_ALLOC_SIZE` (64 MB).
+2. **Zero Per-Opcode & Zero Per-Frame Allocations in Hot Loops**:
+   - Method bytecode instructions are decoded once and cached as `Arc<Vec<Instruction>>` in `MethodInfo::decoded_code` (`OnceLock`). Never clone `Instruction` inside the dispatch loop.
+   - `Image::pixels` uses `PixelBuffer(Arc<Vec<u32>>)` for O(1) zero-copy cloning; never clone raw `Vec<u32>` image buffers on read paths.
+3. **GC Root Completeness**:
+   - Every native map in `VmContext` keyed by `ObjectId` (`images`, `graphics_states`, `sprites`, `tiled_layers`, `layer_managers`, `forms`, `lists`, `text_boxes`, `string_items`, `dates`, `volume_controls`, `player_volume_controls`, `m3g_children`, `m3g_transforms`, `displayable_commands`) and every thread `waiting_on`, `sync_monitor`, and `MonitorState` MUST be rooted or pruned in `J2meEmulator::force_gc()`.
+4. **100% Client-Side Pure-Rust Media & 3D Execution**:
+   - Never rely on external server proxies for JPEG (`zune-jpeg`), PNG, MIDI, WAV, MP3 (`nanomp3`), AMR-NB (`amr-nb`), ToneSequences, JSR-184 M3G, or MascotCapsule v3 rendering.
+5. **Preserve Real Test ROMs**:
+   - Never delete `.jar` files in `web/` — they are required for integration and regression tests.
+
+---
+
+## 3. State & Contract Dictionary (WASM C-ABI & Portal Bridge)
+
+| ABI Export / State Key | Signature / Type | Contract & Description |
+|---|---|---|
+| `emu_init` | `(width: u32, height: u32, sample_rate: u32)` | Resets VM state and initializes screen & audio synthesis at the WebAudio `sampleRate`. |
+| `emu_destroy` | `()` | Drops `J2meEmulator`, frees all tracked `emu_alloc_buffer` chunks, and clears export buffers. |
+| `emu_alloc_buffer` / `emu_free_buffer` | `(size: usize) -> *mut u8` / `(ptr: *mut u8, size: usize)` | Tracked linear-memory allocation (max 64 MB) for passing JAR/RMS/SaveState/audio buffers. |
+| `emu_load_jar_with_filename` | `(ptr: *const u8, len: usize, name_ptr: *const u8, name_len: usize) -> i32` | Loads `.jar` bytes + filename hint for resolution auto-detection; returns `1` on success, `0` on failure. |
+| `emu_tick` | `(delta_ms: f32) -> i32` | Executes one frame slice; returns `1` if `screen_dirty` (framebuffer modified), `0` otherwise. |
+| `emu_key_event` | `(key_code: i32, pressed: i32)` | Delivers MIDP/Nokia key press (`1`) or release (`0`). |
+| `emu_pointer_event` | `(action: i32, x: i32, y: i32)` | Delivers touch/mouse pointer event (`0` = press, `1` = release, `2` = drag). |
+| `emu_set_sample_rate` | `(sample_rate: u32)` | Dynamically updates synthesizer and ring buffer sample rate (`8000..=192000` Hz). |
+| `emu_clear_audio` | `()` | Clears audio ring buffer and stops active audio synthesis on pause/switch. |
+| `emu_export_rms` / `emu_import_rms` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports binary RecordStore (RMS) data (`localStorage` key `j2me_rms_<slug>`). |
+| `emu_export_savestate` / `emu_import_savestate` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports deflate-compressed full VM snapshot (`J2SS` magic header). |
+
+---
+
+## 4. Agent Verification Suite
+
+Before concluding any work turn, run:
+```bash
+./scripts/agent_check.sh
+```

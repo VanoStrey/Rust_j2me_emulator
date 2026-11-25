@@ -1,10 +1,11 @@
 use super::value::JavaValue;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ArrayData {
     Boolean(Vec<bool>),
     Byte(Vec<i8>),
@@ -37,13 +38,13 @@ impl ArrayData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceData {
     pub class_name: String,
     pub fields: HashMap<String, JavaValue>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ObjectData {
     Instance(InstanceData),
     Array(ArrayData),
@@ -87,11 +88,19 @@ impl ObjectData {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heap {
     slots: Vec<Option<ObjectData>>,
     free_list: Vec<u32>,
+    string_pool: HashMap<String, ObjectId>,
+    array_types: HashMap<ObjectId, String>,
     pub total_allocations: u64,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Heap {
@@ -100,6 +109,8 @@ impl Heap {
         Self {
             slots: vec![None],
             free_list: Vec::new(),
+            string_pool: HashMap::new(),
+            array_types: HashMap::new(),
             total_allocations: 0,
         }
     }
@@ -109,7 +120,10 @@ impl Heap {
     }
 
     pub fn live_objects(&self) -> usize {
-        self.slots.len().saturating_sub(self.free_list.len())
+        self.slots
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(self.free_list.len())
     }
 
     pub fn alloc(&mut self, data: ObjectData) -> ObjectId {
@@ -135,8 +149,42 @@ impl Heap {
         self.alloc(ObjectData::String(s.to_string()))
     }
 
+    pub fn intern_string(&mut self, s: &str) -> ObjectId {
+        if let Some(&id) = self.string_pool.get(s) {
+            if matches!(self.get(id), Some(ObjectData::String(existing)) if existing == s) {
+                return id;
+            }
+        }
+        let id = self.alloc_string(s);
+        self.string_pool.insert(s.to_string(), id);
+        id
+    }
+
     pub fn alloc_array(&mut self, data: ArrayData) -> ObjectId {
-        self.alloc(ObjectData::Array(data))
+        let default_desc = match &data {
+            ArrayData::Boolean(_) => "[Z",
+            ArrayData::Byte(_) => "[B",
+            ArrayData::Char(_) => "[C",
+            ArrayData::Short(_) => "[S",
+            ArrayData::Int(_) => "[I",
+            ArrayData::Long(_) => "[J",
+            ArrayData::Float(_) => "[F",
+            ArrayData::Double(_) => "[D",
+            ArrayData::Reference(_) => "[Ljava/lang/Object;",
+        };
+        let id = self.alloc(ObjectData::Array(data));
+        self.array_types.insert(id, default_desc.to_string());
+        id
+    }
+
+    pub fn alloc_array_typed(&mut self, data: ArrayData, array_descriptor: String) -> ObjectId {
+        let id = self.alloc(ObjectData::Array(data));
+        self.array_types.insert(id, array_descriptor);
+        id
+    }
+
+    pub fn get_array_descriptor(&self, id: ObjectId) -> Option<&str> {
+        self.array_types.get(&id).map(|s| s.as_str())
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&ObjectData> {
@@ -153,6 +201,7 @@ impl Heap {
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
             if slot.is_some() {
                 *slot = None;
+                self.array_types.remove(&id);
                 self.free_list.push(id.0);
             }
         }
@@ -240,9 +289,24 @@ impl Heap {
         descriptor: &str,
         val: JavaValue,
     ) {
+        thread_local! {
+            static SET_FIELD_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+        }
         if let Some(ObjectData::Instance(inst)) = self.get_mut(id) {
-            let class_key = format!("{}/{}:{}", owner_class, field_name, descriptor);
-            inst.fields.insert(class_key, val);
+            SET_FIELD_BUF.with(|buf| {
+                let mut b = buf.borrow_mut();
+                b.clear();
+                b.push_str(owner_class);
+                b.push('/');
+                b.push_str(field_name);
+                b.push(':');
+                b.push_str(descriptor);
+                if let Some(existing) = inst.fields.get_mut(&**b) {
+                    *existing = val;
+                } else {
+                    inst.fields.insert(b.clone(), val);
+                }
+            });
         }
     }
 
@@ -250,9 +314,8 @@ impl Heap {
         match self.get(id)? {
             ObjectData::String(s) => Some(s.clone()),
             ObjectData::Instance(inst) if inst.class_name == "java/lang/String" => {
-                // If it's stored as chars field
-                if let Some(JavaValue::Object(Some(char_arr_id))) = inst.fields.get("value") {
-                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(*char_arr_id)
+                if let JavaValue::Object(Some(char_arr_id)) = self.get_field(id, "value") {
+                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(char_arr_id)
                     {
                         return Some(String::from_utf16_lossy(chars));
                     }
@@ -273,8 +336,8 @@ impl Heap {
                 }
             }
             ObjectData::Instance(inst) if inst.class_name == "java/lang/String" => {
-                if let Some(JavaValue::Object(Some(char_arr_id))) = inst.fields.get("value") {
-                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(*char_arr_id) {
+                if let JavaValue::Object(Some(char_arr_id)) = self.get_field(id, "value") {
+                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(char_arr_id) {
                         return Some(chars.len());
                     }
                 }
@@ -294,8 +357,8 @@ impl Heap {
                 }
             }
             ObjectData::Instance(inst) if inst.class_name == "java/lang/String" => {
-                if let Some(JavaValue::Object(Some(char_arr_id))) = inst.fields.get("value") {
-                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(*char_arr_id) {
+                if let JavaValue::Object(Some(char_arr_id)) = self.get_field(id, "value") {
+                    if let Some(ObjectData::Array(ArrayData::Char(chars))) = self.get(char_arr_id) {
                         return chars.get(idx).copied();
                     }
                 }
@@ -306,6 +369,9 @@ impl Heap {
     }
 
     pub fn set_string(&mut self, id: ObjectId, s: &str) {
+        if id.0 == 0 {
+            return;
+        }
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
             *slot = Some(ObjectData::String(s.to_string()));
         }
@@ -315,6 +381,9 @@ impl Heap {
     pub fn collect_garbage(&mut self, roots: &[ObjectId]) -> usize {
         let mut marked = HashSet::new();
         let mut queue: Vec<ObjectId> = roots.to_vec();
+        for &interned_id in self.string_pool.values() {
+            queue.push(interned_id);
+        }
 
         while let Some(id) = queue.pop() {
             if marked.insert(id) {
@@ -347,6 +416,7 @@ impl Heap {
             let id = ObjectId(i as u32);
             if self.slots[i].is_some() && !marked.contains(&id) {
                 self.slots[i] = None;
+                self.array_types.remove(&id);
                 self.free_list.push(id.0);
                 collected += 1;
             }

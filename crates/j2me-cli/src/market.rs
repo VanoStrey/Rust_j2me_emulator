@@ -289,12 +289,12 @@ pub fn sha256_digest(data: &[u8]) -> String {
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64) * 8;
     msg.push(0x80);
-    while (msg.len() + 8) % 64 != 0 {
+    while !(msg.len() + 8).is_multiple_of(64) {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1188,7 +1188,7 @@ pub fn run_single_midlet(
         // Dynamic time limit for heavy games
         if Instant::now() >= wall_deadline {
             let cur_inst = emu.scheduler.total_instructions();
-            let cur_paints = (emu.context.paint_calls_count + emu.context.fb_publishes_count) as u64;
+            let cur_paints = emu.context.paint_calls_count + emu.context.fb_publishes_count;
             if wall_deadline < max_wall_deadline
                 && cur_inst > 10_000_000
                 && (cur_inst.saturating_sub(last_checked_instructions) > 1_000_000
@@ -1715,7 +1715,7 @@ pub fn run_smoke_test(
             "  [{:4}/{:4}] {:<32} ... ",
             idx + 1,
             total_tasks,
-            &entry.relative_path.chars().take(32).collect::<String>()
+            entry.relative_path.chars().take(32).collect::<String>()
         );
 
         let t_child_start = Instant::now();
@@ -2003,10 +2003,11 @@ pub fn run_smoke_test(
     }
 
     // Rank top blockers
+    type BlockerTallyEntry = (String, (String, usize, Vec<String>));
     let mut top_blockers = Vec::new();
-    let mut sorted_blockers: Vec<(String, (String, usize, Vec<String>))> =
+    let mut sorted_blockers: Vec<BlockerTallyEntry> =
         blocker_tallies.into_iter().collect();
-    sorted_blockers.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    sorted_blockers.sort_by_key(|b| std::cmp::Reverse(b.1 .1));
 
     for (rank, (desc, (category, count, runs))) in sorted_blockers.into_iter().take(20).enumerate()
     {
@@ -2036,7 +2037,7 @@ pub fn run_smoke_test(
     let mut api_methods_audit = Vec::new();
     let mut sorted_apis: Vec<(String, (u64, Vec<String>))> =
         api_usage_tallies.into_iter().collect();
-    sorted_apis.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    sorted_apis.sort_by_key(|b| std::cmp::Reverse(b.1 .0));
 
     for (sig, (count, runs)) in sorted_apis {
         let parts: Vec<&str> = sig.split('.').collect();

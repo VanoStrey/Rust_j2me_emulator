@@ -13,6 +13,80 @@ use j2me_core::vm::interpreter::{Interpreter, StepResult};
 use std::sync::Arc;
 
 use crate::ui::{UiEvent, UI_DISPATCHER_THREAD};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFrame {
+    pub class_name: String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub pc: usize,
+    pub locals: Vec<JavaValue>,
+    pub stack: Vec<JavaValue>,
+    pub sync_monitor: Option<ObjectId>,
+    pub last_loop_target: usize,
+    pub loop_iteration_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedThread {
+    pub id: j2me_core::threads::green_thread::ThreadId,
+    pub name: String,
+    pub java_thread_obj: Option<ObjectId>,
+    pub call_stack: Vec<SavedFrame>,
+    pub state: ThreadState,
+    pub priority: i32,
+    pub instructions_executed: u64,
+    pub pending_monitor_releases: Vec<ObjectId>,
+    pub wait_start_instructions: u64,
+    pub yield_count_in_frame: usize,
+    pub consecutive_yields: usize,
+    pub strict_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmulatorSaveState {
+    pub version: u32,
+    pub heap: Heap,
+    pub static_fields: std::collections::HashMap<String, std::collections::HashMap<String, JavaValue>>,
+    pub initialized_classes: std::collections::HashSet<String>,
+    pub class_objects: std::collections::HashMap<String, ObjectId>,
+    pub threads: Vec<SavedThread>,
+    pub scheduler_current_index: usize,
+    pub scheduler_current_time_ms: u64,
+    pub scheduler_sub_ms_remainder: f64,
+    pub scheduler_rational_remainder_numer: u64,
+    pub monitors: std::collections::HashMap<ObjectId, j2me_core::threads::scheduler::MonitorState>,
+    pub midlet_obj: Option<ObjectId>,
+    pub is_running: bool,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub framebuffer: Vec<u32>,
+    pub current_displayable: Option<ObjectId>,
+    pub is_app_paused: bool,
+    pub suppress_key_events: bool,
+    pub rng_seed: u64,
+    pub graphics: crate::midp::lcdui::graphics::Graphics,
+    pub graphics_contexts: std::collections::HashMap<ObjectId, crate::bridge::context::GraphicsContext>,
+    pub dg_to_graphics: std::collections::HashMap<ObjectId, ObjectId>,
+    pub images: std::collections::HashMap<ObjectId, crate::midp::lcdui::image::Image>,
+    pub game_canvas_buffers: std::collections::HashMap<ObjectId, Vec<u32>>,
+    pub game_canvas_suppress_keys: std::collections::HashMap<ObjectId, bool>,
+    pub lists: std::collections::HashMap<ObjectId, crate::bridge::context::ListState>,
+    pub text_boxes: std::collections::HashMap<ObjectId, crate::bridge::context::TextBoxState>,
+    pub forms: std::collections::HashMap<ObjectId, crate::bridge::context::FormState>,
+    pub string_items: std::collections::HashMap<ObjectId, crate::bridge::context::StringItemState>,
+    pub sprites: std::collections::HashMap<ObjectId, crate::bridge::context::SpriteState>,
+    pub tiled_layers: std::collections::HashMap<ObjectId, crate::bridge::context::TiledLayerState>,
+    pub layer_managers: std::collections::HashMap<ObjectId, crate::bridge::context::LayerManagerState>,
+    pub dates: std::collections::HashMap<ObjectId, i64>,
+    pub volume_controls: std::collections::HashMap<ObjectId, crate::bridge::context::VolumeControlState>,
+    pub player_volume_controls: std::collections::HashMap<ObjectId, ObjectId>,
+    pub m3g_children: std::collections::HashMap<ObjectId, Vec<ObjectId>>,
+    pub m3g_transforms: std::collections::HashMap<ObjectId, crate::m3d::Mat4>,
+    pub displayable_commands: std::collections::HashMap<ObjectId, crate::bridge::context::DisplayableCommands>,
+    pub rms: crate::midp::rms::record_store::RmsManager,
+}
 
 pub struct J2meEmulator {
     pub heap: Heap,
@@ -242,6 +316,22 @@ impl J2meEmulator {
         let jar = JarArchive::parse(jar_bytes)?;
         let manifest = jar.manifest.clone().unwrap_or_default();
 
+        // If a previous JAR was already loaded, reset all guest state (threads, heap, audio, players, RMS)
+        if self.context.jar.is_some() {
+            let strict_mode = self.context.strict_mode;
+            let target_fps = self.target_fps;
+            let sample_rate = self.context.audio.sample_rate;
+            let w = self.context.screen_width;
+            let h = self.context.screen_height;
+            let jad = self.context.jad.take();
+            let prev_filename = self.context.jar_filename.take();
+            *self = Self::new(w, h, sample_rate);
+            self.set_strict_mode(strict_mode);
+            self.set_target_fps(target_fps);
+            self.context.jad = jad;
+            self.context.jar_filename = prev_filename;
+        }
+
         if let Some(f) = filename {
             self.context.jar_filename = Some(f.to_string());
         }
@@ -324,13 +414,6 @@ impl J2meEmulator {
             self.class_loader
                 .find_method(&normalized_cls, "startApp", "()V")
         {
-            println!(
-                "[STARTAPP] Found startApp with {} instructions",
-                start_method.instructions.len()
-            );
-            for (idx, inst) in start_method.instructions.iter().enumerate() {
-                println!("  [startApp:{}] {:?}", idx, inst);
-            }
             let mut start_frame = Frame::new(
                 normalized_cls.clone(),
                 "startApp".to_string(),
@@ -424,12 +507,13 @@ impl J2meEmulator {
 
     /// Dynamically adjust screen resolution (e.g., 128x128, 176x208, 240x320, 320x240).
     pub fn set_screen_size(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return;
         }
+        let total_pixels = (width as usize) * (height as usize);
         self.context.screen_width = width;
         self.context.screen_height = height;
-        self.context.framebuffer = vec![0xFF000000; (width * height) as usize];
+        self.context.framebuffer = vec![0xFF000000; total_pixels];
         self.context.game_canvas_buffers.clear();
         self.context.graphics.width = width as i32;
         self.context.graphics.height = height as i32;
@@ -437,6 +521,26 @@ impl J2meEmulator {
         self.context.graphics.clip_y = 0;
         self.context.graphics.clip_w = width as i32;
         self.context.graphics.clip_h = height as i32;
+        for ctx in self.context.graphics_contexts.values_mut() {
+            if matches!(
+                ctx.target,
+                crate::bridge::context::GraphicsTarget::Display
+                    | crate::bridge::context::GraphicsTarget::GameCanvas(_)
+            ) {
+                ctx.graphics.width = width as i32;
+                ctx.graphics.height = height as i32;
+                ctx.graphics.clip_x = ctx.graphics.clip_x.clamp(0, width as i32);
+                ctx.graphics.clip_y = ctx.graphics.clip_y.clamp(0, height as i32);
+                ctx.graphics.clip_w = ctx
+                    .graphics
+                    .clip_w
+                    .clamp(0, (width as i32) - ctx.graphics.clip_x);
+                ctx.graphics.clip_h = ctx
+                    .graphics
+                    .clip_h
+                    .clamp(0, (height as i32) - ctx.graphics.clip_y);
+            }
+        }
         self.context.screen_dirty = true;
     }
 
@@ -503,7 +607,7 @@ impl J2meEmulator {
         }
 
         let actual_delta = if delta_ms > 0.0 {
-            delta_ms
+            delta_ms.min(1000.0)
         } else {
             1000.0 / (self.target_fps as f64)
         };
@@ -931,70 +1035,15 @@ impl J2meEmulator {
         if (self.scheduler.current_time_ms % 4000 < 20 && self.heap.live_objects() > 2000)
             || self.heap.live_objects() > 25000
         {
-            let mut roots = Vec::new();
-            if let Some(id) = self.context.current_displayable {
-                roots.push(id);
-            }
-            if let Some(id) = self.midlet_obj {
-                roots.push(id);
-            }
-            for &p_id in self.context.players.keys() {
-                roots.push(p_id);
-            }
-            for (&g_id, gc) in &self.context.graphics_contexts {
-                if self.heap.get(g_id).is_some() {
-                    match gc.target {
-                        crate::bridge::context::GraphicsTarget::Image(img_id) => {
-                            roots.push(img_id);
-                        }
-                        crate::bridge::context::GraphicsTarget::GameCanvas(cid) => {
-                            roots.push(cid);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let collected = j2me_core::gc::GarbageCollector::collect(
-                &mut self.heap,
-                &self.scheduler.threads,
-                &self.class_loader,
-                &roots,
-            );
-            if collected > 0 {
-                self.context
-                    .images
-                    .retain(|id, _| self.heap.get(*id).is_some());
-                self.context
-                    .graphics_contexts
-                    .retain(|id, _| self.heap.get(*id).is_some());
-                self.context
-                    .dg_to_graphics
-                    .retain(|id, _| self.heap.get(*id).is_some());
-
-                let active_gc_targets: std::collections::HashSet<
-                    j2me_core::heap::object::ObjectId,
-                > = self
-                    .context
-                    .graphics_contexts
-                    .values()
-                    .filter_map(|gc| match gc.target {
-                        crate::bridge::context::GraphicsTarget::GameCanvas(cid) => Some(cid),
-                        _ => None,
-                    })
-                    .collect();
-                self.context
-                    .game_canvas_buffers
-                    .retain(|id, _| self.heap.get(*id).is_some() || active_gc_targets.contains(id));
-                self.context
-                    .game_canvas_suppress_keys
-                    .retain(|id, _| self.heap.get(*id).is_some());
-            }
+            self.force_gc();
         }
 
         // Render audio from active MMAPI players (e.g. ~735 samples per 60fps frame @ 44100 Hz)
         let t_audio = Timer::start();
-        let audio_samples_per_frame =
-            ((self.context.audio.sample_rate as f64) * (delta_ms / 1000.0)).round() as usize;
+        let exact_samples = (self.context.audio.sample_rate as f64) * (actual_delta / 1000.0)
+            + self.context.audio_sample_remainder;
+        let audio_samples_per_frame = exact_samples.floor().max(0.0) as usize;
+        self.context.audio_sample_remainder = exact_samples - (audio_samples_per_frame as f64);
         let active_player_keys: Vec<j2me_core::heap::object::ObjectId> =
             self.context.players.keys().copied().collect();
 
@@ -1029,7 +1078,22 @@ impl J2meEmulator {
 
         let t_rast = Timer::start();
         if let Some(disp_id) = self.context.current_displayable {
-            if self.context.lists.contains_key(&disp_id) {
+            let is_alert = self
+                .heap
+                .get(disp_id)
+                .and_then(|o| match o {
+                    ObjectData::Instance(i) => Some(
+                        i.class_name == "javax/microedition/lcdui/Alert"
+                            || self
+                                .class_loader
+                                .is_instance_of(&i.class_name, "javax/microedition/lcdui/Alert"),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if is_alert {
+                self.render_alert(disp_id);
+            } else if self.context.lists.contains_key(&disp_id) {
                 self.render_list(disp_id);
             } else if self.context.text_boxes.contains_key(&disp_id) {
                 self.render_text_box(disp_id);
@@ -1065,6 +1129,9 @@ impl J2meEmulator {
         }
         for &p_id in self.context.players.keys() {
             roots.push(p_id);
+        }
+        for &mon_id in self.scheduler.monitors.keys() {
+            roots.push(mon_id);
         }
         for (&g_id, gc) in &self.context.graphics_contexts {
             if self.heap.get(g_id).is_some() {
@@ -1174,6 +1241,21 @@ impl J2meEmulator {
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context
             .layer_managers
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
+            .m3g_transforms
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
+            .m3g_children
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
+            .volume_controls
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
+            .player_volume_controls
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
+            .message_digests
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context.timers.purge_dead_objects(&self.heap);
 
@@ -1585,9 +1667,257 @@ impl J2meEmulator {
                     cur_y += 18;
                 }
                 cur_y += 4;
+            } else if let Some(tf) = self.context.text_boxes.get(&item_id).cloned() {
+                if !tf.title.is_empty() {
+                    self.context.graphics.current_color = 0xFF38BDF8;
+                    self.context.graphics.draw_string(
+                        &mut self.context.framebuffer,
+                        &tf.title,
+                        8,
+                        cur_y,
+                        0,
+                    );
+                    cur_y += 14;
+                }
+                self.context.graphics.current_color = 0xFF0F172A;
+                self.context.graphics.fill_round_rect(
+                    &mut self.context.framebuffer,
+                    8,
+                    cur_y,
+                    w - 16,
+                    20,
+                    4,
+                    4,
+                );
+                self.context.graphics.current_color = 0xFF475569;
+                self.context.graphics.draw_round_rect(
+                    &mut self.context.framebuffer,
+                    8,
+                    cur_y,
+                    w - 16,
+                    20,
+                    4,
+                    4,
+                );
+                self.context.graphics.current_color = 0xFFFFFFFF;
+                self.context.graphics.draw_string(
+                    &mut self.context.framebuffer,
+                    &tf.text,
+                    12,
+                    cur_y + 4,
+                    0,
+                );
+                cur_y += 26;
+            } else if let Some(cg) = self.context.lists.get(&item_id).cloned() {
+                if !cg.title.is_empty() {
+                    self.context.graphics.current_color = 0xFF38BDF8;
+                    self.context.graphics.draw_string(
+                        &mut self.context.framebuffer,
+                        &cg.title,
+                        8,
+                        cur_y,
+                        0,
+                    );
+                    cur_y += 14;
+                }
+                for (idx, elem) in cg.elements.iter().enumerate() {
+                    if cur_y >= h - 28 {
+                        break;
+                    }
+                    let is_sel = idx as i32 == cg.selected_index || elem.selected;
+                    let prefix = if cg.list_type == 2 {
+                        if elem.selected { "[X] " } else { "[ ] " }
+                    } else if is_sel {
+                        "(*) "
+                    } else {
+                        "( ) "
+                    };
+                    let line = format!("{}{}", prefix, elem.string_part);
+                    self.context.graphics.current_color = if is_sel {
+                        0xFFFFFFFF
+                    } else {
+                        0xFFCBD5E1
+                    };
+                    self.context.graphics.draw_string(
+                        &mut self.context.framebuffer,
+                        &line,
+                        12,
+                        cur_y,
+                        0,
+                    );
+                    cur_y += 16;
+                }
+                cur_y += 4;
+            } else if let Some(ObjectData::Instance(inst)) = self.heap.get(item_id).cloned() {
+                if inst.class_name == "javax/microedition/lcdui/Gauge"
+                    || self
+                        .class_loader
+                        .is_instance_of(&inst.class_name, "javax/microedition/lcdui/Gauge")
+                {
+                    let label_str = inst
+                        .fields
+                        .get("label")
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|sid| self.heap.get_string_utf8(sid))
+                        .unwrap_or_default();
+                    let val = inst
+                        .fields
+                        .get("value")
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(0)
+                        .max(0);
+                    let max_val = inst
+                        .fields
+                        .get("maxValue")
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(100)
+                        .max(1);
+                    if !label_str.is_empty() {
+                        self.context.graphics.current_color = 0xFF38BDF8;
+                        self.context.graphics.draw_string(
+                            &mut self.context.framebuffer,
+                            &label_str,
+                            8,
+                            cur_y,
+                            0,
+                        );
+                        cur_y += 14;
+                    }
+                    let bar_w = (w - 16).max(20);
+                    let fill_w = ((bar_w as i64 * val.min(max_val) as i64) / max_val as i64) as i32;
+                    self.context.graphics.current_color = 0xFF0F172A;
+                    self.context
+                        .graphics
+                        .fill_rect(&mut self.context.framebuffer, 8, cur_y, bar_w, 12);
+                    if fill_w > 0 {
+                        self.context.graphics.current_color = 0xFF38BDF8;
+                        self.context.graphics.fill_rect(
+                            &mut self.context.framebuffer,
+                            8,
+                            cur_y,
+                            fill_w,
+                            12,
+                        );
+                    }
+                    self.context.graphics.current_color = 0xFF475569;
+                    self.context
+                        .graphics
+                        .draw_rect(&mut self.context.framebuffer, 8, cur_y, bar_w, 12);
+                    cur_y += 18;
+                } else if inst.class_name == "javax/microedition/lcdui/ImageItem"
+                    || self
+                        .class_loader
+                        .is_instance_of(&inst.class_name, "javax/microedition/lcdui/ImageItem")
+                {
+                    if let Some(img_id) = inst
+                        .fields
+                        .get("image")
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                    {
+                        if let Some(img) = self.context.images.get(&img_id).cloned() {
+                            self.context.graphics.draw_image(
+                                &mut self.context.framebuffer,
+                                &img,
+                                8,
+                                cur_y,
+                                0,
+                            );
+                            cur_y += img.height + 6;
+                        }
+                    }
+                }
             }
         }
 
+        self.context.screen_dirty = true;
+    }
+
+    pub fn render_alert(&mut self, disp_id: ObjectId) {
+        let w = self.context.screen_width as i32;
+        let h = self.context.screen_height as i32;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let title = self
+            .heap
+            .get_field(disp_id, "title")
+            .as_object()
+            .ok()
+            .flatten()
+            .and_then(|sid| self.heap.get_string_utf8(sid))
+            .unwrap_or_else(|| "Alert".to_string());
+        let text = self
+            .heap
+            .get_field(disp_id, "text")
+            .as_object()
+            .ok()
+            .flatten()
+            .and_then(|sid| self.heap.get_string_utf8(sid))
+            .unwrap_or_default();
+
+        for px in self.context.framebuffer.iter_mut() {
+            *px = 0xFF1E293B;
+        }
+        let orig_color = self.context.graphics.current_color;
+        self.context.graphics.current_color = 0xFF0F172A;
+        self.context
+            .graphics
+            .fill_rect(&mut self.context.framebuffer, 0, 0, w, 24);
+        self.context.graphics.current_color = 0xFFFACC15;
+        self.context
+            .graphics
+            .draw_string(&mut self.context.framebuffer, &title, 8, 4, 0);
+
+        let mut cur_y = 36;
+        if let Some(img_id) = self
+            .heap
+            .get_field(disp_id, "image")
+            .as_object()
+            .ok()
+            .flatten()
+        {
+            if let Some(img) = self.context.images.get(&img_id).cloned() {
+                self.context.graphics.draw_image(
+                    &mut self.context.framebuffer,
+                    &img,
+                    (w - img.width).max(8) / 2,
+                    cur_y,
+                    0,
+                );
+                cur_y += img.height + 10;
+            }
+        }
+        self.context.graphics.current_color = 0xFFFFFFFF;
+        if !text.is_empty() {
+            let max_chars = ((w - 16) / 8).max(8) as usize;
+            let mut line = String::new();
+            for ch in text.chars() {
+                if ch == '\n' || line.chars().count() >= max_chars {
+                    self.context.graphics.draw_string(
+                        &mut self.context.framebuffer,
+                        &line,
+                        8,
+                        cur_y,
+                        0,
+                    );
+                    cur_y += 14;
+                    line.clear();
+                    if ch != '\n' {
+                        line.push(ch);
+                    }
+                } else {
+                    line.push(ch);
+                }
+            }
+            if !line.is_empty() {
+                self.context
+                    .graphics
+                    .draw_string(&mut self.context.framebuffer, &line, 8, cur_y, 0);
+            }
+        }
+        self.context.graphics.current_color = orig_color;
         self.context.screen_dirty = true;
     }
 
@@ -1609,6 +1939,43 @@ impl J2meEmulator {
         self.dispatch_ui();
     }
 
+    pub fn pointer_event(&mut self, action_code: i32, x: i32, y: i32) {
+        let action = crate::ui::PointerAction::from_code(action_code);
+        let clamped_x = x.clamp(0, (self.context.screen_width as i32).saturating_sub(1));
+        let clamped_y = y.clamp(0, (self.context.screen_height as i32).saturating_sub(1));
+        self.context.input_delivered_count += 1;
+        self.context.last_input_event = Some(format!(
+            "pointer=({},{}) ({:?}) at t={:.1}ms",
+            clamped_x, clamped_y, action, self.scheduler.current_time_ms
+        ));
+        if let Some(disp_id) = self.context.current_displayable {
+            self.context
+                .ui_queue
+                .post_pointer(action, clamped_x, clamped_y, disp_id);
+        }
+        self.dispatch_ui();
+    }
+
+    pub fn clear_audio(&mut self) {
+        self.context.audio.clear();
+        self.context.audio_sample_remainder = 0.0;
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = if sample_rate == 0 {
+            44100
+        } else {
+            sample_rate.clamp(8000, 192000)
+        };
+        self.context.audio.set_sample_rate(sr);
+        for player in self.context.players.values_mut() {
+            player.sample_rate = sr;
+            if let Some(ref mut synth) = player.midi_synth {
+                synth.sample_rate = sr;
+            }
+        }
+    }
+
     /// Strictly serialized UI event dispatcher according to MIDP specification.
     /// Only one UI event thread executes at a time; all paint(), callSerially(),
     /// keyPressed(), keyReleased(), showNotify(), and hideNotify() handlers run
@@ -1617,7 +1984,7 @@ impl J2meEmulator {
         // Enqueue newly arrived key events if a Displayable is active
         while let Some(event) = self.input.next_event() {
             self.context
-                .set_key(event.key, event.action == crate::input::KeyAction::Pressed);
+                .set_key(event.key, event.action != crate::input::KeyAction::Released);
             if let Some(disp_id) = self.context.current_displayable {
                 self.context
                     .ui_queue
@@ -1722,7 +2089,7 @@ impl J2meEmulator {
                     displayable,
                 } => {
                     self.context
-                        .set_key(key, action == crate::input::KeyAction::Pressed);
+                        .set_key(key, action != crate::input::KeyAction::Released);
 
                     // MIDP 2.0 Command action dispatch for Soft1 (-6, -21) and Soft2 (-7, -22)
                     if (key == -6 || key == -7 || key == -21 || key == -22)
@@ -1793,6 +2160,57 @@ impl J2meEmulator {
                                     return;
                                 }
                             }
+                        } else if let Some(tb) = self.context.text_boxes.get_mut(&displayable) {
+                            let max_len = tb.max_size.max(256) as usize;
+                            if key == -8 || key == 8 || key == 127 {
+                                // CLEAR / Backspace
+                                tb.text.pop();
+                                tb.caret_position = tb.text.len() as i32;
+                                self.context.screen_dirty = true;
+                                self.context.input_affected_game_state = true;
+                                return;
+                            } else if (32..=126).contains(&key) && tb.text.chars().count() < max_len
+                            {
+                                tb.text.push((key as u8) as char);
+                                tb.caret_position = tb.text.len() as i32;
+                                self.context.screen_dirty = true;
+                                self.context.input_affected_game_state = true;
+                                return;
+                            }
+                        } else {
+                            // Dismiss Alert to next_displayable on FIRE / Softkey press
+                            let is_alert = self
+                                .heap
+                                .get(displayable)
+                                .and_then(|o| match o {
+                                    ObjectData::Instance(i) => Some(
+                                        i.class_name == "javax/microedition/lcdui/Alert"
+                                            || self.class_loader.is_instance_of(
+                                                &i.class_name,
+                                                "javax/microedition/lcdui/Alert",
+                                            ),
+                                    ),
+                                    _ => None,
+                                })
+                                .unwrap_or(false);
+                            if is_alert && matches!(key, -5 | -6 | -7 | -21 | -22 | 53) {
+                                if let Some(next_disp) = self
+                                    .heap
+                                    .get_field(displayable, "__next_displayable")
+                                    .as_object()
+                                    .ok()
+                                    .flatten()
+                                {
+                                    self.context.current_displayable = Some(next_disp);
+                                    self.context
+                                        .ui_queue
+                                        .canvas_changed(Some(displayable), Some(next_disp));
+                                    self.context.request_repaint(next_disp);
+                                    self.context.screen_dirty = true;
+                                    self.context.input_affected_game_state = true;
+                                    return;
+                                }
+                            }
                         }
                     }
 
@@ -1804,8 +2222,9 @@ impl J2meEmulator {
                         .unwrap_or(self.context.suppress_key_events);
 
                     // MIDP 2.0: suppressKeyEvents only suppresses keys mapped to game actions.
-                    // Non-game keys (unmapped digits, star, pound, etc.) still dispatch.
-                    let is_game_key = Self::key_to_game_action(key) != 0;
+                    // Device softkeys (-6, -7, -21, -22) and unmapped keys still dispatch.
+                    let is_softkey = matches!(key, -6 | -7 | -21 | -22);
+                    let is_game_key = !is_softkey && Self::key_to_game_action(key) != 0;
                     let should_suppress = is_suppressed && is_game_key;
 
                     if !should_suppress {
@@ -1838,6 +2257,68 @@ impl J2meEmulator {
                                 self.context.input_affected_game_state = true;
                                 return;
                             }
+                        }
+                    }
+                }
+                UiEvent::Pointer {
+                    action,
+                    x,
+                    y,
+                    displayable,
+                } => {
+                    // 1. Check softkey bar hit-test on Press for non-fullscreen displayables
+                    if action == crate::ui::PointerAction::Pressed {
+                        let sh = self.context.screen_height as i32;
+                        let sw = self.context.screen_width as i32;
+                        if y >= sh.saturating_sub(22) {
+                            let (soft1, soft2) =
+                                self.context.get_soft_commands(displayable, &self.heap);
+                            let target_cmd = if x < sw / 2 { soft1 } else { soft2 };
+                            if let Some(cmd_id) = target_cmd {
+                                if self.dispatch_command(displayable, cmd_id) {
+                                    self.context.input_affected_game_state = true;
+                                    return;
+                                }
+                            }
+                        }
+                        // 2. Touch item selection on LCDUI List
+                        if let Some(list) = self.context.lists.get_mut(&displayable) {
+                            if y >= 26 && !list.elements.is_empty() {
+                                let row = ((y - 26) / 18).clamp(0, list.elements.len() as i32 - 1);
+                                list.selected_index = row;
+                                self.context.screen_dirty = true;
+                                self.context.input_affected_game_state = true;
+                            }
+                        }
+                    }
+
+                    // 3. Dispatch pointerPressed/pointerReleased/pointerDragged(int x, int y) to Canvas
+                    if let Some(ObjectData::Instance(inst)) = self.heap.get(displayable) {
+                        let cls = inst.class_name.clone();
+                        let method_name = action.method_name();
+                        if let Some(ptr_m) =
+                            self.class_loader.find_method(&cls, method_name, "(II)V")
+                        {
+                            let mut ptr_frame = Frame::new(
+                                cls,
+                                method_name.to_string(),
+                                "(II)V".to_string(),
+                                Arc::clone(&ptr_m.instructions),
+                                ptr_m.max_locals,
+                                ptr_m.max_stack,
+                                ptr_m.exception_table.clone(),
+                                Arc::clone(&ptr_m.pc_map),
+                            );
+                            if ptr_m.is_synchronized() {
+                                ptr_frame.sync_monitor = Some(displayable);
+                            }
+                            ptr_frame.set_local(0, JavaValue::Object(Some(displayable)));
+                            ptr_frame.set_local(1, JavaValue::Int(x));
+                            ptr_frame.set_local(2, JavaValue::Int(y));
+                            self.scheduler
+                                .spawn(UI_DISPATCHER_THREAD, ptr_frame, None);
+                            self.context.input_affected_game_state = true;
+                            return;
                         }
                     }
                 }
@@ -1915,6 +2396,217 @@ impl J2meEmulator {
 
     pub fn import_rms(&mut self, data: &[u8]) -> Result<(), String> {
         self.context.rms.deserialize(data)
+    }
+
+    /// Exports a full compressed VM Save-State (`J2SS` header + deflate-compressed JSON snapshot).
+    pub fn export_savestate(&self) -> Vec<u8> {
+        let saved_threads: Vec<SavedThread> = self
+            .scheduler
+            .threads
+            .iter()
+            .map(|t| SavedThread {
+                id: t.id,
+                name: t.name.clone(),
+                java_thread_obj: t.java_thread_obj,
+                call_stack: t
+                    .call_stack
+                    .iter()
+                    .map(|f| SavedFrame {
+                        class_name: f.class_name.clone(),
+                        method_name: f.method_name.clone(),
+                        descriptor: f.descriptor.clone(),
+                        pc: f.pc,
+                        locals: f.locals.clone(),
+                        stack: f.stack.clone(),
+                        sync_monitor: f.sync_monitor,
+                        last_loop_target: f.last_loop_target,
+                        loop_iteration_count: f.loop_iteration_count,
+                    })
+                    .collect(),
+                state: t.state.clone(),
+                priority: t.priority,
+                instructions_executed: t.instructions_executed,
+                pending_monitor_releases: t.pending_monitor_releases.clone(),
+                wait_start_instructions: t.wait_start_instructions,
+                yield_count_in_frame: t.yield_count_in_frame,
+                consecutive_yields: t.consecutive_yields,
+                strict_mode: t.strict_mode,
+            })
+            .collect();
+
+        let state = EmulatorSaveState {
+            version: 1,
+            heap: self.heap.clone(),
+            static_fields: self.class_loader.static_fields.clone(),
+            initialized_classes: self.class_loader.initialized_classes.clone(),
+            class_objects: self.class_loader.class_objects.clone(),
+            threads: saved_threads,
+            scheduler_current_index: self.scheduler.current_index,
+            scheduler_current_time_ms: self.scheduler.current_time_ms,
+            scheduler_sub_ms_remainder: self.scheduler.sub_ms_remainder,
+            scheduler_rational_remainder_numer: self.scheduler.rational_remainder_numer,
+            monitors: self.scheduler.monitors.clone(),
+            midlet_obj: self.midlet_obj,
+            is_running: self.is_running,
+            screen_width: self.context.screen_width,
+            screen_height: self.context.screen_height,
+            framebuffer: self.context.framebuffer.clone(),
+            current_displayable: self.context.current_displayable,
+            is_app_paused: self.context.is_app_paused,
+            suppress_key_events: self.context.suppress_key_events,
+            rng_seed: self.context.rng_seed,
+            graphics: self.context.graphics.clone(),
+            graphics_contexts: self.context.graphics_contexts.clone(),
+            dg_to_graphics: self.context.dg_to_graphics.clone(),
+            images: self.context.images.clone(),
+            game_canvas_buffers: self.context.game_canvas_buffers.clone(),
+            game_canvas_suppress_keys: self.context.game_canvas_suppress_keys.clone(),
+            lists: self.context.lists.clone(),
+            text_boxes: self.context.text_boxes.clone(),
+            forms: self.context.forms.clone(),
+            string_items: self.context.string_items.clone(),
+            sprites: self.context.sprites.clone(),
+            tiled_layers: self.context.tiled_layers.clone(),
+            layer_managers: self.context.layer_managers.clone(),
+            dates: self.context.dates.clone(),
+            volume_controls: self.context.volume_controls.clone(),
+            player_volume_controls: self.context.player_volume_controls.clone(),
+            m3g_children: self.context.m3g_children.clone(),
+            m3g_transforms: self.context.m3g_transforms.clone(),
+            displayable_commands: self.context.displayable_commands.clone(),
+            rms: self.context.rms.clone(),
+        };
+
+        let json_bytes = serde_json::to_vec(&state).unwrap_or_default();
+        let compressed = miniz_oxide::deflate::compress_to_vec(&json_bytes, 6);
+        let mut out = Vec::with_capacity(8 + compressed.len());
+        out.extend_from_slice(b"J2SS");
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    /// Restores a full compressed VM Save-State created by `export_savestate`.
+    pub fn import_savestate(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() < 8 || &data[..4] != b"J2SS" {
+            return Err("Invalid SaveState magic header".to_string());
+        }
+        let uncompressed_len =
+            u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        if uncompressed_len > 128 * 1024 * 1024 {
+            return Err("SaveState uncompressed size exceeds 128 MB limit".to_string());
+        }
+        let decompressed = miniz_oxide::inflate::decompress_to_vec(&data[8..])
+            .map_err(|_| "Failed to decompress SaveState payload".to_string())?;
+        let state: EmulatorSaveState = serde_json::from_slice(&decompressed)
+            .map_err(|e| format!("Failed to deserialize SaveState: {}", e))?;
+
+        let mut restored_threads = Vec::with_capacity(state.threads.len());
+        for st in state.threads {
+            let mut call_stack = Vec::with_capacity(st.call_stack.len());
+            for sf in st.call_stack {
+                let (instructions, exception_table, pc_map) = if let Some(m) = self
+                    .class_loader
+                    .find_method(&sf.class_name, &sf.method_name, &sf.descriptor)
+                {
+                    (
+                        Arc::clone(&m.instructions),
+                        m.exception_table.clone(),
+                        Arc::clone(&m.pc_map),
+                    )
+                } else {
+                    (
+                        Arc::new(vec![j2me_core::vm::instruction::Instruction::Return]),
+                        Vec::new(),
+                        Arc::new(std::collections::HashMap::new()),
+                    )
+                };
+                call_stack.push(Frame {
+                    class_name: sf.class_name,
+                    method_name: sf.method_name,
+                    descriptor: sf.descriptor,
+                    instructions,
+                    pc: sf.pc,
+                    locals: sf.locals,
+                    stack: sf.stack,
+                    exception_table,
+                    pc_map,
+                    sync_monitor: sf.sync_monitor,
+                    last_loop_target: sf.last_loop_target,
+                    loop_iteration_count: sf.loop_iteration_count,
+                });
+            }
+            restored_threads.push(GreenThread {
+                id: st.id,
+                name: st.name,
+                java_thread_obj: st.java_thread_obj,
+                call_stack,
+                state: st.state,
+                priority: st.priority,
+                instructions_executed: st.instructions_executed,
+                exceptions_thrown: 0,
+                exceptions_caught: 0,
+                critical_exceptions_caught: 0,
+                caught_exception_classes: std::collections::HashSet::new(),
+                exceptions_uncaught: 0,
+                auto_healing_count: 0,
+                last_auto_healing_signature: None,
+                last_exception_event: None,
+                auto_healing_events: Vec::new(),
+                pending_monitor_releases: st.pending_monitor_releases,
+                wait_start_instructions: st.wait_start_instructions,
+                yield_count_in_frame: st.yield_count_in_frame,
+                consecutive_yields: st.consecutive_yields,
+                strict_mode: st.strict_mode,
+            });
+        }
+
+        self.heap = state.heap;
+        self.class_loader.static_fields = state.static_fields;
+        self.class_loader.initialized_classes = state.initialized_classes;
+        self.class_loader.class_objects = state.class_objects;
+        self.scheduler.threads = restored_threads;
+        self.scheduler.current_index = state.scheduler_current_index;
+        self.scheduler.current_time_ms = state.scheduler_current_time_ms;
+        self.scheduler.sub_ms_remainder = state.scheduler_sub_ms_remainder;
+        self.scheduler.rational_remainder_numer = state.scheduler_rational_remainder_numer;
+        self.scheduler.monitors = state.monitors;
+        self.midlet_obj = state.midlet_obj;
+        self.is_running = state.is_running;
+        self.context.screen_width = state.screen_width;
+        self.context.screen_height = state.screen_height;
+        self.context.framebuffer = state.framebuffer;
+        self.context.current_displayable = state.current_displayable;
+        self.context.is_app_paused = state.is_app_paused;
+        self.context.suppress_key_events = state.suppress_key_events;
+        self.context.rng_seed = state.rng_seed;
+        self.context.graphics = state.graphics;
+        self.context.graphics_contexts = state.graphics_contexts;
+        self.context.dg_to_graphics = state.dg_to_graphics;
+        self.context.images = state.images;
+        self.context.game_canvas_buffers = state.game_canvas_buffers;
+        self.context.game_canvas_suppress_keys = state.game_canvas_suppress_keys;
+        self.context.lists = state.lists;
+        self.context.text_boxes = state.text_boxes;
+        self.context.forms = state.forms;
+        self.context.string_items = state.string_items;
+        self.context.sprites = state.sprites;
+        self.context.tiled_layers = state.tiled_layers;
+        self.context.layer_managers = state.layer_managers;
+        self.context.dates = state.dates;
+        self.context.volume_controls = state.volume_controls;
+        self.context.player_volume_controls = state.player_volume_controls;
+        self.context.m3g_children = state.m3g_children;
+        self.context.m3g_transforms = state.m3g_transforms;
+        self.context.displayable_commands = state.displayable_commands;
+        self.context.rms = state.rms;
+        self.context.key_states = 0;
+        self.context.latched_key_states = 0;
+        self.context.held_keys.clear();
+        self.context.ui_queue.clear();
+        self.input = KeyInput::new();
+        self.context.screen_dirty = true;
+        Ok(())
     }
 
     pub fn key_to_game_action(key: i32) -> i32 {
@@ -2274,5 +2966,226 @@ impl J2meEmulator {
             active_displayable_class,
             guest_call_stack,
         }
+    }
+}
+
+#[cfg(test)]
+mod phase_verification_tests {
+    use super::*;
+    use crate::bridge::native_bridge::NativeBridge;
+    use crate::m3d::{MascotUtil3D, Mat4, SoftwareRenderer3D, Vertex3D};
+    use crate::media::wav::WavDecoder;
+    use crate::midp::lcdui::image::Image;
+    use j2me_core::heap::value::JavaValue;
+
+    #[test]
+    fn test_savestate_roundtrip_preserves_heap_fb_and_rms() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let str_id = emu.heap.alloc_string("SaveStateMarker");
+        emu.class_loader
+            .static_fields
+            .entry("TestClass".to_string())
+            .or_default()
+            .insert("marker".to_string(), JavaValue::Object(Some(str_id)));
+        emu.context.framebuffer[42] = 0xFF123456;
+        if let Ok(store) = emu.context.rms.open("test_rms", true) {
+            store.add_record(&[1, 2, 3, 4]);
+        }
+
+        let snapshot = emu.export_savestate();
+        assert!(snapshot.starts_with(b"J2SS"));
+
+        let mut emu2 = J2meEmulator::new(128, 128, 44100);
+        assert!(emu2.import_savestate(&snapshot).is_ok());
+        assert_eq!(emu2.context.screen_width, 240);
+        assert_eq!(emu2.context.screen_height, 320);
+        assert_eq!(emu2.context.framebuffer[42], 0xFF123456);
+        let store2 = emu2
+            .context
+            .rms
+            .stores
+            .get("test_rms")
+            .expect("RMS restored");
+        assert_eq!(store2.get_record(1).unwrap(), &[1, 2, 3, 4]);
+        let restored_ref = emu2
+            .class_loader
+            .static_fields
+            .get("TestClass")
+            .and_then(|m| m.get("marker"))
+            .and_then(|v| v.as_object().ok())
+            .flatten()
+            .expect("Static field reference restored");
+        assert_eq!(
+            emu2.heap.get_string_utf8(restored_ref).as_deref(),
+            Some("SaveStateMarker")
+        );
+    }
+
+    #[test]
+    fn test_sprite_pixel_level_and_bbox_collision() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let mut img1 = Image::new_mutable(4, 4);
+        // Only pixel (3, 3) is opaque in img1
+        img1.pixels.fill(0x00000000);
+        img1.pixels[3 * 4 + 3] = 0xFFFF0000;
+        let img1_id = emu.heap.alloc_instance("javax/microedition/lcdui/Image");
+        emu.context.images.insert(img1_id, img1);
+
+        let mut img2 = Image::new_mutable(4, 4);
+        // Only pixel (0, 0) is opaque in img2
+        img2.pixels.fill(0x00000000);
+        img2.pixels[0] = 0xFF00FF00;
+        let img2_id = emu.heap.alloc_instance("javax/microedition/lcdui/Image");
+        emu.context.images.insert(img2_id, img2);
+
+        let s1 = emu
+            .heap
+            .alloc_instance("javax/microedition/lcdui/game/Sprite");
+        let s2 = emu
+            .heap
+            .alloc_instance("javax/microedition/lcdui/game/Sprite");
+
+        let _ = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "<init>",
+            "(Ljavax/microedition/lcdui/Image;)V",
+            Some(s1),
+            &[JavaValue::Object(Some(img1_id))],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        );
+        let _ = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "<init>",
+            "(Ljavax/microedition/lcdui/Image;)V",
+            Some(s2),
+            &[JavaValue::Object(Some(img2_id))],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        );
+
+        // Place s2 at (1, 1): bounding boxes overlap ([0..4, 0..4] vs [1..5, 1..5]),
+        // but opaque pixels (s1 at (3,3) vs s2 at (1,1)) do NOT overlap!
+        let _ = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "setPosition",
+            "(II)V",
+            Some(s2),
+            &[JavaValue::Int(1), JavaValue::Int(1)],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        );
+
+        let bbox_hit = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "collidesWith",
+            "(Ljavax/microedition/lcdui/game/Sprite;Z)Z",
+            Some(s1),
+            &[JavaValue::Object(Some(s2)), JavaValue::Int(0)],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .unwrap();
+        assert_eq!(bbox_hit, Some(JavaValue::Int(1)));
+
+        let pixel_hit = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "collidesWith",
+            "(Ljavax/microedition/lcdui/game/Sprite;Z)Z",
+            Some(s1),
+            &[JavaValue::Object(Some(s2)), JavaValue::Int(1)],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pixel_hit, Some(JavaValue::Int(0)));
+
+        // Move s2 to (3, 3) so s2's (0,0) aligns with s1's (3,3)
+        let _ = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "setPosition",
+            "(II)V",
+            Some(s2),
+            &[JavaValue::Int(3), JavaValue::Int(3)],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        );
+        let pixel_hit2 = NativeBridge::dispatch(
+            "javax/microedition/lcdui/game/Sprite",
+            "collidesWith",
+            "(Ljavax/microedition/lcdui/game/Sprite;Z)Z",
+            Some(s1),
+            &[JavaValue::Object(Some(s2)), JavaValue::Int(1)],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pixel_hit2, Some(JavaValue::Int(1)));
+    }
+
+    #[test]
+    fn test_m3d_software_renderer_and_mascot_math() {
+        let mut renderer = SoftwareRenderer3D::new(64, 64);
+        renderer.set_viewport(0, 0, 64, 64);
+        let mut fb = vec![0xFF000000u32; 64 * 64];
+        renderer.clear_depth();
+
+        let mvp = Mat4::identity();
+        let v0 = Vertex3D {
+            pos: [-0.5, -0.5, 0.0],
+            uv: [0.0, 0.0],
+            color: 0xFFFF0000,
+        };
+        let v1 = Vertex3D {
+            pos: [0.5, -0.5, 0.0],
+            uv: [1.0, 0.0],
+            color: 0xFFFF0000,
+        };
+        let v2 = Vertex3D {
+            pos: [0.0, 0.5, 0.0],
+            uv: [0.5, 1.0],
+            color: 0xFFFF0000,
+        };
+        renderer.draw_triangle(
+            &mut fb, &v0, &v1, &v2, &mvp, None, true, true, 162, false,
+        );
+        // Center pixel (32, 32) must be colored red
+        assert_eq!(fb[32 * 64 + 32], 0xFFFF0000);
+
+        // Verify MascotCapsule fixed-point trig (4096 = 360 deg, 1024 = 90 deg)
+        assert_eq!(MascotUtil3D::sin(0), 0);
+        assert!((MascotUtil3D::sin(1024) - 4096).abs() <= 2);
+        assert!((MascotUtil3D::cos(0) - 4096).abs() <= 2);
+        assert_eq!(MascotUtil3D::sqrt(144), 12);
+    }
+
+    #[test]
+    fn test_tone_control_sequence_decoder() {
+        // VERSION 1 (-2, 1), TEMPO 30 (-3, 30), C4 (60, 8), E4 (64, 8)
+        let seq: [i8; 8] = [-2, 1, -3, 30, 60, 8, 64, 8];
+        let decoder = WavDecoder::parse_tone_sequence(&seq, 44100).expect("Valid tone sequence");
+        assert!(decoder.samples.len() > 1000);
+        assert!(decoder.samples.iter().any(|&s| s.abs() > 0.05));
     }
 }

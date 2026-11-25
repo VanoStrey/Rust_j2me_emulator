@@ -1,10 +1,11 @@
 use super::green_thread::{GreenThread, ThreadId, ThreadState};
 use crate::heap::object::ObjectId;
 use crate::vm::frame::Frame;
+use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorState {
     pub owner: Option<ThreadId>,
     pub recursion: usize,
@@ -12,17 +13,6 @@ pub struct MonitorState {
     pub wait_set: Vec<(ThreadId, usize)>,
     /// Threads contending to acquire or re-acquire the monitor: (thread_id, pending_recursion)
     pub entry_set: Vec<(ThreadId, usize)>,
-}
-
-impl Default for MonitorState {
-    fn default() -> Self {
-        Self {
-            owner: None,
-            recursion: 0,
-            wait_set: Vec::new(),
-            entry_set: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +223,7 @@ impl Scheduler {
                             t.state = ThreadState::Ready;
                             return true;
                         } else {
-                            if !mon.entry_set.iter().any(|(id, _)| *id != tid) {
+                            if !mon.entry_set.iter().any(|(id, _)| *id == tid) {
                                 mon.entry_set.push((tid, saved_recursion));
                             }
                             t.state = ThreadState::Blocked {
@@ -399,6 +389,7 @@ impl Scheduler {
 
     /// Object.wait(): atomically releases monitor and enqueues thread to wait_set.
     /// Returns Err(()) if thread does not own the monitor (triggers IllegalMonitorStateException).
+    #[allow(clippy::result_unit_err)]
     pub fn wait_monitor(
         &mut self,
         thread_id: ThreadId,
@@ -445,6 +436,7 @@ impl Scheduler {
     /// Object.notify(): moves one waiting thread from wait_set to entry_set.
     /// Does NOT grant the monitor immediately, since caller still owns it.
     /// Returns Err(()) if thread does not own monitor (triggers IllegalMonitorStateException).
+    #[allow(clippy::result_unit_err)]
     pub fn notify_monitor(&mut self, thread_id: ThreadId, obj_id: ObjectId) -> Result<bool, ()> {
         let monitor = match self.monitors.get_mut(&obj_id) {
             Some(m) => m,
@@ -457,7 +449,9 @@ impl Scheduler {
         if !monitor.wait_set.is_empty() {
             let (w_tid, saved_rec) = monitor.wait_set.remove(0);
             // Move to entry_set: thread is Blocked waiting to re-acquire the monitor!
-            monitor.entry_set.push((w_tid, saved_rec));
+            if !monitor.entry_set.iter().any(|(id, _)| *id == w_tid) {
+                monitor.entry_set.push((w_tid, saved_rec));
+            }
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == w_tid) {
                 t.state = ThreadState::Blocked {
                     monitor: obj_id,
@@ -472,6 +466,7 @@ impl Scheduler {
 
     /// Object.notifyAll(): moves ALL waiting threads from wait_set to entry_set.
     /// Returns Err(()) if thread does not own monitor (triggers IllegalMonitorStateException).
+    #[allow(clippy::result_unit_err)]
     pub fn notify_all_monitor(
         &mut self,
         thread_id: ThreadId,
@@ -488,7 +483,9 @@ impl Scheduler {
         let count = monitor.wait_set.len();
         while !monitor.wait_set.is_empty() {
             let (w_tid, saved_rec) = monitor.wait_set.remove(0);
-            monitor.entry_set.push((w_tid, saved_rec));
+            if !monitor.entry_set.iter().any(|(id, _)| *id == w_tid) {
+                monitor.entry_set.push((w_tid, saved_rec));
+            }
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == w_tid) {
                 t.state = ThreadState::Blocked {
                     monitor: obj_id,
@@ -575,6 +572,9 @@ impl Scheduler {
             }
         }
 
+        self.monitors.retain(|_, m| {
+            m.owner.is_some() || !m.entry_set.is_empty() || !m.wait_set.is_empty()
+        });
         self.threads.retain(|t| t.is_alive());
         if self.current_index >= self.threads.len() && !self.threads.is_empty() {
             self.current_index = 0;

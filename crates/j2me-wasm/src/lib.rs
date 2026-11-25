@@ -1,23 +1,68 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use j2me_core::heap::object::ObjectData;
 use j2me_core::threads::green_thread::ThreadState;
 use j2me_stdlib::J2meEmulator;
 use std::alloc::{alloc, dealloc, Layout};
-
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-static mut EMULATOR: Option<J2meEmulator> = None;
-static mut EXPORT_BUFFER: Vec<u8> = Vec::new();
-static mut PROFILE_BUFFER: Vec<u8> = Vec::new();
-static mut PARITY_STATE_BUFFER: Vec<u8> = Vec::new();
-static mut AUTO_HEALING_SIG_BUFFER: Vec<u8> = Vec::new();
-static mut OBSERVABILITY_BUFFER: Vec<u8> = Vec::new();
-static mut ALLOCATIONS: Option<HashMap<usize, usize>> = None;
+const MAX_ABI_BUFFER_SIZE: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct WasmState {
+    emulator: Option<J2meEmulator>,
+    export_buffer: Vec<u8>,
+    profile_buffer: Vec<u8>,
+    parity_state_buffer: Vec<u8>,
+    auto_healing_sig_buffer: Vec<u8>,
+    observability_buffer: Vec<u8>,
+    allocations: HashMap<usize, usize>,
+}
+
+impl WasmState {
+    fn is_valid_memory_range(&self, addr: usize, len: usize) -> bool {
+        let end = match addr.checked_add(len) {
+            Some(e) => e,
+            None => return false,
+        };
+        for (&base, &size) in &self.allocations {
+            if let Some(alloc_end) = base.checked_add(size) {
+                if addr >= base && end <= alloc_end {
+                    return true;
+                }
+            }
+        }
+        if let Some(ref emu) = self.emulator {
+            let fb_base = emu.framebuffer_ptr() as usize;
+            let fb_len = emu.framebuffer_len();
+            if let Some(fb_end) = fb_base.checked_add(fb_len) {
+                if addr >= fb_base && end <= fb_end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<WasmState> = RefCell::new(WasmState::default());
+}
+
+#[inline]
+fn validate_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() || len == 0 || len > MAX_ABI_BUFFER_SIZE || (ptr as usize).checked_add(len).is_none() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
 
 #[no_mangle]
 pub extern "C" fn emu_init(width: u32, height: u32, sample_rate: u32) {
-    unsafe {
-        EMULATOR = Some(J2meEmulator::new(width, height, sample_rate));
-    }
+    STATE.with(|s| {
+        s.borrow_mut().emulator = Some(J2meEmulator::new(width, height, sample_rate));
+    });
 }
 
 /// Allocate memory buffer for JS to write input data (JAR, RMS, etc.)
@@ -25,26 +70,20 @@ pub extern "C" fn emu_init(width: u32, height: u32, sample_rate: u32) {
 /// allocations to protect against overflow, layout mismatch, and double-free.
 #[no_mangle]
 pub extern "C" fn emu_alloc_buffer(size: usize) -> *mut u8 {
-    if size == 0 || size > 64 * 1024 * 1024 {
+    if size == 0 || size > MAX_ABI_BUFFER_SIZE {
         return std::ptr::null_mut();
     }
     let layout = match Layout::from_size_align(size, 8) {
         Ok(l) => l,
         Err(_) => return std::ptr::null_mut(),
     };
-    unsafe {
-        let ptr = alloc(layout);
-        if !ptr.is_null() {
-            if let Some(ref mut map) = ALLOCATIONS {
-                map.insert(ptr as usize, size);
-            } else {
-                let mut map = HashMap::new();
-                map.insert(ptr as usize, size);
-                ALLOCATIONS = Some(map);
-            }
-        }
-        ptr
+    let ptr = unsafe { alloc(layout) };
+    if !ptr.is_null() {
+        STATE.with(|s| {
+            s.borrow_mut().allocations.insert(ptr as usize, size);
+        });
     }
+    ptr
 }
 
 /// Deallocate memory buffer using verified tracked size to prevent
@@ -54,20 +93,16 @@ pub extern "C" fn emu_free_buffer(ptr: *mut u8, size: usize) {
     if ptr.is_null() || size == 0 {
         return;
     }
-    unsafe {
-        if let Some(ref mut map) = ALLOCATIONS {
-            if let Some(allocated_size) = map.remove(&(ptr as usize)) {
-                let actual_size = if allocated_size == size {
-                    size
-                } else {
-                    allocated_size
-                };
-                if let Ok(layout) = Layout::from_size_align(actual_size, 8) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(allocated_size) = st.allocations.remove(&(ptr as usize)) {
+            if let Ok(layout) = Layout::from_size_align(allocated_size, 8) {
+                unsafe {
                     dealloc(ptr, layout);
                 }
             }
         }
-    }
+    });
 }
 
 /// Load JAR from memory buffer
@@ -84,19 +119,15 @@ pub extern "C" fn emu_load_jar_with_filename(
     name_ptr: *const u8,
     name_len: usize,
 ) -> i32 {
-    if jar_ptr.is_null() || jar_len == 0 {
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(jar_ptr, jar_len) };
-    let filename_opt = if !name_ptr.is_null() && name_len > 0 {
-        let name_bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-        std::str::from_utf8(name_bytes).ok()
-    } else {
-        None
+    let bytes = match validate_slice(jar_ptr, jar_len) {
+        Some(b) => b,
+        None => return 0,
     };
+    let filename_opt = validate_slice(name_ptr, name_len).and_then(|b| std::str::from_utf8(b).ok());
 
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             match emu.load_jar_with_filename(bytes, filename_opt) {
                 Ok(_) => 1,
                 Err(_) => 0,
@@ -104,24 +135,25 @@ pub extern "C" fn emu_load_jar_with_filename(
         } else {
             0
         }
-    }
+    })
 }
 
 /// Load JAD descriptor from memory buffer
 #[no_mangle]
 pub extern "C" fn emu_load_jad(jad_ptr: *const u8, jad_len: usize) -> i32 {
-    if jad_ptr.is_null() || jad_len == 0 {
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(jad_ptr, jad_len) };
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    let bytes = match validate_slice(jad_ptr, jad_len) {
+        Some(b) => b,
+        None => return 0,
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.load_jad(bytes);
             1
         } else {
             0
         }
-    }
+    })
 }
 
 /// Set custom application property key/value pair
@@ -132,25 +164,24 @@ pub extern "C" fn emu_set_app_property(
     val_ptr: *const u8,
     val_len: usize,
 ) -> i32 {
-    if key_ptr.is_null() || key_len == 0 {
-        return 0;
-    }
-    let key_bytes = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
-    let val_bytes = if !val_ptr.is_null() && val_len > 0 {
-        unsafe { std::slice::from_raw_parts(val_ptr, val_len) }
-    } else {
-        &[]
+    let key_bytes = match validate_slice(key_ptr, key_len) {
+        Some(b) => b,
+        None => return 0,
     };
+    let val_bytes = validate_slice(val_ptr, val_len).unwrap_or(&[]);
     if let (Ok(key), Ok(val)) = (
         std::str::from_utf8(key_bytes),
         std::str::from_utf8(val_bytes),
     ) {
-        unsafe {
-            if let Some(ref mut emu) = EMULATOR {
+        return STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if let Some(ref mut emu) = st.emulator {
                 emu.set_app_property(key, val);
-                return 1;
+                1
+            } else {
+                0
             }
-        }
+        });
     }
     0
 }
@@ -158,8 +189,9 @@ pub extern "C" fn emu_set_app_property(
 /// Execute one frame tick
 #[no_mangle]
 pub extern "C" fn emu_tick(delta_ms: f64) -> i32 {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             if emu.tick(delta_ms) {
                 1
             } else {
@@ -168,123 +200,169 @@ pub extern "C" fn emu_tick(delta_ms: f64) -> i32 {
         } else {
             0
         }
-    }
+    })
 }
 
 /// Set target FPS profile (15, 20, 30, 60)
 #[no_mangle]
 pub extern "C" fn emu_set_target_fps(fps: u32) -> u32 {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.set_target_fps(fps);
             emu.target_fps
         } else {
             fps
         }
-    }
+    })
 }
 
 /// Get current target FPS profile
 #[no_mangle]
 pub extern "C" fn emu_get_target_fps() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.target_fps
         } else {
             30
         }
-    }
+    })
 }
 
 /// Direct pointer to flat RGBA8888 framebuffer (zero-copy shared with JS)
 #[no_mangle]
 pub extern "C" fn emu_get_framebuffer_ptr() -> *const u8 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.framebuffer_ptr()
         } else {
             std::ptr::null()
         }
-    }
+    })
 }
 
 /// Length of RGBA8888 framebuffer in bytes
 #[no_mangle]
 pub extern "C" fn emu_get_framebuffer_len() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.framebuffer_len()
         } else {
             0
         }
-    }
+    })
 }
 
 /// Key input event handler
 #[no_mangle]
 pub extern "C" fn emu_key_event(key_code: i32, pressed: i32) {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.key_event(key_code, pressed != 0);
         }
-    }
+    });
+}
+
+/// Pointer / Touch input event handler (0 = press, 1 = release, 2 = drag)
+#[no_mangle]
+pub extern "C" fn emu_pointer_event(action: i32, x: i32, y: i32) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
+            emu.pointer_event(action, x, y);
+        }
+    });
+}
+
+/// Clear queued audio samples in the ring buffer
+#[no_mangle]
+pub extern "C" fn emu_clear_audio() {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
+            emu.clear_audio();
+        }
+    });
+}
+
+/// Dynamically update hardware audio output sample rate (e.g. 44100 Hz or Safari/WebKit 48000 Hz)
+#[no_mangle]
+pub extern "C" fn emu_set_sample_rate(sample_rate: u32) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
+            emu.set_sample_rate(sample_rate);
+        }
+    });
 }
 
 /// Read audio samples (f32 PCM) directly into buffer allocated by JS
 #[no_mangle]
 pub extern "C" fn emu_read_audio_samples(dest_ptr: *mut f32, max_samples: usize) -> usize {
-    if dest_ptr.is_null() || max_samples == 0 {
+    if dest_ptr.is_null()
+        || max_samples == 0
+        || max_samples > 16 * 1024 * 1024
+        || !(dest_ptr as usize).is_multiple_of(std::mem::align_of::<f32>())
+    {
         return 0;
     }
     let dest = unsafe { std::slice::from_raw_parts_mut(dest_ptr, max_samples) };
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.read_audio_samples(dest)
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry / Streaming: Get current number of unconsumed samples queued in audio ring buffer
 #[no_mangle]
 pub extern "C" fn emu_get_audio_queue_len() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.audio.len()
         } else {
             0
         }
-    }
+    })
 }
 
 /// Export RMS stores to binary buffer for IndexedDB / localStorage
 #[no_mangle]
 pub extern "C" fn emu_export_rms() -> *const u8 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
-            EXPORT_BUFFER = emu.export_rms();
-            (*std::ptr::addr_of!(EXPORT_BUFFER)).as_ptr()
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref emu) = st.emulator {
+            st.export_buffer = emu.export_rms();
+            st.export_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn emu_export_rms_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(EXPORT_BUFFER)).len() }
+    STATE.with(|s| s.borrow().export_buffer.len())
 }
 
 /// Import RMS stores from binary buffer
 #[no_mangle]
 pub extern "C" fn emu_import_rms(data_ptr: *const u8, len: usize) -> i32 {
-    if data_ptr.is_null() || len == 0 {
-        return 0;
-    }
-    let data = unsafe { std::slice::from_raw_parts(data_ptr, len) };
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    let data = match validate_slice(data_ptr, len) {
+        Some(b) => b,
+        None => return 0,
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             if emu.import_rms(data).is_ok() {
                 1
             } else {
@@ -293,66 +371,112 @@ pub extern "C" fn emu_import_rms(data_ptr: *const u8, len: usize) -> i32 {
         } else {
             0
         }
-    }
+    })
+}
+
+/// Export full compressed VM Save-State (`J2SS` snapshot)
+#[no_mangle]
+pub extern "C" fn emu_export_savestate() -> *const u8 {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref emu) = st.emulator {
+            st.export_buffer = emu.export_savestate();
+            st.export_buffer.as_ptr()
+        } else {
+            std::ptr::null()
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn emu_export_savestate_len() -> usize {
+    STATE.with(|s| s.borrow().export_buffer.len())
+}
+
+/// Import full compressed VM Save-State (`J2SS` snapshot)
+#[no_mangle]
+pub extern "C" fn emu_import_savestate(data_ptr: *const u8, len: usize) -> i32 {
+    let data = match validate_slice(data_ptr, len) {
+        Some(b) => b,
+        None => return 0,
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
+            if emu.import_savestate(data).is_ok() {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    })
 }
 
 /// Live debug: active threads count
 #[no_mangle]
 pub extern "C" fn emu_get_active_threads_count() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.scheduler.active_thread_count()
         } else {
             0
         }
-    }
+    })
 }
 
-/// Live memory read for cheat inspection and debugging
+/// Live memory read for cheat inspection and debugging (confined to valid allocated buffers/framebuffer)
 #[no_mangle]
 pub extern "C" fn emu_read_memory_u32(ptr: *const u32) -> u32 {
-    if ptr.is_null() {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
         return 0;
     }
-    unsafe { *ptr }
+    STATE.with(|s| {
+        if s.borrow().is_valid_memory_range(ptr as usize, 4) {
+            unsafe { *ptr }
+        } else {
+            0
+        }
+    })
 }
 
-/// Live memory write for cheat injection
+/// Live memory write for cheat injection (confined to valid allocated buffers/framebuffer)
 #[no_mangle]
 pub extern "C" fn emu_write_memory_u32(ptr: *mut u32, val: u32) {
-    if !ptr.is_null() {
-        unsafe {
-            *ptr = val;
-        }
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
+        return;
     }
+    STATE.with(|s| {
+        if s.borrow().is_valid_memory_range(ptr as usize, 4) {
+            unsafe {
+                *ptr = val;
+            }
+        }
+    });
 }
 
 /// Diagnostic pattern generator: Pure Red, Green, Blue, and Transparent/White checkerboard
 #[no_mangle]
 pub extern "C" fn emu_fill_diagnostic_pattern() {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             let w = emu.context.screen_width as usize;
             let h = emu.context.screen_height as usize;
             for y in 0..h {
                 for x in 0..w {
-                    // RGBA little-endian in memory: byte 0=R, 1=G, 2=B, 3=A
                     let pixel = if x < w / 2 && y < h / 2 {
-                        // Top-left: Pure Red [255, 0, 0, 255]
                         0xFF0000FF
                     } else if x >= w / 2 && y < h / 2 {
-                        // Top-right: Pure Green [0, 255, 0, 255]
                         0xFF00FF00
                     } else if x < w / 2 && y >= h / 2 {
-                        // Bottom-left: Pure Blue [0, 0, 255, 255]
                         0xFFFF0000
+                    } else if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                        0xFFFFFFFF
                     } else {
-                        // Bottom-right: Checkerboard White / Transparent
-                        if ((x / 8) + (y / 8)) % 2 == 0 {
-                            0xFFFFFFFF
-                        } else {
-                            0x00000000
-                        }
+                        0x00000000
                     };
                     let idx = y * w + x;
                     if idx < emu.context.framebuffer.len() {
@@ -362,14 +486,15 @@ pub extern "C" fn emu_fill_diagnostic_pattern() {
             }
             emu.context.screen_dirty = true;
         }
-    }
+    });
 }
 
 /// Query whether guest application requested vibration; resets the flag upon reading
 #[no_mangle]
 pub extern "C" fn emu_poll_vibration() -> i32 {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             if emu.context.vibration_active {
                 emu.context.vibration_active = false;
                 1
@@ -379,31 +504,37 @@ pub extern "C" fn emu_poll_vibration() -> i32 {
         } else {
             0
         }
-    }
+    })
 }
 
-/// Teardown and reset current emulator instance, releasing all tracked buffers
+/// Teardown and reset current emulator instance, releasing all tracked buffers and telemetry vectors
 #[no_mangle]
 pub extern "C" fn emu_destroy() {
-    unsafe {
-        EMULATOR = None;
-        if let Some(ref mut map) = ALLOCATIONS {
-            for (&ptr_addr, &size) in map.iter() {
-                if let Ok(layout) = Layout::from_size_align(size, 8) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.emulator = None;
+        for (&ptr_addr, &size) in st.allocations.iter() {
+            if let Ok(layout) = Layout::from_size_align(size, 8) {
+                unsafe {
                     dealloc(ptr_addr as *mut u8, layout);
                 }
             }
-            map.clear();
         }
-        ALLOCATIONS = None;
-    }
+        st.allocations.clear();
+        st.export_buffer = Vec::new();
+        st.profile_buffer = Vec::new();
+        st.parity_state_buffer = Vec::new();
+        st.auto_healing_sig_buffer = Vec::new();
+        st.observability_buffer = Vec::new();
+    });
 }
 
 /// Telemetry: Total virtual instructions executed
 #[no_mangle]
 pub extern "C" fn emu_get_instructions_executed() -> u64 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.scheduler
                 .threads
                 .iter()
@@ -412,102 +543,110 @@ pub extern "C" fn emu_get_instructions_executed() -> u64 {
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: VM execution time in microseconds
 #[no_mangle]
 pub extern "C" fn emu_get_vm_time_us() -> u64 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.vm_time_us
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Exceptions thrown count
 #[no_mangle]
 pub extern "C" fn emu_get_exceptions_count() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.exceptions_count as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Uncaught exceptions count (fatal exceptions causing thread termination)
 #[no_mangle]
 pub extern "C" fn emu_get_uncaught_exceptions_count() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.exception_telemetry.guest_exceptions_uncaught as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Caught exceptions count
 #[no_mangle]
 pub extern "C" fn emu_get_caught_exceptions_count() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.exception_telemetry.guest_exceptions_caught as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Unhandled native calls count
 #[no_mangle]
 pub extern "C" fn emu_get_unhandled_native_count() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.unhandled_native_calls as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Auto-healing count (how many times unhandled exceptions were caught and healed by core)
 #[no_mangle]
 pub extern "C" fn emu_get_auto_healing_count() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.exception_telemetry.auto_healing_count
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Last auto-healing signature pointer
 #[no_mangle]
 pub extern "C" fn emu_get_last_auto_healing_signature_ptr() -> *const u8 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
-            if let Some(ref sig) = emu.context.exception_telemetry.last_auto_healing_signature {
-                AUTO_HEALING_SIG_BUFFER = sig.as_bytes().to_vec();
-                (*std::ptr::addr_of!(AUTO_HEALING_SIG_BUFFER)).as_ptr()
-            } else {
-                std::ptr::null()
-            }
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let sig_bytes = st
+            .emulator
+            .as_ref()
+            .and_then(|emu| emu.context.exception_telemetry.last_auto_healing_signature.as_ref())
+            .map(|sig| sig.as_bytes().to_vec());
+        if let Some(bytes) = sig_bytes {
+            st.auto_healing_sig_buffer = bytes;
+            st.auto_healing_sig_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
-    }
+    })
 }
 
 /// Telemetry: Last auto-healing signature length in bytes
 #[no_mangle]
 pub extern "C" fn emu_get_last_auto_healing_signature_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(AUTO_HEALING_SIG_BUFFER)).len() }
+    STATE.with(|s| s.borrow().auto_healing_sig_buffer.len())
 }
 
 /// Telemetry: Alias for emu_get_last_auto_healing_signature_ptr
@@ -519,155 +658,175 @@ pub extern "C" fn emu_get_last_auto_healing_signature() -> *const u8 {
 /// Telemetry: Paint calls count
 #[no_mangle]
 pub extern "C" fn emu_get_paint_calls() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.paint_calls_count as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Framebuffer publications count
 #[no_mangle]
 pub extern "C" fn emu_get_framebuffer_publications() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.fb_publishes_count as u32
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Live objects in heap
 #[no_mangle]
 pub extern "C" fn emu_get_live_objects() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.heap.live_objects()
         } else {
             0
         }
-    }
+    })
 }
 
 /// Explicit Garbage Collection: trigger mark-and-sweep, returning freed object count
 #[no_mangle]
 pub extern "C" fn emu_force_gc() -> usize {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.force_gc()
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Write audio ring buffer statistics: [generated, consumed, dropped, underrun, overflow]
 #[no_mangle]
 pub extern "C" fn emu_get_audio_stats(out_stats: *mut u32) {
-    if out_stats.is_null() {
+    if out_stats.is_null() || !(out_stats as usize).is_multiple_of(std::mem::align_of::<u32>()) {
         return;
     }
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
-            *out_stats.add(0) = emu.context.audio.generated_samples as u32;
-            *out_stats.add(1) = emu.context.audio.consumed_samples as u32;
-            *out_stats.add(2) = emu.context.audio.dropped_samples as u32;
-            *out_stats.add(3) = emu.context.audio.underrun_count as u32;
-            *out_stats.add(4) = emu.context.audio.overflow_count as u32;
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
+            unsafe {
+                *out_stats.add(0) = emu.context.audio.generated_samples as u32;
+                *out_stats.add(1) = emu.context.audio.consumed_samples as u32;
+                *out_stats.add(2) = emu.context.audio.dropped_samples as u32;
+                *out_stats.add(3) = emu.context.audio.underrun_count as u32;
+                *out_stats.add(4) = emu.context.audio.overflow_count as u32;
+            }
         }
-    }
+    });
 }
 
 /// Telemetry: Get guest VM heap live object count
 #[no_mangle]
 pub extern "C" fn emu_get_heap_object_count() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.heap.live_objects()
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Get total garbage collection passes performed
 #[no_mangle]
 pub extern "C" fn emu_get_gc_count() -> usize {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.gc_count
         } else {
             0
         }
-    }
+    })
 }
 
 /// Telemetry: Get instantaneous audio peak amplitude [0.0 .. 1.0+] with decay
 #[no_mangle]
 pub extern "C" fn emu_get_audio_peak_level() -> f32 {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.context.audio.get_and_decay_peak()
         } else {
             0.0
         }
-    }
+    })
 }
 
 /// Telemetry: Get count of clipped audio samples (>= 0.99)
 #[no_mangle]
 pub extern "C" fn emu_get_clipped_samples() -> u64 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.audio.clipped_samples
         } else {
             0
         }
-    }
+    })
 }
 
 /// Dynamically adjust screen size (width, height)
 #[no_mangle]
 pub extern "C" fn emu_set_screen_size(width: u32, height: u32) {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.set_screen_size(width, height);
         }
-    }
+    });
 }
 
 /// Retrieve the active native screen width
 #[no_mangle]
 pub extern "C" fn emu_get_screen_width() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.screen_width
         } else {
             240
         }
-    }
+    })
 }
 
 /// Retrieve the active native screen height
 #[no_mangle]
 pub extern "C" fn emu_get_screen_height() -> u32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.screen_height
         } else {
             320
         }
-    }
+    })
+}
+
+#[inline]
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// Retrieve comprehensive parity state telemetry as a JSON string
 #[no_mangle]
 pub extern "C" fn emu_get_parity_state_ptr() -> *const u8 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let json_opt = st.emulator.as_ref().map(|emu| {
             let active_screen_name = if let Some(id) = emu.context.current_displayable {
                 if let Some(ObjectData::Instance(inst)) = emu.heap.get(id) {
                     inst.class_name.clone()
@@ -716,29 +875,30 @@ pub extern "C" fn emu_get_parity_state_ptr() -> *const u8 {
                 .recent_native_calls
                 .iter()
                 .take(10)
-                .map(|s| format!("{:?}", s))
+                .map(|c| json_str(c))
                 .collect();
 
             let last_exc_json = if let Some(ref exc) =
                 emu.context.exception_telemetry.fatal_guest_exception
             {
+                let loc = format!(
+                    "{}.{}{} (pc={})",
+                    exc.class_name, exc.method_name, exc.descriptor, exc.pc
+                );
                 format!(
-                    "{{\"class\":{:?},\"message\":{:?},\"location\":{:?}}}",
-                    exc.exception_class,
-                    exc.message.as_deref().unwrap_or(""),
-                    format!(
-                        "{}.{}{} (pc={})",
-                        exc.class_name, exc.method_name, exc.descriptor, exc.pc
-                    )
+                    "{{\"class\":{},\"message\":{},\"location\":{}}}",
+                    json_str(&exc.exception_class),
+                    json_str(exc.message.as_deref().unwrap_or("")),
+                    json_str(&loc)
                 )
             } else {
                 "null".to_string()
             };
 
-            let json = format!(
+            format!(
                 concat!(
                     "{{",
-                    "\"active_screen\":{:?},",
+                    "\"active_screen\":{},",
                     "\"screen_width\":{},",
                     "\"screen_height\":{},",
                     "\"canvas_width\":{},",
@@ -760,7 +920,7 @@ pub extern "C" fn emu_get_parity_state_ptr() -> *const u8 {
                     "\"last_exception\":{}",
                     "}}"
                 ),
-                active_screen_name,
+                json_str(&active_screen_name),
                 emu.context.screen_width,
                 emu.context.screen_height,
                 canvas_w,
@@ -786,37 +946,41 @@ pub extern "C" fn emu_get_parity_state_ptr() -> *const u8 {
                 active_timers,
                 recent_calls.join(","),
                 last_exc_json
-            );
+            )
+        });
 
-            PARITY_STATE_BUFFER = json.into_bytes();
-            (*std::ptr::addr_of!(PARITY_STATE_BUFFER)).as_ptr()
+        if let Some(json) = json_opt {
+            st.parity_state_buffer = json.into_bytes();
+            st.parity_state_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
-    }
+    })
 }
 
 /// Length of JSON parity state buffer
 #[no_mangle]
 pub extern "C" fn emu_get_parity_state_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(PARITY_STATE_BUFFER)).len() }
+    STATE.with(|s| s.borrow().parity_state_buffer.len())
 }
 
 /// Enable or disable strict execution mode (disables auto-healing exception swallowing)
 #[no_mangle]
 pub extern "C" fn emu_set_strict_mode(strict: i32) {
-    unsafe {
-        if let Some(ref mut emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(ref mut emu) = st.emulator {
             emu.set_strict_mode(strict != 0);
         }
-    }
+    });
 }
 
 /// Query whether strict execution mode is enabled
 #[no_mangle]
 pub extern "C" fn emu_is_strict_mode() -> i32 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             if emu.is_strict_mode() {
                 1
             } else {
@@ -825,46 +989,50 @@ pub extern "C" fn emu_is_strict_mode() -> i32 {
         } else {
             0
         }
-    }
+    })
 }
 
 /// Get total number of distinct framebuffer mutations (FNV-1a hash changes)
 #[no_mangle]
 pub extern "C" fn emu_get_framebuffer_changes_count() -> u64 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
             emu.context.framebuffer_changes_count
         } else {
             0
         }
-    }
+    })
 }
 
 /// Evaluate runtime observability criteria and serialize RuntimeObservabilityReport to JSON buffer
 #[no_mangle]
 pub extern "C" fn emu_evaluate_observability(wall_timeout: i32) -> *const u8 {
-    unsafe {
-        if let Some(ref emu) = EMULATOR {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let json_opt = st.emulator.as_ref().map(|emu| {
             let report = emu.evaluate_observability(wall_timeout != 0);
-            let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
-            OBSERVABILITY_BUFFER = json.into_bytes();
-            (*std::ptr::addr_of!(OBSERVABILITY_BUFFER)).as_ptr()
+            serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+        });
+        if let Some(json) = json_opt {
+            st.observability_buffer = json.into_bytes();
+            st.observability_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
-    }
+    })
 }
 
 /// Length of JSON observability report buffer
 #[no_mangle]
 pub extern "C" fn emu_get_observability_report_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(OBSERVABILITY_BUFFER)).len() }
+    STATE.with(|s| s.borrow().observability_buffer.len())
 }
 
 fn detect_jar_profile_impl(bytes: &[u8]) -> String {
     let jar = match j2me_core::jar::JarArchive::parse(bytes) {
         Ok(j) => j,
-        Err(e) => return format!("{{\"error\":\"Failed to parse JAR: {}\"}}", e),
+        Err(e) => return format!("{{\"error\":{}}}", json_str(&format!("Failed to parse JAR: {}", e))),
     };
 
     let mut name = "Unknown MIDlet".to_string();
@@ -886,8 +1054,11 @@ fn detect_jar_profile_impl(bytes: &[u8]) -> String {
         for i in 1..=16 {
             if let Some((m_name, m_icon, m_cls)) = m.get_midlet_info(i) {
                 midlets_json.push(format!(
-                    "{{\"index\":{},\"name\":{:?},\"icon\":{:?},\"class\":{:?}}}",
-                    i, m_name, m_icon, m_cls
+                    "{{\"index\":{},\"name\":{},\"icon\":{},\"class\":{}}}",
+                    i,
+                    json_str(&m_name),
+                    json_str(&m_icon),
+                    json_str(&m_cls)
                 ));
             }
         }
@@ -904,27 +1075,93 @@ fn detect_jar_profile_impl(bytes: &[u8]) -> String {
     let res_source = format!("{}", detected.source);
 
     format!(
-        "{{\"name\":{:?},\"vendor\":{:?},\"version\":{:?},\"midlets\":[{}],\"suggested_width\":{},\"suggested_height\":{},\"resolution_source\":{:?}}}",
-        name, vendor, version, midlets_json.join(","), suggested_w, suggested_h, res_source
+        "{{\"name\":{},\"vendor\":{},\"version\":{},\"midlets\":[{}],\"suggested_width\":{},\"suggested_height\":{},\"resolution_source\":{}}}",
+        json_str(&name),
+        json_str(&vendor),
+        json_str(&version),
+        midlets_json.join(","),
+        suggested_w,
+        suggested_h,
+        json_str(&res_source)
     )
 }
 
 /// Analyze raw JAR byte buffer and extract manifest metadata and recommended resolution
 #[no_mangle]
 pub extern "C" fn detect_jar_profile(jar_ptr: *const u8, jar_len: usize) -> *const u8 {
-    if jar_ptr.is_null() || jar_len == 0 {
-        return std::ptr::null();
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(jar_ptr, jar_len) };
+    let bytes = match validate_slice(jar_ptr, jar_len) {
+        Some(b) => b,
+        None => return std::ptr::null(),
+    };
     let json = detect_jar_profile_impl(bytes);
-    unsafe {
-        PROFILE_BUFFER = json.into_bytes();
-        (*std::ptr::addr_of!(PROFILE_BUFFER)).as_ptr()
-    }
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.profile_buffer = json.into_bytes();
+        st.profile_buffer.as_ptr()
+    })
 }
 
 /// Length of JSON profile buffer returned by `detect_jar_profile`
 #[no_mangle]
 pub extern "C" fn detect_jar_profile_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(PROFILE_BUFFER)).len() }
+    STATE.with(|s| s.borrow().profile_buffer.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wasm_abi_lifecycle_alloc_audio_pointer_and_destroy() {
+        emu_init(240, 320, 44100);
+        assert_eq!(emu_get_screen_width(), 240);
+        assert_eq!(emu_get_screen_height(), 320);
+        assert_eq!(emu_get_framebuffer_len(), 240 * 320 * 4);
+        assert!(!emu_get_framebuffer_ptr().is_null());
+
+        // Alloc/free safety & bounds checks
+        assert!(emu_alloc_buffer(0).is_null());
+        assert!(emu_alloc_buffer(MAX_ABI_BUFFER_SIZE + 1).is_null());
+        let buf = emu_alloc_buffer(1024);
+        assert!(!buf.is_null());
+        // Valid confined memory R/W inside allocated buffer
+        let u32_ptr = buf as *mut u32;
+        emu_write_memory_u32(u32_ptr, 0xCAFEBABE);
+        assert_eq!(emu_read_memory_u32(u32_ptr), 0xCAFEBABE);
+        // Out-of-bounds / untracked pointer is rejected
+        let rogue_val: u32 = 0x12345678;
+        assert_eq!(emu_read_memory_u32(&rogue_val as *const u32), 0);
+        emu_free_buffer(buf, 1024);
+
+        // Screen resize protection against 0 and overflow
+        emu_set_screen_size(0, 0);
+        assert_eq!(emu_get_screen_width(), 240);
+        emu_set_screen_size(65536, 65536);
+        assert_eq!(emu_get_screen_width(), 240);
+        emu_set_screen_size(176, 220);
+        assert_eq!(emu_get_screen_width(), 176);
+        assert_eq!(emu_get_screen_height(), 220);
+
+        // Sample rate & audio clear
+        emu_set_sample_rate(48000);
+        emu_clear_audio();
+        assert_eq!(emu_get_audio_queue_len(), 0);
+
+        // Pointer & key events
+        emu_pointer_event(0, 120, 160);
+        emu_pointer_event(2, 125, 165);
+        emu_pointer_event(1, 125, 165);
+        emu_key_event(-6, 1);
+        emu_key_event(-6, 0);
+
+        // Export RMS and verify destroy clears buffers
+        let rms_ptr = emu_export_rms();
+        assert!(!rms_ptr.is_null());
+        assert!(emu_export_rms_len() >= 8);
+
+        emu_destroy();
+        assert_eq!(emu_export_rms_len(), 0);
+        assert_eq!(emu_get_framebuffer_len(), 0);
+        assert!(emu_get_framebuffer_ptr().is_null());
+    }
 }

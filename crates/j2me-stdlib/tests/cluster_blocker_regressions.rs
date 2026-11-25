@@ -1,3 +1,9 @@
+#![allow(
+    clippy::identity_op,
+    clippy::erasing_op,
+    clippy::manual_range_contains,
+    clippy::collapsible_if
+)]
 use j2me_core::heap::object::{ArrayData, Heap, ObjectData};
 use j2me_core::heap::value::JavaValue;
 use j2me_core::threads::green_thread::{GreenThread, ThreadId};

@@ -24,8 +24,8 @@ fn test_game_canvas_gc_frees_native_backing_buffers_and_prevents_leaks() {
         }
 
         // Keep only 5 canvases reachable
-        for i in 0..5 {
-            kept_roots.push(allocated_canvases[i]);
+        for &cid in allocated_canvases.iter().take(5) {
+            kept_roots.push(cid);
         }
 
         // Before GC, we expect at least 50 buffers

@@ -7,12 +7,43 @@ pub const MAX_CALL_SERIALLY: usize = 2048;
 pub const MAX_KEY_QUEUE: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerAction {
+    Pressed,
+    Released,
+    Dragged,
+}
+
+impl PointerAction {
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Pressed,
+            1 => Self::Released,
+            _ => Self::Dragged,
+        }
+    }
+
+    pub fn method_name(self) -> &'static str {
+        match self {
+            Self::Pressed => "pointerPressed",
+            Self::Released => "pointerReleased",
+            Self::Dragged => "pointerDragged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiEvent {
     CallSerially(ObjectId),
     Paint(ObjectId),
     Key {
         key: i32,
         action: KeyAction,
+        displayable: ObjectId,
+    },
+    Pointer {
+        action: PointerAction,
+        x: i32,
+        y: i32,
         displayable: ObjectId,
     },
     ShowNotify(ObjectId),
@@ -110,18 +141,73 @@ impl UiEventQueue {
             .count();
 
         if key_count >= MAX_KEY_QUEUE {
+            // Evict oldest KeyAction::Repeated before dropping Pressed/Released
+            if action != KeyAction::Repeated {
+                if let Some(rep_idx) = self.events.iter().position(|ev| {
+                    matches!(
+                        ev,
+                        UiEvent::Key {
+                            action: KeyAction::Repeated,
+                            ..
+                        }
+                    )
+                }) {
+                    self.events.remove(rep_idx);
+                    self.coalesced += 1;
+                    self.events.push_back(UiEvent::Key {
+                        key,
+                        action,
+                        displayable,
+                    });
+                    return true;
+                }
+            }
             self.dropped += 1;
             *self.overflow_by_type.entry("key").or_default() += 1;
-            eprintln!(
-                "[UI OVERFLOW] Key event queue reached limit {}, dropping input event",
-                MAX_KEY_QUEUE
-            );
             return false;
         }
 
         self.events.push_back(UiEvent::Key {
             key,
             action,
+            displayable,
+        });
+        true
+    }
+
+    /// Posts a pointer/touch input event, coalescing consecutive Dragged events.
+    pub fn post_pointer(
+        &mut self,
+        action: PointerAction,
+        x: i32,
+        y: i32,
+        displayable: ObjectId,
+    ) -> bool {
+        self.posted += 1;
+        if action == PointerAction::Dragged {
+            if let Some(UiEvent::Pointer {
+                action: PointerAction::Dragged,
+                x: last_x,
+                y: last_y,
+                displayable: last_disp,
+            }) = self.events.back_mut()
+            {
+                if *last_disp == displayable {
+                    *last_x = x;
+                    *last_y = y;
+                    self.coalesced += 1;
+                    return true;
+                }
+            }
+        }
+        if self.events.len() >= MAX_CALL_SERIALLY {
+            self.dropped += 1;
+            return false;
+        }
+        self.events.push_back(UiEvent::Pointer {
+            action,
+            x,
+            y,
             displayable,
         });
         true
@@ -159,6 +245,7 @@ impl UiEventQueue {
             self.events.retain(|ev| match ev {
                 UiEvent::Paint(id) if *id == old => false,
                 UiEvent::Key { displayable, .. } if *displayable == old => false,
+                UiEvent::Pointer { displayable, .. } if *displayable == old => false,
                 _ => true,
             });
             let removed = (before - self.events.len()) as u64;

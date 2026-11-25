@@ -33,15 +33,17 @@ impl PredecodedMethod {
     }
 }
 
+pub type MethodCacheEntry = (String, String, String, Option<Arc<PredecodedMethod>>);
+
 #[derive(Debug, Clone, Default)]
 pub struct ClassLoader {
     pub classes: HashMap<String, Arc<ClassFile>>,
     pub predecoded_methods: HashMap<(String, String, String), Arc<PredecodedMethod>>,
     pub static_fields: HashMap<String, HashMap<String, JavaValue>>,
+    pub pending_string_constants: HashMap<(String, String), String>,
     pub initialized_classes: HashSet<String>,
     pub class_objects: HashMap<String, ObjectId>,
-    pub method_cache:
-        std::cell::RefCell<HashMap<u64, (String, String, String, Option<Arc<PredecodedMethod>>)>>,
+    pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry>>,
     pub field_owner_cache: std::cell::RefCell<HashMap<u64, (String, String, String, String)>>,
     pub instance_of_cache: std::cell::RefCell<HashMap<u64, (String, String, bool)>>,
     pub method_cache_hits: std::cell::Cell<u64>,
@@ -296,6 +298,52 @@ const BUILTIN_SUPERS: &[(&str, &str)] = &[
     ("javax/microedition/m3g/RayIntersection", "java/lang/Object"),
     ("javax/microedition/m3g/Graphics3D", "java/lang/Object"),
     ("javax/microedition/m3g/Loader", "java/lang/Object"),
+    (
+        "javax/microedition/lcdui/game/Sprite",
+        "javax/microedition/lcdui/game/Layer",
+    ),
+    (
+        "javax/microedition/lcdui/game/TiledLayer",
+        "javax/microedition/lcdui/game/Layer",
+    ),
+    ("javax/microedition/lcdui/game/Layer", "java/lang/Object"),
+    (
+        "javax/microedition/lcdui/game/LayerManager",
+        "java/lang/Object",
+    ),
+    (
+        "javax/microedition/lcdui/StringItem",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/ImageItem",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/Gauge",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/TextField",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/ChoiceGroup",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/DateField",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/Spacer",
+        "javax/microedition/lcdui/Item",
+    ),
+    (
+        "javax/microedition/lcdui/CustomItem",
+        "javax/microedition/lcdui/Item",
+    ),
+    ("javax/microedition/lcdui/Item", "java/lang/Object"),
 ];
 
 /// Superclass of a synthesised platform class, if it is known.
@@ -342,6 +390,7 @@ impl ClassLoader {
         for f in &class_file.fields {
             if f.access_flags & crate::classfile::class_file::ACC_STATIC != 0 {
                 let mut initial_val = JavaValue::default_for_descriptor(&f.descriptor);
+                let mut string_const = None;
                 for attr in &f.attributes {
                     if let crate::classfile::attributes::AttributeInfo::ConstantValue(idx) = attr {
                         match class_file.constant_pool.entries.get(*idx as usize) {
@@ -357,11 +406,27 @@ impl ClassLoader {
                             Some(crate::classfile::constant_pool::ConstantPoolEntry::Double(v)) => {
                                 initial_val = JavaValue::Double(*v)
                             }
+                            Some(crate::classfile::constant_pool::ConstantPoolEntry::StringRef {
+                                string_index,
+                            }) => {
+                                if let Some(s) = class_file.constant_pool.get_utf8(*string_index) {
+                                    string_const = Some(s.to_string());
+                                }
+                            }
+                            Some(crate::classfile::constant_pool::ConstantPoolEntry::Utf8(s)) => {
+                                string_const = Some(s.clone());
+                            }
                             _ => {}
                         }
                     }
                 }
                 let typed_key = format!("{}:{}", f.name, f.descriptor);
+                if let Some(s) = string_const {
+                    self.pending_string_constants
+                        .insert((name.clone(), typed_key.clone()), s.clone());
+                    self.pending_string_constants
+                        .insert((name.clone(), f.name.clone()), s);
+                }
                 statics.insert(typed_key, initial_val);
                 statics.insert(f.name.clone(), initial_val);
             }
@@ -399,11 +464,8 @@ impl ClassLoader {
             return id;
         }
         let cls_obj = heap.alloc_instance("java/lang/Class");
-        let (binary_name, internal_name) = if norm.starts_with('[') {
-            (norm.replace('/', "."), norm.clone())
-        } else {
-            (norm.replace('/', "."), norm.clone())
-        };
+        let binary_name = norm.replace('/', ".");
+        let internal_name = norm.clone();
         let name_id = heap.alloc_string(&binary_name);
         let target_id = heap.alloc_string(&internal_name);
         heap.set_field(cls_obj, "name", JavaValue::Object(Some(name_id)));
@@ -445,9 +507,14 @@ impl ClassLoader {
             return res;
         }
 
-        // 2. Hierarchy traversal (super classes)
+        // 2. Hierarchy traversal (super classes, with cycle guard)
         let mut curr_class = self.get_class(&normalized);
+        let mut depth = 0usize;
         while let Some(cls) = curr_class {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
             if let Some(super_name) = &cls.super_class {
                 let super_key = (
                     super_name.clone(),
@@ -493,7 +560,12 @@ impl ClassLoader {
 
         let typed_key = format!("{}:{}", field_name, descriptor);
         let mut curr_name = Some(normalized.to_string());
+        let mut depth = 0usize;
         while let Some(cls_name) = curr_name {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
             if let Some(cls) = self.get_class(&cls_name) {
                 if cls.find_field(field_name, descriptor).is_some() {
                     self.field_owner_cache.borrow_mut().insert(
@@ -558,6 +630,41 @@ impl ClassLoader {
         JavaValue::default_for_descriptor(descriptor)
     }
 
+    pub fn get_static_with_heap(
+        &mut self,
+        heap: &mut Heap,
+        class_name: &str,
+        field_name: &str,
+        descriptor: &str,
+    ) -> JavaValue {
+        let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+        let typed_key = format!("{}:{}", field_name, descriptor);
+        if let Some(s) = self
+            .pending_string_constants
+            .remove(&(owner.clone(), typed_key.clone()))
+        {
+            self.pending_string_constants
+                .remove(&(owner.clone(), field_name.to_string()));
+            let str_id = heap.intern_string(&s);
+            let val = JavaValue::Object(Some(str_id));
+            let entry = self.static_fields.entry(owner).or_default();
+            entry.insert(typed_key, val);
+            entry.insert(field_name.to_string(), val);
+            return val;
+        }
+        if let Some(fields) = self.static_fields.get(&owner) {
+            if let Some(val) = fields.get(&typed_key) {
+                return *val;
+            }
+            if descriptor.is_empty() {
+                if let Some(val) = fields.get(field_name) {
+                    return *val;
+                }
+            }
+        }
+        JavaValue::default_for_descriptor(descriptor)
+    }
+
     pub fn set_static(
         &mut self,
         class_name: &str,
@@ -567,10 +674,58 @@ impl ClassLoader {
     ) {
         let owner = self.resolve_field_owner(class_name, field_name, descriptor);
         let typed_key = format!("{}:{}", field_name, descriptor);
-        self.static_fields
-            .entry(owner)
-            .or_default()
-            .insert(typed_key, val);
+        self.pending_string_constants
+            .remove(&(owner.clone(), typed_key.clone()));
+        self.pending_string_constants
+            .remove(&(owner.clone(), field_name.to_string()));
+        let entry = self.static_fields.entry(owner).or_default();
+        entry.insert(typed_key, val);
+        entry.insert(field_name.to_string(), val);
+    }
+
+    pub fn is_array_assignable_to(&self, src_desc: &str, tgt_desc: &str) -> bool {
+        let src = normalize_class_name(src_desc);
+        let tgt = normalize_class_name(tgt_desc);
+        if src == tgt
+            || tgt == "java/lang/Object"
+            || tgt == "Ljava/lang/Object;"
+            || tgt == "java/lang/Cloneable"
+            || tgt == "Ljava/lang/Cloneable;"
+            || tgt == "java/io/Serializable"
+            || tgt == "Ljava/io/Serializable;"
+        {
+            return true;
+        }
+        let src_dims = src.bytes().take_while(|&b| b == b'[').count();
+        let tgt_dims = tgt.bytes().take_while(|&b| b == b'[').count();
+        if src_dims == 0 || tgt_dims == 0 || src_dims < tgt_dims {
+            return false;
+        }
+        if src_dims > tgt_dims {
+            let tgt_comp = &tgt[tgt_dims..];
+            return tgt_comp == "Ljava/lang/Object;"
+                || tgt_comp == "java/lang/Object"
+                || tgt_comp == "Ljava/lang/Cloneable;"
+                || tgt_comp == "java/lang/Cloneable"
+                || tgt_comp == "Ljava/io/Serializable;"
+                || tgt_comp == "java/io/Serializable";
+        }
+        let src_elem = &src[src_dims..];
+        let tgt_elem = &tgt[tgt_dims..];
+        if src_elem.len() == 1 && tgt_elem.len() == 1 {
+            return src_elem == tgt_elem;
+        }
+        fn strip_l(s: &str) -> &str {
+            s.strip_prefix('L')
+                .and_then(|r| r.strip_suffix(';'))
+                .unwrap_or(s)
+        }
+        if (src_elem.starts_with('L') || src_elem.contains('/'))
+            && (tgt_elem.starts_with('L') || tgt_elem.contains('/'))
+        {
+            return self.is_instance_of(strip_l(src_elem), strip_l(tgt_elem));
+        }
+        false
     }
 
     pub fn is_instance_of(&self, actual_class: &str, target_class: &str) -> bool {

@@ -67,8 +67,7 @@ impl ConstantPool {
                     }
                     let bytes = &reader[..len];
                     *reader = &reader[len..];
-                    // Modified UTF-8 in Java, fallback to lossy utf-8
-                    let s = String::from_utf8_lossy(bytes).into_owned();
+                    let s = Self::decode_modified_utf8(bytes);
                     entries.push(ConstantPoolEntry::Utf8(s));
                     i += 1;
                 }
@@ -270,5 +269,45 @@ impl ConstantPool {
             }
             _ => None,
         }
+    }
+
+    /// Decode Java Modified UTF-8 (JVMS §4.4.7), supporting overlong `0xC0 0x80` (`\0`)
+    /// and 6-byte CESU-8 surrogate pairs.
+    pub fn decode_modified_utf8(bytes: &[u8]) -> String {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+        let mut utf16 = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            if b0 & 0x80 == 0 {
+                utf16.push(b0 as u16);
+                i += 1;
+            } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+                let b1 = bytes[i + 1];
+                if b0 == 0xC0 && b1 == 0x80 {
+                    utf16.push(0x0000);
+                } else {
+                    let ch = (((b0 & 0x1F) as u16) << 6) | ((b1 & 0x3F) as u16);
+                    utf16.push(ch);
+                }
+                i += 2;
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                let ch = (((b0 & 0x0F) as u16) << 12)
+                    | (((b1 & 0x3F) as u16) << 6)
+                    | ((b2 & 0x3F) as u16);
+                utf16.push(ch);
+                i += 3;
+            } else {
+                utf16.push(b0 as u16);
+                i += 1;
+            }
+        }
+        char::decode_utf16(utf16)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect()
     }
 }

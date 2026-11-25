@@ -37,6 +37,7 @@ impl Interpreter {
         max_instructions: usize,
     ) -> StepResult {
         let mut executed = 0;
+        let mut cached_code: Option<(usize, usize, Arc<Vec<Instruction>>)> = None;
 
         while executed < max_instructions {
             if thread.call_stack.is_empty() {
@@ -50,37 +51,53 @@ impl Interpreter {
                 // Reached end of method without explicit return
                 let sync_m = thread.call_stack.last().unwrap().sync_monitor;
                 thread.call_stack.pop();
-                if let Some(m) = sync_m {
-                    return StepResult::MonitorExit(m);
-                }
                 if thread.call_stack.is_empty() {
+                    if let Some(m) = sync_m {
+                        thread.pending_monitor_releases.push(m);
+                    }
                     thread.state = ThreadState::Terminated;
                     return StepResult::ThreadFinished;
                 }
+                if let Some(m) = sync_m {
+                    return StepResult::MonitorExit(m);
+                }
+                cached_code = None;
                 continue;
             }
 
-            let instr = {
+            let (instructions, pc) = {
+                let stack_len = thread.call_stack.len();
                 let frame = thread.call_stack.last_mut().unwrap();
-                let instr = frame.instructions[frame.pc].clone();
+                let pc = frame.pc;
                 frame.pc += 1;
-                instr
+                let ptr = Arc::as_ptr(&frame.instructions) as usize;
+                let arc = match &cached_code {
+                    Some((len, p, arc)) if *len == stack_len && *p == ptr => Arc::clone(arc),
+                    _ => {
+                        let a = Arc::clone(&frame.instructions);
+                        cached_code = Some((stack_len, ptr, Arc::clone(&a)));
+                        a
+                    }
+                };
+                (arc, pc)
             };
+            let instr = &instructions[pc];
             executed += 1;
             thread.instructions_executed += 1;
 
-            match &instr {
-                Instruction::New(cls) => {
-                    if Self::check_and_trigger_clinit(thread, class_loader, cls) {
-                        continue;
-                    }
+            match instr {
+                Instruction::New(cls)
+                | Instruction::GetStatic {
+                    class_name: cls, ..
                 }
-                Instruction::GetStatic { class_name, .. }
-                | Instruction::PutStatic { class_name, .. }
-                | Instruction::InvokeStatic { class_name, .. } => {
-                    if Self::check_and_trigger_clinit(thread, class_loader, class_name) {
-                        continue;
-                    }
+                | Instruction::PutStatic {
+                    class_name: cls, ..
+                }
+                | Instruction::InvokeStatic {
+                    class_name: cls, ..
+                } if Self::check_and_trigger_clinit(thread, class_loader, cls) => {
+                    cached_code = None;
+                    continue;
                 }
                 _ => {}
             }
@@ -88,7 +105,7 @@ impl Interpreter {
             let frame = thread.call_stack.last_mut().unwrap();
             let cur_pc = frame.pc.saturating_sub(1);
 
-            match instr {
+            match *instr {
                 Instruction::Nop => {}
                 Instruction::AConstNull => frame.push(JavaValue::NULL),
                 Instruction::IConst(val) => frame.push(JavaValue::Int(val)),
@@ -101,13 +118,13 @@ impl Interpreter {
                 Instruction::LdcFloat(val) => frame.push(JavaValue::Float(val)),
                 Instruction::LdcLong(val) => frame.push(JavaValue::Long(val)),
                 Instruction::LdcDouble(val) => frame.push(JavaValue::Double(val)),
-                Instruction::LdcString(s) => {
-                    let str_id = heap.alloc_string(&s);
+                Instruction::LdcString(ref s) => {
+                    let str_id = heap.intern_string(s);
                     frame.push(JavaValue::Object(Some(str_id)));
                 }
-                Instruction::LdcClass(name) => {
-                    let str_id = heap.alloc_string(&name);
-                    frame.push(JavaValue::Object(Some(str_id)));
+                Instruction::LdcClass(ref name) => {
+                    let cls_id = class_loader.get_or_create_class_object(heap, name);
+                    frame.push(JavaValue::Object(Some(cls_id)));
                 }
 
                 // Loads
@@ -465,6 +482,26 @@ impl Interpreter {
                     if index < 0 {
                         return Self::throw_aiobe(thread, heap, class_loader);
                     }
+                    if let Some(val_id) = val {
+                        if let Some(arr_desc) = heap.get_array_descriptor(arr_ref) {
+                            if let Some(comp_desc) = arr_desc.strip_prefix('[') {
+                                let comp_cls = comp_desc
+                                    .strip_prefix('L')
+                                    .and_then(|s| s.strip_suffix(';'))
+                                    .unwrap_or(comp_desc);
+                                if !Self::check_object_is_instance(
+                                    heap,
+                                    class_loader,
+                                    val_id,
+                                    comp_cls,
+                                ) {
+                                    let exc =
+                                        heap.alloc_instance("java/lang/ArrayStoreException");
+                                    return Self::handle_athrow(thread, heap, class_loader, exc);
+                                }
+                            }
+                        }
+                    }
                     if let Some(crate::heap::object::ObjectData::Array(ArrayData::Reference(v))) =
                         heap.get_mut(arr_ref)
                     {
@@ -723,8 +760,7 @@ impl Interpreter {
                     let b = frame.pop_int().unwrap();
                     let a = frame.pop_int().unwrap();
                     if b == 0 {
-                        frame.push(JavaValue::Int(0));
-                        continue;
+                        return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Int(a.wrapping_div(b)));
                 }
@@ -732,8 +768,7 @@ impl Interpreter {
                     let b = frame.pop_long().unwrap();
                     let a = frame.pop_long().unwrap();
                     if b == 0 {
-                        frame.push(JavaValue::Long(0));
-                        continue;
+                        return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Long(a.wrapping_div(b)));
                 }
@@ -752,8 +787,7 @@ impl Interpreter {
                     let b = frame.pop_int().unwrap();
                     let a = frame.pop_int().unwrap();
                     if b == 0 {
-                        frame.push(JavaValue::Int(0));
-                        continue;
+                        return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Int(a.wrapping_rem(b)));
                 }
@@ -761,8 +795,7 @@ impl Interpreter {
                     let b = frame.pop_long().unwrap();
                     let a = frame.pop_long().unwrap();
                     if b == 0 {
-                        frame.push(JavaValue::Long(0));
-                        continue;
+                        return Self::throw_arithmetic(thread, heap, class_loader);
                     }
                     frame.push(JavaValue::Long(a.wrapping_rem(b)));
                 }
@@ -952,9 +985,7 @@ impl Interpreter {
                 Instruction::FCmpG => {
                     let b = frame.pop_float().unwrap();
                     let a = frame.pop_float().unwrap();
-                    let res = if a.is_nan() || b.is_nan() {
-                        1
-                    } else if a > b {
+                    let res = if a.is_nan() || b.is_nan() || a > b {
                         1
                     } else if a < b {
                         -1
@@ -966,12 +997,10 @@ impl Interpreter {
                 Instruction::DCmpL => {
                     let b = frame.pop_double().unwrap();
                     let a = frame.pop_double().unwrap();
-                    let res = if a.is_nan() || b.is_nan() {
+                    let res = if a.is_nan() || b.is_nan() || a < b {
                         -1
                     } else if a > b {
                         1
-                    } else if a < b {
-                        -1
                     } else {
                         0
                     };
@@ -980,9 +1009,7 @@ impl Interpreter {
                 Instruction::DCmpG => {
                     let b = frame.pop_double().unwrap();
                     let a = frame.pop_double().unwrap();
-                    let res = if a.is_nan() || b.is_nan() {
-                        1
-                    } else if a > b {
+                    let res = if a.is_nan() || b.is_nan() || a > b {
                         1
                     } else if a < b {
                         -1
@@ -1204,11 +1231,14 @@ impl Interpreter {
                     ref targets,
                 } => {
                     let val = frame.pop_int().unwrap();
-                    if val >= low && val <= high {
-                        let idx = (val - low) as usize;
-                        frame.pc = targets[idx];
+                    let target = if val >= low && val <= high {
+                        let idx = (val as i64 - low as i64) as usize;
+                        targets.get(idx).copied().unwrap_or(default_target)
                     } else {
-                        frame.pc = default_target;
+                        default_target
+                    };
+                    if let Some(res) = Self::branch_to(frame, cur_pc, target) {
+                        return res;
                     }
                 }
                 Instruction::LookupSwitch {
@@ -1216,16 +1246,15 @@ impl Interpreter {
                     ref pairs,
                 } => {
                     let val = frame.pop_int().unwrap();
-                    let mut matched = false;
-                    for &(k, target) in pairs {
+                    let mut target = default_target;
+                    for &(k, t) in pairs {
                         if k == val {
-                            frame.pc = target;
-                            matched = true;
+                            target = t;
                             break;
                         }
                     }
-                    if !matched {
-                        frame.pc = default_target;
+                    if let Some(res) = Self::branch_to(frame, cur_pc, target) {
+                        return res;
                     }
                 }
 
@@ -1235,30 +1264,36 @@ impl Interpreter {
                 | Instruction::FReturn
                 | Instruction::DReturn
                 | Instruction::AReturn => {
-                    let ret_val = frame.pop().unwrap();
+                    let ret_val = frame.pop().unwrap_or(JavaValue::Int(0));
                     let sync_m = frame.sync_monitor;
                     thread.call_stack.pop();
+                    cached_code = None;
                     if let Some(caller) = thread.call_stack.last_mut() {
                         caller.push(ret_val);
+                        if let Some(m) = sync_m {
+                            return StepResult::MonitorExit(m);
+                        }
                     } else {
+                        if let Some(m) = sync_m {
+                            thread.pending_monitor_releases.push(m);
+                        }
                         thread.state = ThreadState::Terminated;
-                    }
-                    if let Some(m) = sync_m {
-                        return StepResult::MonitorExit(m);
-                    }
-                    if thread.call_stack.is_empty() {
                         return StepResult::ThreadFinished;
                     }
                 }
                 Instruction::Return => {
                     let sync_m = frame.sync_monitor;
                     thread.call_stack.pop();
-                    if let Some(m) = sync_m {
-                        return StepResult::MonitorExit(m);
-                    }
+                    cached_code = None;
                     if thread.call_stack.is_empty() {
+                        if let Some(m) = sync_m {
+                            thread.pending_monitor_releases.push(m);
+                        }
                         thread.state = ThreadState::Terminated;
                         return StepResult::ThreadFinished;
+                    }
+                    if let Some(m) = sync_m {
+                        return StepResult::MonitorExit(m);
                     }
                 }
 
@@ -1268,7 +1303,8 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
-                    let val = class_loader.get_static(class_name, field_name, descriptor);
+                    let val =
+                        class_loader.get_static_with_heap(heap, class_name, field_name, descriptor);
                     frame.push(val);
                 }
                 Instruction::PutStatic {
@@ -1276,7 +1312,7 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
-                    let val = frame.pop().unwrap();
+                    let val = frame.pop().unwrap_or(JavaValue::Int(0));
                     class_loader.set_static(class_name, field_name, descriptor, val);
                 }
                 Instruction::GetField {
@@ -1286,10 +1322,7 @@ impl Interpreter {
                 } => {
                     let obj_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => {
-                            frame.push(JavaValue::default_for_descriptor(descriptor));
-                            continue;
-                        }
+                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
                         Err(e) => return StepResult::Error(e),
                     };
                     let owner =
@@ -1302,12 +1335,10 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
-                    let val = frame.pop().unwrap();
+                    let val = frame.pop().unwrap_or(JavaValue::Int(0));
                     let obj_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => {
-                            continue;
-                        }
+                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
                         Err(e) => return StepResult::Error(e),
                     };
                     let owner =
@@ -1334,7 +1365,7 @@ impl Interpreter {
                     {
                         if method.is_native() {
                             return StepResult::NativeCall {
-                                class_name: class_name.clone(),
+                                class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: None,
@@ -1343,7 +1374,7 @@ impl Interpreter {
                         }
                         // Spawn new Frame on thread call stack
                         let mut new_frame = Frame::new(
-                            class_name.clone(),
+                            method.class_name.clone(),
                             method_name.clone(),
                             descriptor.clone(),
                             Arc::clone(&method.instructions),
@@ -1366,6 +1397,7 @@ impl Interpreter {
                         };
                         new_frame.sync_monitor = sync_monitor;
                         thread.call_stack.push(new_frame);
+                        cached_code = None;
                         if let Some(m) = sync_monitor {
                             return StepResult::MonitorEnter(m);
                         }
@@ -1406,38 +1438,36 @@ impl Interpreter {
                     let receiver = match frame.pop_ref() {
                         Ok(Some(id)) => id,
                         Ok(None) => {
-                            if class_name == "javax/microedition/lcdui/Display"
-                                || class_name.ends_with("/Display")
+                            if !thread.strict_mode
+                                && (class_name == "javax/microedition/lcdui/Display"
+                                    || class_name.ends_with("/Display"))
                             {
                                 heap.alloc_instance("javax/microedition/lcdui/Display")
-                            } else if class_name == "javax/microedition/lcdui/Image"
-                                || class_name.ends_with("/Image")
+                            } else if !thread.strict_mode
+                                && (class_name == "javax/microedition/lcdui/Image"
+                                    || class_name.ends_with("/Image"))
                             {
                                 heap.alloc_instance("javax/microedition/lcdui/Image")
                             } else {
-                                let ret_desc = if let Some(idx) = descriptor.rfind(')') {
-                                    &descriptor[idx + 1..]
-                                } else {
-                                    &descriptor[..]
-                                };
-                                if ret_desc != "V" {
-                                    frame.push(JavaValue::default_for_descriptor(ret_desc));
-                                }
-                                continue;
+                                return Self::throw_npe(thread, heap, class_loader);
                             }
                         }
                         Err(e) => return StepResult::Error(e),
                     };
 
                     // Dynamic dispatch if virtual / interface
-                    let actual_class =
-                        if let Some(crate::heap::object::ObjectData::Instance(inst)) =
-                            heap.get(receiver)
-                        {
+                    let actual_class = match heap.get(receiver) {
+                        Some(crate::heap::object::ObjectData::Instance(inst)) => {
                             inst.class_name.clone()
-                        } else {
-                            class_name.clone()
-                        };
+                        }
+                        Some(crate::heap::object::ObjectData::String(_)) => {
+                            "java/lang/String".to_string()
+                        }
+                        Some(crate::heap::object::ObjectData::Array(_)) => {
+                            "java/lang/Object".to_string()
+                        }
+                        None => class_name.clone(),
+                    };
 
                     let target_class = if matches!(instr, Instruction::InvokeSpecial { .. }) {
                         class_name.as_str()
@@ -1450,7 +1480,7 @@ impl Interpreter {
                     {
                         if method.is_native() {
                             return StepResult::NativeCall {
-                                class_name: target_class.to_string(),
+                                class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: Some(receiver),
@@ -1458,7 +1488,7 @@ impl Interpreter {
                             };
                         }
                         let mut new_frame = Frame::new(
-                            target_class.to_string(),
+                            method.class_name.clone(),
                             method_name.clone(),
                             descriptor.clone(),
                             Arc::clone(&method.instructions),
@@ -1489,6 +1519,7 @@ impl Interpreter {
                         };
                         new_frame.sync_monitor = sync_monitor;
                         thread.call_stack.push(new_frame);
+                        cached_code = None;
                         if let Some(m) = sync_monitor {
                             return StepResult::MonitorEnter(m);
                         }
@@ -1510,31 +1541,47 @@ impl Interpreter {
                 }
                 Instruction::NewArray(atype) => {
                     let count = frame.pop_int().unwrap();
-                    let count = if count < 0 { 0 } else { count as usize };
-                    let arr_data = match atype {
-                        4 => ArrayData::Boolean(vec![false; count]),
-                        5 => ArrayData::Char(vec![0; count]),
-                        6 => ArrayData::Float(vec![0.0; count]),
-                        7 => ArrayData::Double(vec![0.0; count]),
-                        8 => ArrayData::Byte(vec![0; count]),
-                        9 => ArrayData::Short(vec![0; count]),
-                        10 => ArrayData::Int(vec![0; count]),
-                        11 => ArrayData::Long(vec![0; count]),
-                        _ => ArrayData::Int(vec![0; count]),
-                    };
-                    let id = heap.alloc_array(arr_data);
-                    if count == 0 {
-                        eprintln!(
-                            "[NEWARRAY 0] at {}.{} instr={} atype={} id={:?}",
-                            frame.class_name, frame.method_name, frame.pc, atype, id
-                        );
+                    if count < 0 {
+                        let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
+                        return Self::handle_athrow(thread, heap, class_loader, exc);
                     }
+                    let count = count as usize;
+                    if count > 16 * 1024 * 1024 {
+                        let exc = heap.alloc_instance("java/lang/OutOfMemoryError");
+                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                    }
+                    let (arr_data, desc) = match atype {
+                        4 => (ArrayData::Boolean(vec![false; count]), "[Z"),
+                        5 => (ArrayData::Char(vec![0; count]), "[C"),
+                        6 => (ArrayData::Float(vec![0.0; count]), "[F"),
+                        7 => (ArrayData::Double(vec![0.0; count]), "[D"),
+                        8 => (ArrayData::Byte(vec![0; count]), "[B"),
+                        9 => (ArrayData::Short(vec![0; count]), "[S"),
+                        10 => (ArrayData::Int(vec![0; count]), "[I"),
+                        11 => (ArrayData::Long(vec![0; count]), "[J"),
+                        _ => (ArrayData::Int(vec![0; count]), "[I"),
+                    };
+                    let id = heap.alloc_array_typed(arr_data, desc.to_string());
                     frame.push(JavaValue::Object(Some(id)));
                 }
-                Instruction::ANewArray(_) => {
+                Instruction::ANewArray(ref elem_cls) => {
                     let count = frame.pop_int().unwrap();
-                    let count = if count < 0 { 0 } else { count as usize };
-                    let id = heap.alloc_array(ArrayData::Reference(vec![None; count]));
+                    if count < 0 {
+                        let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
+                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                    }
+                    let count = count as usize;
+                    if count > 16 * 1024 * 1024 {
+                        let exc = heap.alloc_instance("java/lang/OutOfMemoryError");
+                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                    }
+                    let norm_elem = elem_cls.replace('.', "/");
+                    let desc = if norm_elem.starts_with('[') {
+                        format!("[{}", norm_elem)
+                    } else {
+                        format!("[L{};", norm_elem)
+                    };
+                    let id = heap.alloc_array_typed(ArrayData::Reference(vec![None; count]), desc);
                     frame.push(JavaValue::Object(Some(id)));
                 }
                 Instruction::ArrayLength => {
@@ -1557,83 +1604,27 @@ impl Interpreter {
                     };
                     return Self::handle_athrow(thread, heap, class_loader, exc_ref);
                 }
-                Instruction::CheckCast(_) => {
-                    // CheckCast pops and pushes object (or throws ClassCastException)
-                    // In CLDC 1.1 preverified classes this check passes or is a no-op
+                Instruction::CheckCast(ref target_class) => {
+                    let obj_ref = match frame.pop_ref() {
+                        Ok(r) => r,
+                        Err(e) => return StepResult::Error(e),
+                    };
+                    if let Some(id) = obj_ref {
+                        if Self::check_object_is_instance(heap, class_loader, id, target_class) {
+                            frame.push(JavaValue::Object(Some(id)));
+                        } else {
+                            let exc = heap.alloc_instance("java/lang/ClassCastException");
+                            return Self::handle_athrow(thread, heap, class_loader, exc);
+                        }
+                    } else {
+                        frame.push(JavaValue::NULL);
+                    }
                 }
                 Instruction::InstanceOf(ref target_class) => {
                     let obj_ref = frame.pop_ref().unwrap();
-                    let is_inst = if let Some(id) = obj_ref {
-                        match heap.get(id) {
-                            Some(crate::heap::object::ObjectData::Instance(inst)) => {
-                                class_loader.is_instance_of(&inst.class_name, target_class)
-                            }
-                            Some(crate::heap::object::ObjectData::String(_)) => {
-                                class_loader.is_instance_of("java/lang/String", target_class)
-                            }
-                            Some(crate::heap::object::ObjectData::Array(arr)) => {
-                                let norm_tgt = target_class.replace('.', "/");
-                                if norm_tgt == "java/lang/Object" {
-                                    true
-                                } else {
-                                    match arr {
-                                        ArrayData::Boolean(_) => norm_tgt == "[Z",
-                                        ArrayData::Byte(_) => norm_tgt == "[B",
-                                        ArrayData::Char(_) => norm_tgt == "[C",
-                                        ArrayData::Short(_) => norm_tgt == "[S",
-                                        ArrayData::Int(_) => norm_tgt == "[I",
-                                        ArrayData::Long(_) => norm_tgt == "[J",
-                                        ArrayData::Float(_) => norm_tgt == "[F",
-                                        ArrayData::Double(_) => norm_tgt == "[D",
-                                        ArrayData::Reference(elements) => {
-                                            if norm_tgt == "[Ljava/lang/Object;" {
-                                                true
-                                            } else if norm_tgt.starts_with("[L")
-                                                && norm_tgt.ends_with(';')
-                                            {
-                                                let elem_target = &norm_tgt[2..norm_tgt.len() - 1];
-                                                // If all non-null elements are instance of elem_target, or empty
-                                                let mut all_match = true;
-                                                for elem in elements.iter().flatten() {
-                                                    if let Some(
-                                                        crate::heap::object::ObjectData::Instance(
-                                                            elem_inst,
-                                                        ),
-                                                    ) = heap.get(*elem)
-                                                    {
-                                                        if !class_loader.is_instance_of(
-                                                            &elem_inst.class_name,
-                                                            elem_target,
-                                                        ) {
-                                                            all_match = false;
-                                                            break;
-                                                        }
-                                                    } else if let Some(
-                                                        crate::heap::object::ObjectData::String(_),
-                                                    ) = heap.get(*elem)
-                                                    {
-                                                        if !class_loader.is_instance_of(
-                                                            "java/lang/String",
-                                                            elem_target,
-                                                        ) {
-                                                            all_match = false;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                all_match
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            None => false,
-                        }
-                    } else {
-                        false
-                    };
+                    let is_inst = obj_ref.is_some_and(|id| {
+                        Self::check_object_is_instance(heap, class_loader, id, target_class)
+                    });
                     frame.push(JavaValue::Int(if is_inst { 1 } else { 0 }));
                 }
                 Instruction::MonitorEnter => {
@@ -1712,26 +1703,65 @@ impl Interpreter {
         StepResult::QuantumYield
     }
 
+    fn check_object_is_instance(
+        heap: &Heap,
+        class_loader: &ClassLoader,
+        id: ObjectId,
+        target_class: &str,
+    ) -> bool {
+        match heap.get(id) {
+            Some(crate::heap::object::ObjectData::Instance(inst)) => {
+                class_loader.is_instance_of(&inst.class_name, target_class)
+            }
+            Some(crate::heap::object::ObjectData::String(_)) => {
+                class_loader.is_instance_of("java/lang/String", target_class)
+            }
+            Some(crate::heap::object::ObjectData::Array(arr)) => {
+                let fallback_desc = match arr {
+                    ArrayData::Boolean(_) => "[Z",
+                    ArrayData::Byte(_) => "[B",
+                    ArrayData::Char(_) => "[C",
+                    ArrayData::Short(_) => "[S",
+                    ArrayData::Int(_) => "[I",
+                    ArrayData::Long(_) => "[J",
+                    ArrayData::Float(_) => "[F",
+                    ArrayData::Double(_) => "[D",
+                    ArrayData::Reference(_) => "[Ljava/lang/Object;",
+                };
+                let arr_desc = heap.get_array_descriptor(id).unwrap_or(fallback_desc);
+                class_loader.is_array_assignable_to(arr_desc, target_class)
+            }
+            None => false,
+        }
+    }
+
     fn alloc_multi_array(heap: &mut Heap, cls: &str, dims: &[usize]) -> ObjectId {
         if dims.is_empty() {
             return heap.alloc_array(ArrayData::Reference(Vec::new()));
         }
-        let total_dims = cls.chars().filter(|&c| c == '[').count();
-        Self::alloc_multi_array_inner(heap, cls, total_dims, dims)
+        let norm_cls = cls.replace('.', "/");
+        let total_dims = norm_cls.bytes().take_while(|&b| b == b'[').count();
+        Self::alloc_multi_array_inner(heap, &norm_cls, total_dims, total_dims, dims)
     }
 
     fn alloc_multi_array_inner(
         heap: &mut Heap,
         cls: &str,
+        total_dims: usize,
         remaining_depth: usize,
         dims: &[usize],
     ) -> ObjectId {
-        let len = dims[0];
+        let len = dims[0].min(1024 * 1024);
+        let prefix_skip = total_dims.saturating_sub(remaining_depth);
+        let level_desc = if prefix_skip < cls.len() {
+            cls[prefix_skip..].to_string()
+        } else {
+            "[Ljava/lang/Object;".to_string()
+        };
         if dims.len() == 1 {
             if remaining_depth > 1 {
-                // Outer dimension of a multidimensional array whose inner dimensions are not yet allocated
                 let refs = vec![None; len];
-                heap.alloc_array(ArrayData::Reference(refs))
+                heap.alloc_array_typed(ArrayData::Reference(refs), level_desc)
             } else {
                 let elem_char = cls.trim_start_matches('[').chars().next().unwrap_or('L');
                 let arr_data = match elem_char {
@@ -1745,7 +1775,7 @@ impl Interpreter {
                     'D' => ArrayData::Double(vec![0.0; len]),
                     _ => ArrayData::Reference(vec![None; len]),
                 };
-                heap.alloc_array(arr_data)
+                heap.alloc_array_typed(arr_data, level_desc)
             }
         } else {
             let mut refs = Vec::with_capacity(len);
@@ -1753,12 +1783,13 @@ impl Interpreter {
                 let sub = Self::alloc_multi_array_inner(
                     heap,
                     cls,
+                    total_dims,
                     remaining_depth.saturating_sub(1),
                     &dims[1..],
                 );
                 refs.push(Some(sub));
             }
-            heap.alloc_array(ArrayData::Reference(refs))
+            heap.alloc_array_typed(ArrayData::Reference(refs), level_desc)
         }
     }
 
@@ -1772,10 +1803,14 @@ impl Interpreter {
             return false;
         }
 
-        // Build hierarchy chain from base (e.g. Object -> SuperClass -> Class)
+        // Build hierarchy chain from base (e.g. Object -> SuperClass -> Class) with cycle guard
         let mut hierarchy = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         let mut curr = Some(normalized.clone());
         while let Some(cls_name) = curr {
+            if !visited.insert(cls_name.clone()) {
+                break;
+            }
             hierarchy.push(cls_name.clone());
             if let Some(cls) = class_loader.get_class(&cls_name) {
                 curr = cls.super_class.clone();
@@ -1880,7 +1915,6 @@ impl Interpreter {
         Self::handle_athrow(thread, heap, class_loader, id)
     }
 
-    #[allow(dead_code)]
     fn throw_arithmetic(
         thread: &mut GreenThread,
         heap: &mut Heap,
@@ -1909,12 +1943,12 @@ impl Interpreter {
 
     #[inline]
     pub fn branch_to(frame: &mut Frame, cur_pc: usize, target: usize) -> Option<StepResult> {
+        frame.pc = target;
         if target <= cur_pc {
             if frame.last_loop_target == target {
                 frame.loop_iteration_count += 1;
                 if frame.loop_iteration_count >= 50_000 {
                     frame.loop_iteration_count = 0;
-                    frame.pc = cur_pc + 1;
                     return Some(StepResult::Yield);
                 }
             } else {
@@ -1924,7 +1958,6 @@ impl Interpreter {
         } else {
             frame.loop_iteration_count = 0;
         }
-        frame.pc = target;
         None
     }
 
@@ -2102,11 +2135,146 @@ impl Interpreter {
                 }
             }
             if !thread.pending_monitor_releases.is_empty() {
-                return StepResult::Yield;
+                StepResult::Yield
+            } else {
+                StepResult::Continue
             }
-            return StepResult::Continue;
         } else {
-            return StepResult::UnhandledException(exc_id);
+            StepResult::UnhandledException(exc_id)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threads::green_thread::ThreadId;
+
+    #[test]
+    fn test_branch_to_loop_yield_preserves_loop_target_over_50k_iterations() {
+        // Loop:
+        // 0: IInc { index: 0, const_val: 1 }
+        // 1: ILoad(0)
+        // 2: IConst(60000) -> SiPush/LdcInt(60000)
+        // 3: IfICmpLt(0)
+        // 4: ILoad(0)
+        // 5: IReturn
+        let instructions = Arc::new(vec![
+            Instruction::IInc {
+                index: 0,
+                const_val: 1,
+            },
+            Instruction::ILoad(0),
+            Instruction::LdcInt(60_000),
+            Instruction::IfICmpLt(0),
+            Instruction::ILoad(0),
+            Instruction::IReturn,
+        ]);
+        let mut frame = Frame::new(
+            "Test".to_string(),
+            "loop".to_string(),
+            "()I".to_string(),
+            instructions,
+            2,
+            4,
+            Vec::new(),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        frame.set_local(0, JavaValue::Int(0));
+        let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), frame, None);
+        let mut cl = ClassLoader::new();
+        let mut heap = Heap::new();
+
+        // Execute in slices until ThreadFinished
+        let mut finished = false;
+        for _ in 0..100 {
+            let res = Interpreter::step_slice(&mut thread, &mut cl, &mut heap, 50_000);
+            if matches!(res, StepResult::ThreadFinished) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "Loop should complete all 60,000 iterations");
+        assert!(
+            thread.instructions_executed >= 240_000,
+            "Should execute at least 60,000 * 4 instructions, got {}",
+            thread.instructions_executed
+        );
+    }
+
+    #[test]
+    fn test_div_by_zero_throws_arithmetic_exception_and_ldc_interns() {
+        let instructions = Arc::new(vec![
+            Instruction::LdcString("HELLO".to_string()),
+            Instruction::LdcString("HELLO".to_string()),
+            Instruction::IfACmpNe(5),
+            Instruction::IConst(10),
+            Instruction::IConst(0),
+            Instruction::IDiv,
+            Instruction::IReturn,
+        ]);
+        let frame = Frame::new(
+            "Test".to_string(),
+            "div".to_string(),
+            "()I".to_string(),
+            instructions,
+            1,
+            4,
+            Vec::new(),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), frame, None);
+        thread.strict_mode = true;
+        let mut cl = ClassLoader::new();
+        let mut heap = Heap::new();
+
+        let res = Interpreter::step_slice(&mut thread, &mut cl, &mut heap, 100);
+        match res {
+            StepResult::UnhandledException(exc_id) => {
+                let cls = heap
+                    .get(exc_id)
+                    .and_then(|o| o.as_instance())
+                    .map(|i| i.class_name.as_str());
+                assert_eq!(cls, Some("java/lang/ArithmeticException"));
+            }
+            other => panic!("Expected ArithmeticException, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_array_instanceof_and_checkcast_multidimensional() {
+        let cl = ClassLoader::new();
+        assert!(cl.is_array_assignable_to("[I", "[I"));
+        assert!(!cl.is_array_assignable_to("[I", "[B"));
+        assert!(cl.is_array_assignable_to("[[I", "[[I"));
+        assert!(cl.is_array_assignable_to("[[I", "[Ljava/lang/Object;"));
+        assert!(cl.is_array_assignable_to("[[I", "java/lang/Object"));
+        assert!(!cl.is_array_assignable_to("[Ljava/lang/Object;", "[Ljava/lang/String;"));
+        assert!(cl.is_array_assignable_to("[Ljava/lang/String;", "[Ljava/lang/Object;"));
+    }
+
+    #[test]
+    fn test_synchronized_run_emits_thread_finished_and_releases_monitor() {
+        let mut heap = Heap::new();
+        let mon_id = heap.alloc_instance("java/lang/Object");
+        let instructions = Arc::new(vec![Instruction::Return]);
+        let mut frame = Frame::new(
+            "Test".to_string(),
+            "run".to_string(),
+            "()V".to_string(),
+            instructions,
+            1,
+            1,
+            Vec::new(),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        frame.sync_monitor = Some(mon_id);
+        let mut thread = GreenThread::new(ThreadId(1), "worker".to_string(), frame, None);
+        let mut cl = ClassLoader::new();
+
+        let res = Interpreter::step_slice(&mut thread, &mut cl, &mut heap, 10);
+        assert!(matches!(res, StepResult::ThreadFinished));
+        assert_eq!(thread.pending_monitor_releases, vec![mon_id]);
+        assert_eq!(thread.state, ThreadState::Terminated);
     }
 }

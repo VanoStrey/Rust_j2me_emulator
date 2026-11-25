@@ -253,6 +253,33 @@ impl Predecoder {
         code: &[u8],
         cp: &ConstantPool,
     ) -> (Vec<Instruction>, HashMap<u16, usize>) {
+        #[inline]
+        fn read_u8(code: &[u8], pc: &mut usize) -> u8 {
+            let b = code.get(*pc).copied().unwrap_or(0);
+            *pc = (*pc + 1).min(code.len());
+            b
+        }
+        #[inline]
+        fn read_u16(code: &[u8], pc: &mut usize) -> u16 {
+            let b0 = code.get(*pc).copied().unwrap_or(0);
+            let b1 = code.get(*pc + 1).copied().unwrap_or(0);
+            *pc = (*pc + 2).min(code.len());
+            u16::from_be_bytes([b0, b1])
+        }
+        #[inline]
+        fn read_i16(code: &[u8], pc: &mut usize) -> i16 {
+            read_u16(code, pc) as i16
+        }
+        #[inline]
+        fn read_i32(code: &[u8], pc: &mut usize) -> i32 {
+            let b0 = code.get(*pc).copied().unwrap_or(0);
+            let b1 = code.get(*pc + 1).copied().unwrap_or(0);
+            let b2 = code.get(*pc + 2).copied().unwrap_or(0);
+            let b3 = code.get(*pc + 3).copied().unwrap_or(0);
+            *pc = (*pc + 4).min(code.len());
+            i32::from_be_bytes([b0, b1, b2, b3])
+        }
+
         let mut pc = 0;
         let mut pc_to_instr = HashMap::new();
         let mut intermediate = Vec::new();
@@ -262,8 +289,7 @@ impl Predecoder {
             let instr_idx = intermediate.len();
             pc_to_instr.insert(cur_pc, instr_idx);
 
-            let opcode = code[pc];
-            pc += 1;
+            let opcode = read_u8(code, &mut pc);
 
             match opcode {
                 0x00 => intermediate.push(IntermediateInstr::Resolved(Instruction::Nop)),
@@ -283,53 +309,43 @@ impl Predecoder {
                 0x0E => intermediate.push(IntermediateInstr::Resolved(Instruction::DConst(0.0))),
                 0x0F => intermediate.push(IntermediateInstr::Resolved(Instruction::DConst(1.0))),
                 0x10 => {
-                    let b = code[pc] as i8;
-                    pc += 1;
+                    let b = read_u8(code, &mut pc) as i8;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::BiPush(b)));
                 }
                 0x11 => {
-                    let s = i16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let s = read_i16(code, &mut pc);
                     intermediate.push(IntermediateInstr::Resolved(Instruction::SiPush(s)));
                 }
                 0x12 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc(idx, cp)));
                 }
                 0x13 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc(idx, cp)));
                 }
                 0x14 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc2(idx, cp)));
                 }
                 0x15 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(idx)));
                 }
                 0x16 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::LLoad(idx)));
                 }
                 0x17 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::FLoad(idx)));
                 }
                 0x18 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::DLoad(idx)));
                 }
                 0x19 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::ALoad(idx)));
                 }
                 0x1A..=0x1D => intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(
@@ -356,28 +372,23 @@ impl Predecoder {
                 0x34 => intermediate.push(IntermediateInstr::Resolved(Instruction::CALoad)),
                 0x35 => intermediate.push(IntermediateInstr::Resolved(Instruction::SALoad)),
                 0x36 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::IStore(idx)));
                 }
                 0x37 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::LStore(idx)));
                 }
                 0x38 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::FStore(idx)));
                 }
                 0x39 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::DStore(idx)));
                 }
                 0x3A => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::AStore(idx)));
                 }
                 0x3B..=0x3E => intermediate.push(IntermediateInstr::Resolved(Instruction::IStore(
@@ -449,9 +460,8 @@ impl Predecoder {
                 0x82 => intermediate.push(IntermediateInstr::Resolved(Instruction::IXor)),
                 0x83 => intermediate.push(IntermediateInstr::Resolved(Instruction::LXor)),
                 0x84 => {
-                    let idx = code[pc] as u16;
-                    let c = code[pc + 1] as i8 as i32;
-                    pc += 2;
+                    let idx = read_u8(code, &mut pc) as u16;
+                    let c = read_u8(code, &mut pc) as i8 as i32;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::IInc {
                         index: idx,
                         const_val: c,
@@ -480,48 +490,32 @@ impl Predecoder {
 
                 // Conditional and unconditional jumps (branch offset relative to opcode position)
                 0x99..=0xA8 | 0xC6..=0xC7 => {
-                    let offset = i16::from_be_bytes([code[pc], code[pc + 1]]) as i32;
-                    pc += 2;
+                    let offset = read_i16(code, &mut pc) as i32;
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
                         RawTarget::Offset(cur_pc as i32 + offset),
                     ));
                 }
                 0xA9 => {
-                    let idx = code[pc] as u16;
-                    pc += 1;
+                    let idx = read_u8(code, &mut pc) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::Ret(idx)));
                 }
                 0xAA => {
                     // TableSwitch: 0-3 bytes padding for 4-byte alignment relative to method start
                     let pad = (4 - (pc % 4)) % 4;
-                    pc += pad;
-                    let default_offset =
-                        i32::from_be_bytes([code[pc], code[pc + 1], code[pc + 2], code[pc + 3]]);
-                    let low = i32::from_be_bytes([
-                        code[pc + 4],
-                        code[pc + 5],
-                        code[pc + 6],
-                        code[pc + 7],
-                    ]);
-                    let high = i32::from_be_bytes([
-                        code[pc + 8],
-                        code[pc + 9],
-                        code[pc + 10],
-                        code[pc + 11],
-                    ]);
-                    pc += 12;
-                    let count = (high - low + 1) as usize;
+                    pc = (pc + pad).min(code.len());
+                    let default_offset = read_i32(code, &mut pc);
+                    let low = read_i32(code, &mut pc);
+                    let high = read_i32(code, &mut pc);
+                    let count = if high >= low {
+                        ((high as i64 - low as i64 + 1).max(0) as usize).min((code.len() - pc) / 4)
+                    } else {
+                        0
+                    };
                     let mut offsets = Vec::with_capacity(count);
                     for _ in 0..count {
-                        let off = i32::from_be_bytes([
-                            code[pc],
-                            code[pc + 1],
-                            code[pc + 2],
-                            code[pc + 3],
-                        ]);
+                        let off = read_i32(code, &mut pc);
                         offsets.push(cur_pc as i32 + off);
-                        pc += 4;
                     }
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
@@ -536,32 +530,15 @@ impl Predecoder {
                 0xAB => {
                     // LookupSwitch
                     let pad = (4 - (pc % 4)) % 4;
-                    pc += pad;
-                    let default_offset =
-                        i32::from_be_bytes([code[pc], code[pc + 1], code[pc + 2], code[pc + 3]]);
-                    let npairs = i32::from_be_bytes([
-                        code[pc + 4],
-                        code[pc + 5],
-                        code[pc + 6],
-                        code[pc + 7],
-                    ]) as usize;
-                    pc += 8;
+                    pc = (pc + pad).min(code.len());
+                    let default_offset = read_i32(code, &mut pc);
+                    let raw_npairs = read_i32(code, &mut pc);
+                    let npairs = (raw_npairs.max(0) as usize).min((code.len() - pc) / 8);
                     let mut pairs = Vec::with_capacity(npairs);
                     for _ in 0..npairs {
-                        let match_val = i32::from_be_bytes([
-                            code[pc],
-                            code[pc + 1],
-                            code[pc + 2],
-                            code[pc + 3],
-                        ]);
-                        let off = i32::from_be_bytes([
-                            code[pc + 4],
-                            code[pc + 5],
-                            code[pc + 6],
-                            code[pc + 7],
-                        ]);
+                        let match_val = read_i32(code, &mut pc);
+                        let off = read_i32(code, &mut pc);
                         pairs.push((match_val, cur_pc as i32 + off));
-                        pc += 8;
                     }
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
@@ -580,8 +557,7 @@ impl Predecoder {
                 0xB1 => intermediate.push(IntermediateInstr::Resolved(Instruction::Return)),
 
                 0xB2 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::GetStatic {
                         class_name: cls.to_string(),
@@ -590,8 +566,7 @@ impl Predecoder {
                     }));
                 }
                 0xB3 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::PutStatic {
                         class_name: cls.to_string(),
@@ -600,8 +575,7 @@ impl Predecoder {
                     }));
                 }
                 0xB4 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::GetField {
                         class_name: cls.to_string(),
@@ -610,8 +584,7 @@ impl Predecoder {
                     }));
                 }
                 0xB5 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::PutField {
                         class_name: cls.to_string(),
@@ -620,8 +593,7 @@ impl Predecoder {
                     }));
                 }
                 0xB6 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeVirtual {
                         class_name: cls.to_string(),
@@ -630,8 +602,7 @@ impl Predecoder {
                     }));
                 }
                 0xB7 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeSpecial {
                         class_name: cls.to_string(),
@@ -640,8 +611,7 @@ impl Predecoder {
                     }));
                 }
                 0xB8 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeStatic {
                         class_name: cls.to_string(),
@@ -650,9 +620,9 @@ impl Predecoder {
                     }));
                 }
                 0xB9 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    let count = code[pc + 2];
-                    pc += 4; // count + 1 zero byte
+                    let idx = read_u16(code, &mut pc);
+                    let count = read_u8(code, &mut pc);
+                    let _ = read_u8(code, &mut pc); // 1 zero byte
                     let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeInterface {
                         class_name: cls.to_string(),
@@ -662,21 +632,18 @@ impl Predecoder {
                     }));
                 }
                 0xBB => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let cls = cp.get_class_name(idx).unwrap_or("");
                     intermediate.push(IntermediateInstr::Resolved(Instruction::New(
                         cls.to_string(),
                     )));
                 }
                 0xBC => {
-                    let atype = code[pc];
-                    pc += 1;
+                    let atype = read_u8(code, &mut pc);
                     intermediate.push(IntermediateInstr::Resolved(Instruction::NewArray(atype)));
                 }
                 0xBD => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let cls = cp.get_class_name(idx).unwrap_or("");
                     intermediate.push(IntermediateInstr::Resolved(Instruction::ANewArray(
                         cls.to_string(),
@@ -685,16 +652,14 @@ impl Predecoder {
                 0xBE => intermediate.push(IntermediateInstr::Resolved(Instruction::ArrayLength)),
                 0xBF => intermediate.push(IntermediateInstr::Resolved(Instruction::AThrow)),
                 0xC0 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let cls = cp.get_class_name(idx).unwrap_or("");
                     intermediate.push(IntermediateInstr::Resolved(Instruction::CheckCast(
                         cls.to_string(),
                     )));
                 }
                 0xC1 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let idx = read_u16(code, &mut pc);
                     let cls = cp.get_class_name(idx).unwrap_or("");
                     intermediate.push(IntermediateInstr::Resolved(Instruction::InstanceOf(
                         cls.to_string(),
@@ -704,10 +669,8 @@ impl Predecoder {
                 0xC3 => intermediate.push(IntermediateInstr::Resolved(Instruction::MonitorExit)),
                 0xC4 => {
                     // Wide instruction
-                    let sub_op = code[pc];
-                    pc += 1;
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    pc += 2;
+                    let sub_op = read_u8(code, &mut pc);
+                    let idx = read_u16(code, &mut pc);
                     match sub_op {
                         0x15 => {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(idx)))
@@ -740,8 +703,7 @@ impl Predecoder {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::AStore(idx)))
                         }
                         0x84 => {
-                            let const_val = i16::from_be_bytes([code[pc], code[pc + 1]]) as i32;
-                            pc += 2;
+                            let const_val = read_i16(code, &mut pc) as i32;
                             intermediate.push(IntermediateInstr::Resolved(Instruction::IInc {
                                 index: idx,
                                 const_val,
@@ -750,13 +712,12 @@ impl Predecoder {
                         0xA9 => {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::Ret(idx)))
                         }
-                        _ => {}
+                        _ => intermediate.push(IntermediateInstr::Resolved(Instruction::Nop)),
                     }
                 }
                 0xC5 => {
-                    let idx = u16::from_be_bytes([code[pc], code[pc + 1]]);
-                    let dimensions = code[pc + 2];
-                    pc += 3;
+                    let idx = read_u16(code, &mut pc);
+                    let dimensions = read_u8(code, &mut pc);
                     let cls = cp.get_class_name(idx).unwrap_or("");
                     intermediate.push(IntermediateInstr::Resolved(Instruction::MultiANewArray {
                         class_name: cls.to_string(),
@@ -765,9 +726,7 @@ impl Predecoder {
                 }
                 0xC8 | 0xC9 => {
                     // Goto_w or Jsr_w
-                    let offset =
-                        i32::from_be_bytes([code[pc], code[pc + 1], code[pc + 2], code[pc + 3]]);
-                    pc += 4;
+                    let offset = read_i32(code, &mut pc);
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
                         RawTarget::Offset(cur_pc as i32 + offset),
@@ -780,16 +739,22 @@ impl Predecoder {
             }
         }
 
+        let resolve_pc = |byte_off: i32, fallback: usize| -> usize {
+            u16::try_from(byte_off)
+                .ok()
+                .and_then(|k| pc_to_instr.get(&k).copied())
+                .unwrap_or(fallback)
+        };
+
         // Pass 2: resolve branch target offsets to instruction index
-        let mut final_instructions = Vec::with_capacity(intermediate.len());
+        let total_instrs = intermediate.len();
+        let mut final_instructions = Vec::with_capacity(total_instrs);
         for item in intermediate {
             match item {
                 IntermediateInstr::Resolved(instr) => final_instructions.push(instr),
                 IntermediateInstr::Branch(op, target) => match target {
                     RawTarget::Offset(byte_off) => {
-                        let target_idx = *pc_to_instr
-                            .get(&(byte_off as u16))
-                            .unwrap_or(&final_instructions.len());
+                        let target_idx = resolve_pc(byte_off, total_instrs);
                         let resolved = match op {
                             0x99 => Instruction::IfEq(target_idx),
                             0x9A => Instruction::IfNe(target_idx),
@@ -819,16 +784,10 @@ impl Predecoder {
                         high,
                         offsets,
                     } => {
-                        let default_target = *pc_to_instr
-                            .get(&(default_offset as u16))
-                            .unwrap_or(&final_instructions.len());
+                        let default_target = resolve_pc(default_offset, total_instrs);
                         let targets: Vec<usize> = offsets
                             .iter()
-                            .map(|off| {
-                                *pc_to_instr
-                                    .get(&(*off as u16))
-                                    .unwrap_or(&final_instructions.len())
-                            })
+                            .map(|&off| resolve_pc(off, total_instrs))
                             .collect();
                         final_instructions.push(Instruction::TableSwitch {
                             default_target,
@@ -841,19 +800,10 @@ impl Predecoder {
                         default_offset,
                         pairs,
                     } => {
-                        let default_target = *pc_to_instr
-                            .get(&(default_offset as u16))
-                            .unwrap_or(&final_instructions.len());
+                        let default_target = resolve_pc(default_offset, total_instrs);
                         let resolved_pairs: Vec<(i32, usize)> = pairs
                             .iter()
-                            .map(|(val, off)| {
-                                (
-                                    *val,
-                                    *pc_to_instr
-                                        .get(&(*off as u16))
-                                        .unwrap_or(&final_instructions.len()),
-                                )
-                            })
+                            .map(|&(val, off)| (val, resolve_pc(off, total_instrs)))
                             .collect();
                         final_instructions.push(Instruction::LookupSwitch {
                             default_target,

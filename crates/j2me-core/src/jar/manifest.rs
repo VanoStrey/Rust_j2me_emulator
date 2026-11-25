@@ -7,6 +7,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut properties = HashMap::new();
         let mut current_key: Option<String> = None;
         let mut current_val = String::new();
@@ -15,10 +16,10 @@ impl Manifest {
             if line.is_empty() {
                 continue;
             }
-            if line.starts_with(' ') || line.starts_with('\t') {
-                // Continuation line
+            if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
+                // Continuation line: strip single leading space per JAR manifest specification
                 if current_key.is_some() {
-                    current_val.push_str(line.trim_start());
+                    current_val.push_str(rest.trim_end_matches('\r'));
                 }
             } else {
                 if let Some(key) = current_key.take() {
@@ -27,7 +28,8 @@ impl Manifest {
                 }
                 if let Some((k, v)) = line.split_once(':') {
                     current_key = Some(k.trim().to_string());
-                    current_val.push_str(v.trim());
+                    let v_clean = v.strip_prefix(' ').unwrap_or(v).trim_end_matches('\r');
+                    current_val.push_str(v_clean);
                 }
             }
         }
@@ -39,7 +41,13 @@ impl Manifest {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.properties.get(key).map(|s| s.as_str())
+        if let Some(v) = self.properties.get(key) {
+            return Some(v.as_str());
+        }
+        self.properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn midlet_name(&self) -> Option<&str> {
@@ -64,7 +72,9 @@ impl Manifest {
                 parts[1].to_string(),
                 parts[2].to_string(),
             ))
-        } else if parts.len() == 1 {
+        } else if parts.len() == 2 {
+            Some((parts[0].to_string(), String::new(), parts[1].to_string()))
+        } else if parts.len() == 1 && !parts[0].is_empty() {
             Some((parts[0].to_string(), String::new(), parts[0].to_string()))
         } else {
             None

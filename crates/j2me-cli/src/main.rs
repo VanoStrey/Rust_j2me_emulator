@@ -1101,7 +1101,7 @@ fn parse_input_script(script: &str) -> std::collections::HashMap<usize, Vec<(i32
     };
     let mut map: std::collections::HashMap<usize, Vec<(i32, bool)>> =
         std::collections::HashMap::new();
-    for item in content.split(|c| c == ',' || c == '\n' || c == ';') {
+    for item in content.split([',', '\n', ';']) {
         let trimmed = item.trim();
         if trimmed.is_empty() {
             continue;
@@ -1155,12 +1155,12 @@ fn sha256_digest(data: &[u8]) -> String {
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64) * 8;
     msg.push(0x80);
-    while (msg.len() + 8) % 64 != 0 {
+    while !(msg.len() + 8).is_multiple_of(64) {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1355,8 +1355,8 @@ fn run_jar(
 
                         if frame % 30 == 0 || frame == ticks {
                             let fb = &emu.context.framebuffer;
-                            let w = emu.context.screen_width as u32;
-                            let h = emu.context.screen_height as u32;
+                            let w = emu.context.screen_width;
+                            let h = emu.context.screen_height;
 
                             // Stats
                             let non_black = fb.iter().filter(|&&p| (p & 0x00FFFFFF) != 0).count();

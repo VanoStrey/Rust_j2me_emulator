@@ -261,7 +261,7 @@ impl AnomalySentinel {
         }
 
         // Scene Diversity Sampling (Sentinel 2.0)
-        if tick % 30 == 0 && non_black_pixels > 500 {
+        if tick.is_multiple_of(30) && non_black_pixels > 500 {
             let sh = compute_scene_hash(
                 &emu.context.framebuffer,
                 emu.context.screen_width as usize,
@@ -368,7 +368,7 @@ impl AnomalySentinel {
         self.last_frame_luma = current_luma;
 
         // 6. Heap Leak Check (Monotonic heap growth unaffected by GC)
-        if tick % self.heap_check_interval == 0 {
+        if tick.is_multiple_of(self.heap_check_interval) {
             let live = emu.heap.live_objects();
             self.heap_history.push(live);
             if self.heap_history.len() > 6 {

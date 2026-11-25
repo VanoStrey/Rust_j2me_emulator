@@ -1070,15 +1070,15 @@
           lastTickTime = timestamp - ((timestamp - lastTickTime) % frameInterval);
 
           const stepStart = performance.now();
-          wasm.emu_tick(frameInterval);
+          const isDirty = wasm.emu_tick(frameInterval);
           const stepTime = performance.now() - stepStart;
           tracker.recordFrame(stepTime);
 
-          // Render Framebuffer
+          // Render Framebuffer when dirty
           const fbPtr = wasm.emu_get_framebuffer_ptr();
           const fbLen = wasm.emu_get_framebuffer_len();
 
-          if (fbPtr && fbLen) {
+          if (isDirty && fbPtr && fbLen) {
             const bufferView = new Uint8ClampedArray(memory.buffer, fbPtr, fbLen);
             let imgData;
             try {
@@ -1122,7 +1122,14 @@
       if (!audioCtx) {
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextClass) return;
-        audioCtx = new AudioContextClass({ sampleRate: 44100 });
+        try {
+          audioCtx = new AudioContextClass({ sampleRate: 44100 });
+        } catch (_) {
+          audioCtx = new AudioContextClass();
+        }
+        if (wasm && typeof wasm.emu_set_sample_rate === "function" && audioCtx && audioCtx.sampleRate) {
+          wasm.emu_set_sample_rate(audioCtx.sampleRate | 0);
+        }
 
         // 1. Hardware High-Pass DC Blocking Filter (35 Hz cutoff, Butterworth Q=0.7071)
         biquadFilter = audioCtx.createBiquadFilter();
@@ -1322,12 +1329,32 @@
       // Profile detection
       analyzeAndApplyJarProfile(bytes);
 
+      // Re-init clean VM state before loading new JAR
+      if (wasm.emu_init) {
+        if (audioBufferPtr && wasm.emu_free_buffer) {
+          wasm.emu_free_buffer(audioBufferPtr, 4096 * 4);
+          audioBufferPtr = 0;
+        }
+        const sr = (audioCtx && audioCtx.sampleRate) ? (audioCtx.sampleRate | 0) : 44100;
+        wasm.emu_init(screenW || 240, screenH || 320, sr);
+        audioBufferPtr = wasm.emu_alloc_buffer(4096 * 4);
+      }
+
       // Alloc and load into emulator
       const ptr = wasm.emu_alloc_buffer(bytes.length);
       const wasmBuf = new Uint8Array(memory.buffer, ptr, bytes.length);
       wasmBuf.set(bytes);
 
-      const ok = wasm.emu_load_jar(ptr, bytes.length);
+      let ok = 0;
+      if (nameHint && wasm.emu_load_jar_with_filename) {
+        const nameBytes = new TextEncoder().encode(nameHint);
+        const namePtr = wasm.emu_alloc_buffer(nameBytes.length);
+        new Uint8Array(memory.buffer, namePtr, nameBytes.length).set(nameBytes);
+        ok = wasm.emu_load_jar_with_filename(ptr, bytes.length, namePtr, nameBytes.length);
+        wasm.emu_free_buffer(namePtr, nameBytes.length);
+      } else {
+        ok = wasm.emu_load_jar(ptr, bytes.length);
+      }
       wasm.emu_free_buffer(ptr, bytes.length);
 
       if (ok) {
@@ -1618,9 +1645,42 @@
       "KeyH": 35, "NumpadDivide": 35
     };
 
+    // Canvas touch / pointer events -> emu_pointer_event
+    function canvasPointerCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * screenW);
+      const y = Math.floor(((e.clientY - rect.top) / Math.max(1, rect.height)) * screenH);
+      return {
+        x: Math.max(0, Math.min(screenW - 1, x)),
+        y: Math.max(0, Math.min(screenH - 1, y))
+      };
+    }
+    let isCanvasPointerDown = false;
+    canvas.addEventListener("pointerdown", (e) => {
+      if (!wasm || !wasm.emu_pointer_event) return;
+      isCanvasPointerDown = true;
+      const pt = canvasPointerCoords(e);
+      wasm.emu_pointer_event(0, pt.x, pt.y);
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!isCanvasPointerDown || !wasm || !wasm.emu_pointer_event) return;
+      const pt = canvasPointerCoords(e);
+      wasm.emu_pointer_event(2, pt.x, pt.y);
+    });
+    const releaseCanvasPointer = (e) => {
+      if (!isCanvasPointerDown || !wasm || !wasm.emu_pointer_event) return;
+      isCanvasPointerDown = false;
+      const pt = canvasPointerCoords(e);
+      wasm.emu_pointer_event(1, pt.x, pt.y);
+    };
+    canvas.addEventListener("pointerup", releaseCanvasPointer);
+    canvas.addEventListener("pointercancel", releaseCanvasPointer);
+
     window.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
       const code = KEY_MAPPINGS[e.code] || KEY_MAPPINGS[e.key];
       if (code !== undefined) {
+        e.preventDefault();
         initAudioContext();
         sendKey(code, true);
         highlightButton(code, true);
@@ -1628,8 +1688,10 @@
     });
 
     window.addEventListener("keyup", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
       const code = KEY_MAPPINGS[e.code] || KEY_MAPPINGS[e.key];
       if (code !== undefined) {
+        e.preventDefault();
         sendKey(code, false);
         highlightButton(code, false);
       }

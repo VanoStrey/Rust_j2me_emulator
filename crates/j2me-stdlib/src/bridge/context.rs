@@ -7,14 +7,14 @@ use j2me_core::jar::jar_loader::JarArchive;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GraphicsTarget {
     Display,
     Image(ObjectId),
     GameCanvas(ObjectId),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphicsContext {
     pub graphics: Graphics,
     pub target: GraphicsTarget,
@@ -42,6 +42,9 @@ pub struct VmContext {
     pub volume_controls: HashMap<ObjectId, VolumeControlState>,
     pub player_volume_controls: HashMap<ObjectId, ObjectId>,
     pub m3g_children: HashMap<ObjectId, Vec<ObjectId>>,
+    pub renderer_3d: crate::m3d::SoftwareRenderer3D,
+    pub m3g_bound_target: Option<GraphicsTarget>,
+    pub m3g_transforms: HashMap<ObjectId, crate::m3d::Mat4>,
     pub message_digests: HashMap<ObjectId, MessageDigestState>,
     pub layer_managers: HashMap<ObjectId, LayerManagerState>,
     pub rms: RmsManager,
@@ -52,6 +55,8 @@ pub struct VmContext {
     pub is_app_paused: bool,
     pub key_states: i32,
     pub latched_key_states: i32,
+    pub held_keys: std::collections::HashSet<i32>,
+    pub audio_sample_remainder: f64,
     pub suppress_key_events: bool,
     pub paint_calls_count: u64,
     pub fb_publishes_count: u64,
@@ -236,21 +241,21 @@ pub struct RuntimeObservabilityReport {
     pub guest_call_stack: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DisplayableCommands {
     pub commands: Vec<ObjectId>,
     pub listener: Option<ObjectId>,
     pub is_full_screen: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListElement {
     pub string_part: String,
     pub image_part: Option<ObjectId>,
     pub selected: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListState {
     pub title: String,
     pub list_type: i32, // 1: EXCLUSIVE, 2: MULTIPLE, 3: IMPLICIT
@@ -273,7 +278,7 @@ impl Default for ListState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TextBoxState {
     pub title: String,
     pub text: String,
@@ -282,13 +287,13 @@ pub struct TextBoxState {
     pub caret_position: i32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FormState {
     pub title: String,
     pub items: Vec<ObjectId>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StringItemState {
     pub label: Option<String>,
     pub text: Option<String>,
@@ -296,15 +301,19 @@ pub struct StringItemState {
     pub font: Option<ObjectId>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpriteState {
     pub ref_x: i32,
     pub ref_y: i32,
     pub frame_sequence: Option<Vec<i32>>,
     pub sequence_index: usize,
+    pub col_x: i32,
+    pub col_y: i32,
+    pub col_w: Option<i32>,
+    pub col_h: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TiledLayerState {
     pub columns: i32,
     pub rows: i32,
@@ -315,7 +324,7 @@ pub struct TiledLayerState {
     pub animated_tiles: Vec<i32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LayerManagerState {
     pub layers: Vec<ObjectId>,
     pub view_x: i32,
@@ -324,7 +333,7 @@ pub struct LayerManagerState {
     pub view_h: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeControlState {
     pub level: i32,
     pub muted: bool,
@@ -341,7 +350,7 @@ impl Default for VolumeControlState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessageDigestState {
     pub algorithm: String,
     pub buffer: Vec<u8>,
@@ -349,7 +358,14 @@ pub struct MessageDigestState {
 
 impl VmContext {
     pub fn new(width: u32, height: u32, sample_rate: u32) -> Self {
-        let size = (width * height) as usize;
+        let width = if width == 0 { 240 } else { width.min(2048) };
+        let height = if height == 0 { 320 } else { height.min(2048) };
+        let sample_rate = if sample_rate == 0 {
+            44100
+        } else {
+            sample_rate.clamp(8000, 192000)
+        };
+        let size = (width as usize) * (height as usize);
         let mut ctx = Self {
             screen_width: width,
             screen_height: height,
@@ -372,6 +388,9 @@ impl VmContext {
             volume_controls: HashMap::new(),
             player_volume_controls: HashMap::new(),
             m3g_children: HashMap::new(),
+            renderer_3d: crate::m3d::SoftwareRenderer3D::new(width as i32, height as i32),
+            m3g_bound_target: None,
+            m3g_transforms: HashMap::new(),
             message_digests: HashMap::new(),
             layer_managers: HashMap::new(),
             rms: RmsManager::new(),
@@ -382,6 +401,8 @@ impl VmContext {
             is_app_paused: false,
             key_states: 0,
             latched_key_states: 0,
+            held_keys: std::collections::HashSet::new(),
+            audio_sample_remainder: 0.0,
             suppress_key_events: false,
             paint_calls_count: 0,
             fb_publishes_count: 0,
@@ -628,8 +649,8 @@ impl VmContext {
         self.screen_dirty = true;
     }
 
-    pub fn set_key(&mut self, key_code: i32, pressed: bool) {
-        let bit = match key_code {
+    pub fn key_to_bit(key_code: i32) -> i32 {
+        match key_code {
             -1 | 50 | 1 => 1 << 1,           // UP (or KEY_NUM2 or Canvas.UP)
             -3 | 52 | 2 => 1 << 2,           // LEFT (or KEY_NUM4 or Canvas.LEFT)
             -4 | 54 | 5 => 1 << 5,           // RIGHT (or KEY_NUM6 or Canvas.RIGHT)
@@ -640,13 +661,27 @@ impl VmContext {
             55 | 11 => 1 << 11,              // GAME_C / KEY_NUM7 / Canvas.GAME_C
             57 | 12 => 1 << 12,              // GAME_D / KEY_NUM9 / Canvas.GAME_D
             _ => 0,
-        };
-        if bit != 0 {
-            if pressed {
+        }
+    }
+
+    pub fn set_key(&mut self, key_code: i32, pressed: bool) {
+        let bit = Self::key_to_bit(key_code);
+        if pressed {
+            self.held_keys.insert(key_code);
+            if bit != 0 {
                 self.key_states |= bit;
                 self.latched_key_states |= bit;
-            } else {
-                self.key_states &= !bit;
+            }
+        } else {
+            self.held_keys.remove(&key_code);
+            if bit != 0 {
+                let still_held = self
+                    .held_keys
+                    .iter()
+                    .any(|&k| Self::key_to_bit(k) == bit);
+                if !still_held {
+                    self.key_states &= !bit;
+                }
             }
         }
     }

@@ -77,6 +77,7 @@ pub fn calculate_viewport(
 }
 
 /// Scale and render `src` pixels into `target` preserving aspect ratio with letterboxing.
+#[allow(clippy::too_many_arguments)]
 pub fn render_letterboxed(
     src: &[u32],
     src_w: usize,
@@ -87,7 +88,20 @@ pub fn render_letterboxed(
     mode: ScaleMode,
     border_color: u32,
 ) -> ScaledViewport {
-    if target.len() < target_w * target_h {
+    let target_total = match target_w.checked_mul(target_h) {
+        Some(t) if target.len() >= t => t,
+        _ => {
+            return ScaledViewport {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            }
+        }
+    };
+    if src_w.checked_mul(src_h).is_none_or(|s| src.len() < s) {
         return ScaledViewport {
             x: 0,
             y: 0,
@@ -99,7 +113,7 @@ pub fn render_letterboxed(
     }
 
     // Fill target with border color
-    target[..target_w * target_h].fill(border_color);
+    target[..target_total].fill(border_color);
 
     let vp = calculate_viewport(src_w, src_h, target_w, target_h, mode);
     if vp.width == 0 || vp.height == 0 {

@@ -440,7 +440,7 @@ fn test_gc_graphics_retaining_target_contract() {
         "Image must still exist on heap"
     );
     assert!(
-        emu.context.images.get(&img_id).is_some(),
+        emu.context.images.contains_key(&img_id),
         "Image pixel buffer must still exist in context"
     );
 

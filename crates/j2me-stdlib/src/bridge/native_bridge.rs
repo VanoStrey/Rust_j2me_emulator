@@ -225,26 +225,27 @@ impl NativeBridge {
         let scan = scanlength.max(0) as usize;
         match format {
             DirectGraphics::TYPE_BYTE_1_GRAY => {
-                let bytes_needed_pixels = off + ((h - 1) * scan + w + 7) / 8;
-                let bytes_needed_bytes = off + (h - 1) * scan + (w + 7) / 8;
+                let bytes_needed_pixels = off + ((h - 1) * scan + w).div_ceil(8);
+                let bytes_needed_bytes = off + (h - 1) * scan + w.div_ceil(8);
                 bytes_needed_pixels <= arr_len || bytes_needed_bytes <= arr_len
             }
             DirectGraphics::TYPE_BYTE_1_GRAY_VERTICAL => {
-                let bytes_needed = off + ((h + 7) / 8 - 1) * scan + w;
+                let bytes_needed = off + (h.div_ceil(8) - 1) * scan + w;
                 bytes_needed <= arr_len
             }
             DirectGraphics::TYPE_BYTE_2_GRAY => {
-                let bytes_needed = off + ((h - 1) * scan + w + 3) / 4;
+                let bytes_needed = off + ((h - 1) * scan + w).div_ceil(4);
                 bytes_needed <= arr_len
             }
             DirectGraphics::TYPE_BYTE_4_GRAY => {
-                let bytes_needed = off + ((h - 1) * scan + w + 1) / 2;
+                let bytes_needed = off + ((h - 1) * scan + w).div_ceil(2);
                 bytes_needed <= arr_len
             }
             _ => false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         class_name: &str,
         method_name: &str,
@@ -492,7 +493,7 @@ impl NativeBridge {
                 } else {
                     None
                 };
-                if let Err(_) = scheduler.wait_monitor(tid, m, wake_ms) {
+                if scheduler.wait_monitor(tid, m, wake_ms).is_err() {
                     eprintln!("[EXC] IllegalMonitorStateException on wait! tid={:?} m={:?} owner={:?}", tid, m, scheduler.get_monitor_owner(m));
                     let exc = heap.alloc_instance("java/lang/IllegalMonitorStateException");
                     return Err(format!(
@@ -511,7 +512,7 @@ impl NativeBridge {
                     }
                 };
                 let tid = scheduler.threads[thread_idx].id;
-                if let Err(_) = scheduler.notify_monitor(tid, m) {
+                if scheduler.notify_monitor(tid, m).is_err() {
                     eprintln!("[EXC] IllegalMonitorStateException on notify! tid={:?} m={:?} owner={:?}", tid, m, scheduler.get_monitor_owner(m));
                     let exc = heap.alloc_instance("java/lang/IllegalMonitorStateException");
                     return Err(format!(
@@ -530,7 +531,7 @@ impl NativeBridge {
                     }
                 };
                 let tid = scheduler.threads[thread_idx].id;
-                if let Err(_) = scheduler.notify_all_monitor(tid, m) {
+                if scheduler.notify_all_monitor(tid, m).is_err() {
                     let exc = heap.alloc_instance("java/lang/IllegalMonitorStateException");
                     return Err(format!(
                         "EXC:java/lang/IllegalMonitorStateException:{}",
@@ -552,8 +553,8 @@ impl NativeBridge {
             }
 
             if let Some(ref jar) = context.jar {
-                let canonical_path = if raw_path.starts_with('/') {
-                    Self::normalize_jar_resource_path(&raw_path[1..])
+                let canonical_path = if let Some(stripped) = raw_path.strip_prefix('/') {
+                    Self::normalize_jar_resource_path(stripped)
                 } else {
                     let pkg_prefix = receiver
                         .and_then(|id| heap.get_field(id, "name").as_object().ok().flatten())
@@ -1228,8 +1229,8 @@ impl NativeBridge {
                 }
                 "readLong" => {
                     let mut bytes = [0u8; 8];
-                    for i in 0..8 {
-                        bytes[i] = Self::data_stream_read_u8(heap, receiver)?;
+                    for b in &mut bytes {
+                        *b = Self::data_stream_read_u8(heap, receiver)?;
                     }
                     let val = i64::from_be_bytes(bytes);
                     return Ok(Some(JavaValue::Long(val)));
@@ -1244,8 +1245,8 @@ impl NativeBridge {
                 }
                 "readDouble" => {
                     let mut bytes = [0u8; 8];
-                    for i in 0..8 {
-                        bytes[i] = Self::data_stream_read_u8(heap, receiver)?;
+                    for b in &mut bytes {
+                        *b = Self::data_stream_read_u8(heap, receiver)?;
                     }
                     let bits = u64::from_be_bytes(bytes);
                     return Ok(Some(JavaValue::Double(f64::from_bits(bits))));
@@ -1451,6 +1452,18 @@ impl NativeBridge {
                     Self::output_stream_write_bytes(heap, receiver, &b);
                     return Ok(None);
                 }
+                "writeFloat" => {
+                    let v = args[0].as_float().unwrap_or(0.0);
+                    let b: Vec<i8> = v.to_be_bytes().iter().map(|&x| x as i8).collect();
+                    Self::output_stream_write_bytes(heap, receiver, &b);
+                    return Ok(None);
+                }
+                "writeDouble" => {
+                    let v = args[0].as_double().unwrap_or(0.0);
+                    let b: Vec<i8> = v.to_be_bytes().iter().map(|&x| x as i8).collect();
+                    Self::output_stream_write_bytes(heap, receiver, &b);
+                    return Ok(None);
+                }
                 "writeBoolean" => {
                     let b = args[0].as_int().unwrap_or(0) != 0;
                     Self::output_stream_write_byte(heap, receiver, if b { 1 } else { 0 });
@@ -1458,15 +1471,49 @@ impl NativeBridge {
                 }
                 "writeUTF" => {
                     let str_id = args[0].as_object().ok().flatten();
-                    let s = str_id
-                        .and_then(|id| heap.get_string_utf8(id))
-                        .unwrap_or_default();
-                    let bytes = s.as_bytes();
-                    let len = bytes.len() as u16;
-                    let mut payload = Vec::with_capacity(bytes.len() + 2);
+                    let s = match str_id.and_then(|id| heap.get_string_utf8(id)) {
+                        Some(s) => s,
+                        None => {
+                            let exc = heap.alloc_instance("java/lang/NullPointerException");
+                            return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                        }
+                    };
+                    let mut utf_bytes: Vec<u8> = Vec::with_capacity(s.len());
+                    for ch in s.chars() {
+                        let u = ch as u32;
+                        if u == 0 {
+                            utf_bytes.push(0xC0);
+                            utf_bytes.push(0x80);
+                        } else if u <= 0x007F {
+                            utf_bytes.push(u as u8);
+                        } else if u <= 0x07FF {
+                            utf_bytes.push((0xC0 | ((u >> 6) & 0x1F)) as u8);
+                            utf_bytes.push((0x80 | (u & 0x3F)) as u8);
+                        } else if u <= 0xFFFF {
+                            utf_bytes.push((0xE0 | ((u >> 12) & 0x0F)) as u8);
+                            utf_bytes.push((0x80 | ((u >> 6) & 0x3F)) as u8);
+                            utf_bytes.push((0x80 | (u & 0x3F)) as u8);
+                        } else {
+                            // Encode astral code point as CESU-8 surrogate pair
+                            let v = u - 0x10000;
+                            let high = 0xD800 + ((v >> 10) & 0x3FF);
+                            let low = 0xDC00 + (v & 0x3FF);
+                            for surr in [high, low] {
+                                utf_bytes.push((0xE0 | ((surr >> 12) & 0x0F)) as u8);
+                                utf_bytes.push((0x80 | ((surr >> 6) & 0x3F)) as u8);
+                                utf_bytes.push((0x80 | (surr & 0x3F)) as u8);
+                            }
+                        }
+                    }
+                    if utf_bytes.len() > 65535 {
+                        let exc = heap.alloc_instance("java/io/UTFDataFormatException");
+                        return Err(format!("EXC:java/io/UTFDataFormatException:{}", exc.0));
+                    }
+                    let len = utf_bytes.len() as u16;
+                    let mut payload = Vec::with_capacity(utf_bytes.len() + 2);
                     payload.push((len >> 8) as i8);
                     payload.push(len as i8);
-                    for &b in bytes {
+                    for b in utf_bytes {
                         payload.push(b as i8);
                     }
                     Self::output_stream_write_bytes(heap, receiver, &payload);
@@ -1533,6 +1580,9 @@ impl NativeBridge {
                         if let Some(in_stream) = args.first() {
                             heap.set_field(r_id, "in", *in_stream);
                         }
+                        if let Some(enc_val) = args.get(1) {
+                            heap.set_field(r_id, "encoding", *enc_val);
+                        }
                     }
                     return Ok(None);
                 }
@@ -1543,6 +1593,12 @@ impl NativeBridge {
                         Some(sid) => sid,
                         None => return Ok(Some(JavaValue::Int(-1))),
                     };
+                    let enc = heap
+                        .get_field(r_id, "encoding")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| heap.get_string_utf8(id));
 
                     if args.is_empty() {
                         let pos = heap.get_field(stream_id, "pos").as_int().unwrap_or(0);
@@ -1550,12 +1606,73 @@ impl NativeBridge {
                         let buf_id = heap.get_field(stream_id, "buf").as_object().ok().flatten();
                         if pos < count {
                             if let Some(bid) = buf_id {
-                                if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(bid) {
-                                    if (pos as usize) < b.len() {
-                                        let ch = (b[pos as usize] as u8) as i32;
-                                        heap.set_field(stream_id, "pos", JavaValue::Int(pos + 1));
-                                        return Ok(Some(JavaValue::Int(ch)));
-                                    }
+                                let decoded_opt: Option<(i32, i32)> =
+                                    if let Some(ObjectData::Array(ArrayData::Byte(b))) =
+                                        heap.get(bid)
+                                    {
+                                        let p = pos as usize;
+                                        if p < b.len() {
+                                            let b0 = b[p] as u8;
+                                            let is_utf8 = enc
+                                                .as_deref()
+                                                .map(|e| {
+                                                    let u = e.to_ascii_uppercase();
+                                                    u == "UTF-8" || u == "UTF8"
+                                                })
+                                                .unwrap_or(true);
+                                            if is_utf8 && (b0 & 0xE0) == 0xC0 && p + 1 < b.len() {
+                                                let b1 = b[p + 1] as u8;
+                                                if (b1 & 0xC0) == 0x80 {
+                                                    let cp = (((b0 & 0x1F) as u32) << 6)
+                                                        | ((b1 & 0x3F) as u32);
+                                                    Some((cp as i32, 2))
+                                                } else {
+                                                    let s = Self::decode_string_bytes(
+                                                        &[b0],
+                                                        enc.as_deref(),
+                                                    );
+                                                    Some((
+                                                        s.chars().next().unwrap_or('?') as i32,
+                                                        1,
+                                                    ))
+                                                }
+                                            } else if is_utf8
+                                                && (b0 & 0xF0) == 0xE0
+                                                && p + 2 < b.len()
+                                            {
+                                                let b1 = b[p + 1] as u8;
+                                                let b2 = b[p + 2] as u8;
+                                                if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                                                    let cp = (((b0 & 0x0F) as u32) << 12)
+                                                        | (((b1 & 0x3F) as u32) << 6)
+                                                        | ((b2 & 0x3F) as u32);
+                                                    Some((cp as i32, 3))
+                                                } else {
+                                                    let s = Self::decode_string_bytes(
+                                                        &[b0],
+                                                        enc.as_deref(),
+                                                    );
+                                                    Some((
+                                                        s.chars().next().unwrap_or('?') as i32,
+                                                        1,
+                                                    ))
+                                                }
+                                            } else {
+                                                let s = Self::decode_string_bytes(
+                                                    &[b0],
+                                                    enc.as_deref(),
+                                                );
+                                                Some((s.chars().next().unwrap_or('?') as i32, 1))
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                if let Some((ch, adv)) = decoded_opt {
+                                    heap.set_field(stream_id, "pos", JavaValue::Int(pos + adv));
+                                    return Ok(Some(JavaValue::Int(ch)));
                                 }
                             }
                         }
@@ -1601,30 +1718,37 @@ impl NativeBridge {
                         let to_read = available.min(max_len);
 
                         if let Some(bid) = buf_id {
-                            let bytes_to_copy = if let Some(ObjectData::Array(ArrayData::Byte(b))) =
-                                heap.get(bid)
-                            {
-                                let start = pos as usize;
-                                let end = (start + to_read).min(b.len());
-                                b[start..end]
-                                    .iter()
-                                    .map(|&x| x as u8 as u16)
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            };
+                            let (chars_to_copy, bytes_consumed) =
+                                if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(bid)
+                                {
+                                    let start = pos as usize;
+                                    let end = (start + to_read).min(b.len());
+                                    let raw: Vec<u8> =
+                                        b[start..end].iter().map(|&x| x as u8).collect();
+                                    let decoded =
+                                        Self::decode_string_bytes(&raw, enc.as_deref());
+                                    let utf16: Vec<u16> =
+                                        decoded.encode_utf16().take(max_len).collect();
+                                    (utf16, raw.len())
+                                } else {
+                                    (Vec::new(), 0)
+                                };
 
-                            let read_len = bytes_to_copy.len();
+                            let read_len = chars_to_copy.len();
                             if let Some(ObjectData::Array(ArrayData::Char(chars))) =
                                 heap.get_mut(cbuf_id)
                             {
-                                for (i, &ch) in bytes_to_copy.iter().enumerate() {
+                                for (i, &ch) in chars_to_copy.iter().enumerate() {
                                     if off + i < chars.len() {
                                         chars[off + i] = ch;
                                     }
                                 }
                             }
-                            heap.set_field(stream_id, "pos", JavaValue::Int(pos + read_len as i32));
+                            heap.set_field(
+                                stream_id,
+                                "pos",
+                                JavaValue::Int(pos + bytes_consumed as i32),
+                            );
                             return Ok(Some(JavaValue::Int(if read_len == 0 {
                                 -1
                             } else {
@@ -1824,7 +1948,7 @@ impl NativeBridge {
                     let s = receiver
                         .and_then(|r| heap.get_string_utf8(r))
                         .unwrap_or_default();
-                    let src_begin = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let src_begin = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let src_end = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let dst_obj = args.get(2).and_then(|v| v.as_object().ok()).flatten();
                     let dst_begin = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
@@ -2263,12 +2387,8 @@ impl NativeBridge {
                         if c1 == c2 {
                             continue;
                         }
-                        if ignore_case {
-                            if c1.to_ascii_uppercase() == c2.to_ascii_uppercase()
-                                || c1.to_ascii_lowercase() == c2.to_ascii_lowercase()
-                            {
-                                continue;
-                            }
+                        if ignore_case && c1.eq_ignore_ascii_case(&c2) {
+                            continue;
                         }
                         return Ok(Some(JavaValue::Int(0)));
                     }
@@ -2276,7 +2396,7 @@ impl NativeBridge {
                 }
                 "replace" => {
                     let r_id = receiver.unwrap_or(ObjectId(0));
-                    let old_c = args.get(0).and_then(|a| a.as_int().ok()).unwrap_or(0) as u16;
+                    let old_c = args.first().and_then(|a| a.as_int().ok()).unwrap_or(0) as u16;
                     let new_c = args.get(1).and_then(|a| a.as_int().ok()).unwrap_or(0) as u16;
                     let s = heap.get_string_utf8(r_id).unwrap_or_default();
                     if let (Some(old_char), Some(new_char)) =
@@ -2494,7 +2614,7 @@ impl NativeBridge {
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
                     let start = args
-                        .get(0)
+                        .first()
                         .and_then(|v| v.as_int().ok())
                         .unwrap_or(0)
                         .max(0) as usize;
@@ -2529,7 +2649,7 @@ impl NativeBridge {
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
                     let idx = args
-                        .get(0)
+                        .first()
                         .and_then(|v| v.as_int().ok())
                         .unwrap_or(0)
                         .max(0) as usize;
@@ -2552,7 +2672,7 @@ impl NativeBridge {
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
                     let offset = args
-                        .get(0)
+                        .first()
                         .and_then(|v| v.as_int().ok())
                         .unwrap_or(0)
                         .max(0) as usize;
@@ -2645,7 +2765,7 @@ impl NativeBridge {
                         .flatten()
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
-                    let idx_raw = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let idx_raw = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let ch_code = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0) as u32;
                     let mut chars: Vec<char> = cur_s.chars().collect();
                     if idx_raw < 0 || (idx_raw as usize) >= chars.len() {
@@ -2926,6 +3046,335 @@ impl NativeBridge {
             }
         }
 
+        if cls == "java/lang/Float" {
+            match method_name {
+                "<init>" => {
+                    if let Some(r_id) = receiver {
+                        let v = match args.first() {
+                            Some(JavaValue::Float(f)) => *f,
+                            Some(JavaValue::Double(d)) => *d as f32,
+                            Some(JavaValue::Object(Some(sid))) => heap
+                                .get_string_utf8(*sid)
+                                .and_then(|s| s.trim().parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        heap.set_field(r_id, "value", JavaValue::Float(v));
+                    }
+                    return Ok(None);
+                }
+                "floatValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Float(v)));
+                }
+                "doubleValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Double(v as f64)));
+                }
+                "intValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32)));
+                }
+                "longValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Long(v as i64)));
+                }
+                "byteValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32 as i8 as i32)));
+                }
+                "shortValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32 as i16 as i32)));
+                }
+                "parseFloat" => {
+                    let sid = match args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        Some(id) => id,
+                        None => {
+                            let exc = heap.alloc_instance("java/lang/NullPointerException");
+                            return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                        }
+                    };
+                    let s = heap.get_string_utf8(sid).unwrap_or_default();
+                    let trimmed = s.trim().trim_end_matches(['f', 'F', 'd', 'D']);
+                    match trimmed.parse::<f32>() {
+                        Ok(f) => return Ok(Some(JavaValue::Float(f))),
+                        Err(_) => {
+                            let exc = heap.alloc_instance("java/lang/NumberFormatException");
+                            return Err(format!(
+                                "EXC:java/lang/NumberFormatException:{}",
+                                exc.0
+                            ));
+                        }
+                    }
+                }
+                "valueOf" => {
+                    let f = match args.first() {
+                        Some(JavaValue::Float(f)) => *f,
+                        Some(JavaValue::Object(Some(sid))) => {
+                            let s = heap.get_string_utf8(*sid).unwrap_or_default();
+                            let trimmed = s.trim().trim_end_matches(['f', 'F', 'd', 'D']);
+                            match trimmed.parse::<f32>() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    let exc =
+                                        heap.alloc_instance("java/lang/NumberFormatException");
+                                    return Err(format!(
+                                        "EXC:java/lang/NumberFormatException:{}",
+                                        exc.0
+                                    ));
+                                }
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let obj = heap.alloc_instance("java/lang/Float");
+                    heap.set_field(obj, "value", JavaValue::Float(f));
+                    return Ok(Some(JavaValue::Object(Some(obj))));
+                }
+                "toString" => {
+                    let f = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_float().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0)
+                    };
+                    let s = if f.fract() == 0.0 && f.is_finite() {
+                        format!("{:.1}", f)
+                    } else {
+                        f.to_string()
+                    };
+                    let sid = heap.alloc_string(&s);
+                    return Ok(Some(JavaValue::Object(Some(sid))));
+                }
+                "floatToIntBits" => {
+                    let f = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let bits = if f.is_nan() {
+                        0x7fc00000u32 as i32
+                    } else {
+                        f.to_bits() as i32
+                    };
+                    return Ok(Some(JavaValue::Int(bits)));
+                }
+                "intBitsToFloat" => {
+                    let bits = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as u32;
+                    return Ok(Some(JavaValue::Float(f32::from_bits(bits))));
+                }
+                "isNaN" => {
+                    let f = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_float().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0)
+                    };
+                    return Ok(Some(JavaValue::Int(if f.is_nan() { 1 } else { 0 })));
+                }
+                "isInfinite" => {
+                    let f = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_float().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0)
+                    };
+                    return Ok(Some(JavaValue::Int(if f.is_infinite() { 1 } else { 0 })));
+                }
+                "hashCode" => {
+                    let f = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(f.to_bits() as i32)));
+                }
+                "equals" => {
+                    let f1 = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_float().ok())
+                        .unwrap_or(0.0);
+                    let eq = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|oid| heap.get_field(oid, "value").as_float().ok())
+                        .map(|f2| (f1.is_nan() && f2.is_nan()) || f1.to_bits() == f2.to_bits())
+                        .unwrap_or(false);
+                    return Ok(Some(JavaValue::Int(if eq { 1 } else { 0 })));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "java/lang/Double" {
+            match method_name {
+                "<init>" => {
+                    if let Some(r_id) = receiver {
+                        let v = match args.first() {
+                            Some(JavaValue::Double(d)) => *d,
+                            Some(JavaValue::Float(f)) => *f as f64,
+                            Some(JavaValue::Object(Some(sid))) => heap
+                                .get_string_utf8(*sid)
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                                .unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        heap.set_field(r_id, "value", JavaValue::Double(v));
+                    }
+                    return Ok(None);
+                }
+                "doubleValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Double(v)));
+                }
+                "floatValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Float(v as f32)));
+                }
+                "intValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32)));
+                }
+                "longValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Long(v as i64)));
+                }
+                "byteValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32 as i8 as i32)));
+                }
+                "shortValue" => {
+                    let v = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    return Ok(Some(JavaValue::Int(v as i32 as i16 as i32)));
+                }
+                "parseDouble" => {
+                    let sid = match args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        Some(id) => id,
+                        None => {
+                            let exc = heap.alloc_instance("java/lang/NullPointerException");
+                            return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                        }
+                    };
+                    let s = heap.get_string_utf8(sid).unwrap_or_default();
+                    let trimmed = s.trim().trim_end_matches(['f', 'F', 'd', 'D']);
+                    match trimmed.parse::<f64>() {
+                        Ok(d) => return Ok(Some(JavaValue::Double(d))),
+                        Err(_) => {
+                            let exc = heap.alloc_instance("java/lang/NumberFormatException");
+                            return Err(format!(
+                                "EXC:java/lang/NumberFormatException:{}",
+                                exc.0
+                            ));
+                        }
+                    }
+                }
+                "valueOf" => {
+                    let d = match args.first() {
+                        Some(JavaValue::Double(d)) => *d,
+                        Some(JavaValue::Object(Some(sid))) => {
+                            let s = heap.get_string_utf8(*sid).unwrap_or_default();
+                            let trimmed = s.trim().trim_end_matches(['f', 'F', 'd', 'D']);
+                            match trimmed.parse::<f64>() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    let exc =
+                                        heap.alloc_instance("java/lang/NumberFormatException");
+                                    return Err(format!(
+                                        "EXC:java/lang/NumberFormatException:{}",
+                                        exc.0
+                                    ));
+                                }
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let obj = heap.alloc_instance("java/lang/Double");
+                    heap.set_field(obj, "value", JavaValue::Double(d));
+                    return Ok(Some(JavaValue::Object(Some(obj))));
+                }
+                "toString" => {
+                    let d = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_double().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_double().ok()).unwrap_or(0.0)
+                    };
+                    let s = if d.fract() == 0.0 && d.is_finite() {
+                        format!("{:.1}", d)
+                    } else {
+                        d.to_string()
+                    };
+                    let sid = heap.alloc_string(&s);
+                    return Ok(Some(JavaValue::Object(Some(sid))));
+                }
+                "doubleToLongBits" => {
+                    let d = args.first().and_then(|v| v.as_double().ok()).unwrap_or(0.0);
+                    let bits = if d.is_nan() {
+                        0x7ff8000000000000u64 as i64
+                    } else {
+                        d.to_bits() as i64
+                    };
+                    return Ok(Some(JavaValue::Long(bits)));
+                }
+                "longBitsToDouble" => {
+                    let bits = args.first().and_then(|v| v.as_long().ok()).unwrap_or(0) as u64;
+                    return Ok(Some(JavaValue::Double(f64::from_bits(bits))));
+                }
+                "isNaN" => {
+                    let d = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_double().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_double().ok()).unwrap_or(0.0)
+                    };
+                    return Ok(Some(JavaValue::Int(if d.is_nan() { 1 } else { 0 })));
+                }
+                "isInfinite" => {
+                    let d = if let Some(r_id) = receiver {
+                        heap.get_field(r_id, "value").as_double().unwrap_or(0.0)
+                    } else {
+                        args.first().and_then(|v| v.as_double().ok()).unwrap_or(0.0)
+                    };
+                    return Ok(Some(JavaValue::Int(if d.is_infinite() { 1 } else { 0 })));
+                }
+                "hashCode" => {
+                    let d = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    let bits = d.to_bits();
+                    return Ok(Some(JavaValue::Int((bits ^ (bits >> 32)) as i32)));
+                }
+                "equals" => {
+                    let d1 = receiver
+                        .and_then(|id| heap.get_field(id, "value").as_double().ok())
+                        .unwrap_or(0.0);
+                    let eq = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|oid| heap.get_field(oid, "value").as_double().ok())
+                        .map(|d2| (d1.is_nan() && d2.is_nan()) || d1.to_bits() == d2.to_bits())
+                        .unwrap_or(false);
+                    return Ok(Some(JavaValue::Int(if eq { 1 } else { 0 })));
+                }
+                _ => {}
+            }
+        }
+
         // 12b. java/util/Calendar
         if cls == "java/util/Calendar" || class_loader.is_instance_of(&cls, "java/util/Calendar") {
             match method_name {
@@ -2977,36 +3426,29 @@ impl NativeBridge {
             let r_id = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => {
-                    let time = if let Some(first) = args.first() {
-                        first.as_long().unwrap_or_else(|_| {
-                            if scheduler.current_time_ms > 0 {
-                                scheduler.current_time_ms as i64
-                            } else {
-                                1792940000000i64
-                            }
-                        })
+                    let default_now = if scheduler.current_time_ms > 0 {
+                        scheduler.current_time_ms as i64
                     } else {
-                        if scheduler.current_time_ms > 0 {
-                            scheduler.current_time_ms as i64
-                        } else {
-                            1792940000000i64
-                        }
+                        1792940000000i64
                     };
+                    let time = args
+                        .first()
+                        .and_then(|first| first.as_long().ok())
+                        .unwrap_or(default_now);
                     heap.set_field(r_id, "fastTime", JavaValue::Long(time));
                     context.dates.insert(r_id, time);
                     return Ok(None);
                 }
                 "getTime" => {
+                    let default_now = if scheduler.current_time_ms > 0 {
+                        scheduler.current_time_ms as i64
+                    } else {
+                        1792940000000i64
+                    };
                     let time = context.dates.get(&r_id).copied().unwrap_or_else(|| {
                         heap.get_field(r_id, "fastTime")
                             .as_long()
-                            .unwrap_or_else(|_| {
-                                if scheduler.current_time_ms > 0 {
-                                    scheduler.current_time_ms as i64
-                                } else {
-                                    1792940000000i64
-                                }
-                            })
+                            .unwrap_or(default_now)
                     });
                     return Ok(Some(JavaValue::Long(time)));
                 }
@@ -3366,8 +3808,8 @@ impl NativeBridge {
                         .flatten();
                     if let Some(eid) = ed_id {
                         if let Some(ObjectData::Array(ArrayData::Reference(v))) = heap.get(eid) {
-                            for i in start_from..v.len() {
-                                if Self::java_objects_equal(heap, v[i], elem) {
+                            for (i, &item) in v.iter().enumerate().skip(start_from) {
+                                if Self::java_objects_equal(heap, item, elem) {
                                     return Ok(Some(JavaValue::Int(i as i32)));
                                 }
                             }
@@ -4059,6 +4501,33 @@ impl NativeBridge {
                 }
                 "setCurrent" => {
                     let dispable = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    if args.len() >= 2 {
+                        let next_disp = args.get(1).and_then(|v| v.as_object().ok()).flatten();
+                        if let Some(alert_id) = dispable {
+                            heap.set_field(alert_id, "__next_displayable", JavaValue::Object(next_disp));
+                        }
+                    } else if let Some(alert_id) = dispable {
+                        let is_alert = heap
+                            .get(alert_id)
+                            .and_then(|o| match o {
+                                ObjectData::Instance(i) => Some(
+                                    i.class_name == "javax/microedition/lcdui/Alert"
+                                        || class_loader.is_instance_of(
+                                            &i.class_name,
+                                            "javax/microedition/lcdui/Alert",
+                                        ),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        if is_alert {
+                            heap.set_field(
+                                alert_id,
+                                "__next_displayable",
+                                JavaValue::Object(context.current_displayable),
+                            );
+                        }
+                    }
                     let prev_dispable = context.current_displayable;
                     let was_paused = context.is_app_paused;
                     context.is_app_paused = false;
@@ -4494,29 +4963,110 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Object(Some(s_id))));
                 }
                 "hasRepeatEvents" => return Ok(Some(JavaValue::Int(1))),
-                "hasPointerEvents" => return Ok(Some(JavaValue::Int(0))),
-                "hasPointerMotionEvents" => return Ok(Some(JavaValue::Int(0))),
+                "hasPointerEvents" => return Ok(Some(JavaValue::Int(1))),
+                "hasPointerMotionEvents" => return Ok(Some(JavaValue::Int(1))),
                 "keyPressed" | "keyReleased" | "keyRepeated" | "pointerPressed"
                 | "pointerReleased" | "pointerDragged" | "showNotify" | "hideNotify"
-                | "sizeChanged" | "setTitle" => return Ok(None),
+                | "sizeChanged" => return Ok(None),
+                "setTitle" => {
+                    if let Some(this_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if !context.forms.contains_key(&this_id)
+                            && !context.lists.contains_key(&this_id)
+                            && !context.text_boxes.contains_key(&this_id)
+                        {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                }
                 _ => {}
             }
         }
 
-        if cls == "javax/microedition/lcdui/Alert" {
+        if cls == "javax/microedition/lcdui/Alert"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Alert")
+        {
+            let r_id = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => {
-                    if let Some(r_id) = receiver {
-                        if let Some(arg) = args.first() {
-                            heap.set_field(r_id, "title", *arg);
-                        }
+                    if let Some(arg) = args.first() {
+                        heap.set_field(r_id, "title", *arg);
+                    }
+                    if let Some(str_arg) = args.get(1) {
+                        heap.set_field(r_id, "text", *str_arg);
+                    }
+                    if let Some(img_arg) = args.get(2) {
+                        heap.set_field(r_id, "image", *img_arg);
+                    }
+                    if let Some(type_arg) = args.get(3) {
+                        heap.set_field(r_id, "type", *type_arg);
+                    }
+                    heap.set_field(r_id, "timeout", JavaValue::Int(2000));
+                    return Ok(None);
+                }
+                "setString" => {
+                    if let Some(str_arg) = args.first() {
+                        heap.set_field(r_id, "text", *str_arg);
+                        context.screen_dirty = true;
                     }
                     return Ok(None);
                 }
-                "setType" | "setTimeout" | "setString" | "setImage" | "setIndicator" => return Ok(None),
                 "getString" => {
-                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let t = heap.get_field(r_id, "text");
+                    if matches!(t, JavaValue::Object(Some(_))) {
+                        return Ok(Some(t));
+                    }
                     return Ok(Some(heap.get_field(r_id, "title")));
+                }
+                "setTitle" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(r_id, "title", *arg);
+                        context.screen_dirty = true;
+                    }
+                    return Ok(None);
+                }
+                "getTitle" => {
+                    return Ok(Some(heap.get_field(r_id, "title")));
+                }
+                "setTimeout" => {
+                    let t = args.first().and_then(|v| v.as_int().ok()).unwrap_or(2000);
+                    heap.set_field(r_id, "timeout", JavaValue::Int(t));
+                    return Ok(None);
+                }
+                "getTimeout" => {
+                    let t = heap.get_field(r_id, "timeout").as_int().unwrap_or(2000);
+                    return Ok(Some(JavaValue::Int(t)));
+                }
+                "getDefaultTimeout" => {
+                    return Ok(Some(JavaValue::Int(2000)));
+                }
+                "setImage" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(r_id, "image", *arg);
+                    }
+                    return Ok(None);
+                }
+                "getImage" => {
+                    return Ok(Some(heap.get_field(r_id, "image")));
+                }
+                "setIndicator" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(r_id, "indicator", *arg);
+                    }
+                    return Ok(None);
+                }
+                "getIndicator" => {
+                    return Ok(Some(heap.get_field(r_id, "indicator")));
+                }
+                "setType" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(r_id, "type", *arg);
+                    }
+                    return Ok(None);
+                }
+                "getType" => {
+                    return Ok(Some(heap.get_field(r_id, "type")));
                 }
                 _ => return Ok(None),
             }
@@ -4564,7 +5114,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if let Some(r_id) = receiver {
-                        let label = args.get(0).copied().unwrap_or(JavaValue::Object(None));
+                        let label = args.first().copied().unwrap_or(JavaValue::Object(None));
                         let interactive = args.get(1).copied().unwrap_or(JavaValue::Int(0));
                         let max_val = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(100);
                         let init_val = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
@@ -4846,7 +5396,9 @@ impl NativeBridge {
         }
 
         if cls == "javax/microedition/lcdui/List"
+            || cls == "javax/microedition/lcdui/ChoiceGroup"
             || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/List")
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/ChoiceGroup")
         {
             let list_id = receiver.unwrap_or(ObjectId(0));
             match method_name {
@@ -5049,12 +5601,12 @@ impl NativeBridge {
                     let list = context.lists.entry(list_id).or_default();
                     return Ok(Some(JavaValue::Int(list.fit_policy)));
                 }
-                "getTitle" => {
+                "getTitle" | "getLabel" => {
                     let list = context.lists.entry(list_id).or_default();
                     let s_id = heap.alloc_string(&list.title);
                     return Ok(Some(JavaValue::Object(Some(s_id))));
                 }
-                "setTitle" => {
+                "setTitle" | "setLabel" => {
                     let s_opt = args
                         .first()
                         .and_then(|v| v.as_object().ok())
@@ -5062,6 +5614,58 @@ impl NativeBridge {
                         .and_then(|sid| heap.get_string_utf8(sid));
                     let list = context.lists.entry(list_id).or_default();
                     list.title = s_opt.unwrap_or_default();
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/lcdui/ImageItem"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/ImageItem")
+        {
+            let item_id = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    let label = args.first().copied().unwrap_or(JavaValue::NULL);
+                    let img = args.get(1).copied().unwrap_or(JavaValue::NULL);
+                    let layout = args.get(2).copied().unwrap_or(JavaValue::Int(0));
+                    let alt_text = args.get(3).copied().unwrap_or(JavaValue::NULL);
+                    heap.set_field(item_id, "label", label);
+                    heap.set_field(item_id, "image", img);
+                    heap.set_field(item_id, "layout", layout);
+                    heap.set_field(item_id, "altText", alt_text);
+                    return Ok(None);
+                }
+                "getImage" => return Ok(Some(heap.get_field(item_id, "image"))),
+                "setImage" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(item_id, "image", *arg);
+                        context.screen_dirty = true;
+                    }
+                    return Ok(None);
+                }
+                "getAltText" => return Ok(Some(heap.get_field(item_id, "altText"))),
+                "setAltText" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(item_id, "altText", *arg);
+                    }
+                    return Ok(None);
+                }
+                "getLayout" => {
+                    let l = heap.get_field(item_id, "layout").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(l)));
+                }
+                "setLayout" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(item_id, "layout", *arg);
+                    }
+                    return Ok(None);
+                }
+                "getLabel" => return Ok(Some(heap.get_field(item_id, "label"))),
+                "setLabel" => {
+                    if let Some(arg) = args.first() {
+                        heap.set_field(item_id, "label", *arg);
+                    }
                     return Ok(None);
                 }
                 _ => return Ok(None),
@@ -5301,63 +5905,121 @@ impl NativeBridge {
                         }
                     } else if args.len() == 6 {
                         // createImage(Image image, int x, int y, int width, int height, int transform)
-                        let src_id = args[0].as_object().ok().flatten();
+                        let src_id = match args[0].as_object().ok().flatten() {
+                            Some(id) => id,
+                            None => {
+                                let exc = heap.alloc_instance("java/lang/NullPointerException");
+                                return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                            }
+                        };
                         let sx = args[1].as_int().unwrap_or(0);
                         let sy = args[2].as_int().unwrap_or(0);
-                        let sw = args[3].as_int().unwrap_or(1).max(1);
-                        let sh = args[4].as_int().unwrap_or(1).max(1);
-                        let _transform = args[5].as_int().unwrap_or(0);
-                        if let Some(sid) = src_id {
-                            if let Some(src) = context.images.get(&sid) {
-                                let mut sub_pixels = vec![0u32; (sw * sh) as usize];
-                                for row in 0..sh {
-                                    for col in 0..sw {
-                                        let px = sx + col;
-                                        let py = sy + row;
-                                        if px >= 0 && px < src.width && py >= 0 && py < src.height {
-                                            sub_pixels[(row * sw + col) as usize] =
-                                                src.pixels[(py * src.width + px) as usize];
-                                        }
-                                    }
-                                }
-                                let img = Image::new_immutable(sw, sh, sub_pixels);
+                        let sw = args[3].as_int().unwrap_or(1);
+                        let sh = args[4].as_int().unwrap_or(1);
+                        let transform = args[5].as_int().unwrap_or(0);
+                        if sw <= 0 || sh <= 0 || !(0..=7).contains(&transform) {
+                            let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                            return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
+                        }
+                        if let Some(src) = context.images.get(&src_id) {
+                            if sx < 0 || sy < 0 || sx + sw > src.width || sy + sh > src.height {
+                                let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                                return Err(format!(
+                                    "EXC:java/lang/IllegalArgumentException:{}",
+                                    exc.0
+                                ));
+                            }
+                            if sx == 0
+                                && sy == 0
+                                && sw == src.width
+                                && sh == src.height
+                                && transform == 0
+                                && !src.is_mutable
+                            {
+                                return Ok(Some(JavaValue::Object(Some(src_id))));
+                            }
+                            if let Ok(img) = src.create_region(sx, sy, sw, sh, transform) {
                                 let img_id = heap.alloc_instance("javax/microedition/lcdui/Image");
                                 context.images.insert(img_id, img);
                                 return Ok(Some(JavaValue::Object(Some(img_id))));
                             }
+                            let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                            return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
                         }
                     } else if args.len() == 1 {
-                        // createImage(String name) or createImage(InputStream stream)
-                        if let Ok(Some(arg_id)) = args[0].as_object() {
-                            // Check if String
-                            if let Some(path) = heap.get_string_utf8(arg_id) {
-                                if let Some(ref jar) = context.jar {
-                                    if let Some(bytes) = jar.get_entry(&path) {
-                                        if let Ok(img) = Image::from_bytes(bytes) {
-                                            let img_id = heap
-                                                .alloc_instance("javax/microedition/lcdui/Image");
-                                            context.images.insert(img_id, img);
-                                            return Ok(Some(JavaValue::Object(Some(img_id))));
-                                        }
+                        // createImage(String name) or createImage(InputStream stream) or createImage(Image source)
+                        let arg_id = match args[0].as_object().ok().flatten() {
+                            Some(id) => id,
+                            None => {
+                                let exc = heap.alloc_instance("java/lang/NullPointerException");
+                                return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                            }
+                        };
+                        if let Some(path) = heap.get_string_utf8(arg_id) {
+                            if let Some(ref jar) = context.jar {
+                                if let Some(bytes) = jar.get_entry(&path) {
+                                    if let Ok(img) = Image::from_bytes(bytes) {
+                                        let img_id =
+                                            heap.alloc_instance("javax/microedition/lcdui/Image");
+                                        context.images.insert(img_id, img);
+                                        return Ok(Some(JavaValue::Object(Some(img_id))));
                                     }
                                 }
-                                let exc = heap.alloc_instance("java/io/IOException");
-                                return Err(format!("EXC:java/io/IOException:{}", exc.0));
-                            } else {
-                                // InputStream: read all bytes
-                                let buf_id =
-                                    heap.get_field(arg_id, "buf").as_object().ok().flatten();
-                                if let Some(bid) = buf_id {
+                            }
+                            let exc = heap.alloc_instance("java/io/IOException");
+                            return Err(format!("EXC:java/io/IOException:{}", exc.0));
+                        } else if let Some(src_img) = context.images.get(&arg_id).cloned() {
+                            if !src_img.is_mutable {
+                                return Ok(Some(JavaValue::Object(Some(arg_id))));
+                            }
+                            let mut copy_img = src_img;
+                            copy_img.is_mutable = false;
+                            let img_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+                            context.images.insert(img_id, copy_img);
+                            return Ok(Some(JavaValue::Object(Some(img_id))));
+                        } else {
+                            // InputStream (or DataInputStream wrapping an inner InputStream): read remaining bytes
+                            let stream_id = heap
+                                .get_field(arg_id, "in")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                                .unwrap_or(arg_id);
+                            let buf_id = heap
+                                .get_field(stream_id, "buf")
+                                .as_object()
+                                .ok()
+                                .flatten();
+                            let pos = heap
+                                .get_field(stream_id, "pos")
+                                .as_int()
+                                .unwrap_or(0)
+                                .max(0) as usize;
+                            let count_opt = heap.get_field(stream_id, "count").as_int().ok();
+                            if let Some(bid) = buf_id {
+                                let raw_opt: Option<Vec<u8>> =
                                     if let Some(ObjectData::Array(ArrayData::Byte(b))) =
                                         heap.get(bid)
                                     {
-                                        let raw: Vec<u8> = b.iter().map(|&x| x as u8).collect();
-                                        if let Ok(img) = Image::from_bytes(&raw) {
-                                            let img_id = heap
-                                                .alloc_instance("javax/microedition/lcdui/Image");
-                                            context.images.insert(img_id, img);
-                                            return Ok(Some(JavaValue::Object(Some(img_id))));
-                                        }
+                                        let end = count_opt
+                                            .map(|c| (c.max(0) as usize).min(b.len()))
+                                            .unwrap_or(b.len());
+                                        let start = pos.min(end);
+                                        Some(b[start..end].iter().map(|&x| x as u8).collect())
+                                    } else {
+                                        None
+                                    };
+                                if let Some(raw) = raw_opt {
+                                    heap.set_field(
+                                        stream_id,
+                                        "pos",
+                                        JavaValue::Int((pos + raw.len()) as i32),
+                                    );
+                                    if let Ok(img) = Image::from_bytes(&raw) {
+                                        let img_id =
+                                            heap.alloc_instance("javax/microedition/lcdui/Image");
+                                        context.images.insert(img_id, img);
+                                        return Ok(Some(JavaValue::Object(Some(img_id))));
                                     }
                                 }
                             }
@@ -5463,7 +6125,7 @@ impl NativeBridge {
 
             match method_name {
                 "getFont" => {
-                    let face = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let face = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let style = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let size = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let font_id = heap.alloc_instance("javax/microedition/lcdui/Font");
@@ -5533,7 +6195,8 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Int(0)));
                 }
                 "charWidth" => {
-                    let c = args.first().and_then(|v| v.as_int().ok()).unwrap_or(32) as u8 as char;
+                    let code = args.first().and_then(|v| v.as_int().ok()).unwrap_or(32) as u32 & 0xFFFF;
+                    let c = char::from_u32(code).unwrap_or('?');
                     let font = get_font_spec(receiver, heap);
                     return Ok(Some(JavaValue::Int(font.char_width(c))));
                 }
@@ -5577,16 +6240,47 @@ impl NativeBridge {
             }
         }
 
-        // 21b. javax/microedition/lcdui/game/Sprite & Layer
-        let is_sprite_or_layer = cls == "javax/microedition/lcdui/game/Sprite"
-            || cls == "javax/microedition/lcdui/game/Layer"
-            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/Sprite")
-            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/Layer");
+        // 21b. javax/microedition/lcdui/game/Sprite & Layer (excluding TiledLayer, which is handled in 21d)
+        let is_tiled_layer = cls == "javax/microedition/lcdui/game/TiledLayer"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/TiledLayer");
+        let is_sprite_or_layer = !is_tiled_layer
+            && (cls == "javax/microedition/lcdui/game/Sprite"
+                || cls == "javax/microedition/lcdui/game/Layer"
+                || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/Sprite")
+                || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/Layer"));
         if is_sprite_or_layer {
             match method_name {
                 "<init>" => {
                     if let Some(r) = receiver {
-                        let img_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                        let first_obj = args.first().and_then(|v| v.as_object().ok()).flatten();
+                        if descriptor == "(Ljavax/microedition/lcdui/game/Sprite;)V" {
+                            if let Some(src_spr) = first_obj {
+                                let img_id = heap.get_field(src_spr, "image").as_object().ok().flatten();
+                                let fw = heap.get_field(src_spr, "frameWidth").as_int().unwrap_or(16).max(1);
+                                let fh = heap.get_field(src_spr, "frameHeight").as_int().unwrap_or(16).max(1);
+                                let x = heap.get_field(src_spr, "x").as_int().unwrap_or(0);
+                                let y = heap.get_field(src_spr, "y").as_int().unwrap_or(0);
+                                let vis = heap.get_field(src_spr, "visible").as_int().unwrap_or(1);
+                                let frm = heap.get_field(src_spr, "frame").as_int().unwrap_or(0);
+                                let trn = heap.get_field(src_spr, "transform").as_int().unwrap_or(0);
+                                heap.set_field(r, "image", JavaValue::Object(img_id));
+                                heap.set_field(r, "frameWidth", JavaValue::Int(fw));
+                                heap.set_field(r, "frameHeight", JavaValue::Int(fh));
+                                heap.set_field(r, "x", JavaValue::Int(x));
+                                heap.set_field(r, "y", JavaValue::Int(y));
+                                heap.set_field(r, "visible", JavaValue::Int(vis));
+                                heap.set_field(r, "frame", JavaValue::Int(frm));
+                                heap.set_field(r, "transform", JavaValue::Int(trn));
+                                if let Some(st) = context.sprites.get(&src_spr).cloned() {
+                                    context.sprites.insert(r, st);
+                                }
+                            } else {
+                                let exc = heap.alloc_instance("java/lang/NullPointerException");
+                                return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                            }
+                            return Ok(None);
+                        }
+                        let img_id = first_obj;
                         let (w, h) = if let Some(id) = img_id {
                             context
                                 .images
@@ -5619,16 +6313,32 @@ impl NativeBridge {
                 }
                 "getWidth" => {
                     let w = receiver
-                        .and_then(|r| heap.get_field(r, "frameWidth").as_int().ok())
-                        .unwrap_or(16)
-                        .max(1);
+                        .map(|r| {
+                            let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
+                            let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
+                            let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
+                            if matches!(transform, 4..=7) {
+                                fh
+                            } else {
+                                fw
+                            }
+                        })
+                        .unwrap_or(16);
                     return Ok(Some(JavaValue::Int(w)));
                 }
                 "getHeight" => {
                     let h = receiver
-                        .and_then(|r| heap.get_field(r, "frameHeight").as_int().ok())
-                        .unwrap_or(16)
-                        .max(1);
+                        .map(|r| {
+                            let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
+                            let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
+                            let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
+                            if matches!(transform, 4..=7) {
+                                fw
+                            } else {
+                                fh
+                            }
+                        })
+                        .unwrap_or(16);
                     return Ok(Some(JavaValue::Int(h)));
                 }
                 "getX" => {
@@ -5778,7 +6488,7 @@ impl NativeBridge {
                         let img = img_id.and_then(|id| context.images.get(&id));
                         let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                         let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
-                        img.map(|im| ((im.width / fw) * (im.height / fh)) as i32)
+                        img.map(|im| (im.width / fw) * (im.height / fh))
                             .unwrap_or(1)
                             .max(1)
                     };
@@ -5825,7 +6535,7 @@ impl NativeBridge {
                             let img = img_id.and_then(|id| context.images.get(&id));
                             let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                             let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
-                            img.map(|im| ((im.width / fw) * (im.height / fh)) as i32)
+                            img.map(|im| (im.width / fw) * (im.height / fh))
                                 .unwrap_or(1)
                                 .max(1)
                         };
@@ -5843,7 +6553,7 @@ impl NativeBridge {
                             let img = img_id.and_then(|id| context.images.get(&id));
                             let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                             let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
-                            img.map(|im| ((im.width / fw) * (im.height / fh)) as i32)
+                            img.map(|im| (im.width / fw) * (im.height / fh))
                                 .unwrap_or(1)
                                 .max(1)
                         };
@@ -5935,7 +6645,7 @@ impl NativeBridge {
                                 .ok()
                                 .unwrap_or(16)
                                 .max(1);
-                            Some(((img.width / fw) * (img.height / fh)) as i32)
+                            Some((img.width / fw) * (img.height / fh))
                         })
                         .unwrap_or(1);
                     return Ok(Some(JavaValue::Int(total.max(1))));
@@ -6005,7 +6715,7 @@ impl NativeBridge {
                     if let (Some(r), Some(gid)) = (receiver, g_id) {
                         let visible = heap.get_field(r, "visible").as_int().unwrap_or(1) != 0;
                         let img_id = heap.get_field(r, "image").as_object().ok().flatten();
-                        if visible && img_id.is_some() {
+                        if let (true, Some(iid)) = (visible, img_id) {
                             let sx = heap.get_field(r, "x").as_int().unwrap_or(0);
                             let sy = heap.get_field(r, "y").as_int().unwrap_or(0);
                             let fw = heap
@@ -6022,7 +6732,7 @@ impl NativeBridge {
                                 .max(1);
                             let frame = heap.get_field(r, "frame").as_int().unwrap_or(0);
                             let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
-                            if let Some(img) = context.images.get(&img_id.unwrap()).cloned() {
+                            if let Some(img) = context.images.get(&iid).cloned() {
                                 let cols = (img.width / fw).max(1);
                                 let col = frame % cols;
                                 let row = frame / cols;
@@ -6051,7 +6761,306 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "defineCollisionRectangle" => {
+                    let cx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let cy = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let cw = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let ch = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if cw < 0 || ch < 0 {
+                        let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                        return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
+                    }
+                    if let Some(r) = receiver {
+                        let spr = context.sprites.entry(r).or_default();
+                        spr.col_x = cx;
+                        spr.col_y = cy;
+                        spr.col_w = Some(cw);
+                        spr.col_h = Some(ch);
+                    }
+                    return Ok(None);
+                }
                 "collidesWith" => {
+                    let r = match receiver {
+                        Some(r) => r,
+                        None => return Ok(Some(JavaValue::Int(0))),
+                    };
+                    let self_vis = heap.get_field(r, "visible").as_int().unwrap_or(1) != 0;
+                    if !self_vis {
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
+
+                    // Helper to compute transformed collision rectangle and pixel sampling for a Sprite ObjectId
+                    let get_sprite_info = |spr_id: ObjectId,
+                                           heap: &Heap,
+                                           context: &VmContext|
+                     -> (i32, i32, i32, i32, i32, i32, i32, i32, Option<Image>) {
+                        let sx = heap.get_field(spr_id, "x").as_int().unwrap_or(0);
+                        let sy = heap.get_field(spr_id, "y").as_int().unwrap_or(0);
+                        let fw = heap.get_field(spr_id, "frameWidth").as_int().unwrap_or(16).max(1);
+                        let fh = heap.get_field(spr_id, "frameHeight").as_int().unwrap_or(16).max(1);
+                        let transform = heap.get_field(spr_id, "transform").as_int().unwrap_or(0);
+                        let img = heap
+                            .get_field(spr_id, "image")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|id| context.images.get(&id).cloned());
+                        let (cx, cy, cw, ch) = if let Some(st) = context.sprites.get(&spr_id) {
+                            (
+                                st.col_x,
+                                st.col_y,
+                                st.col_w.unwrap_or(fw),
+                                st.col_h.unwrap_or(fh),
+                            )
+                        } else {
+                            (0, 0, fw, fh)
+                        };
+                        let (tx, ty, tw, th) = match transform {
+                            0 /* TRANS_NONE */ => (cx, cy, cw, ch),
+                            1 /* TRANS_MIRROR_ROT180 */ => (cx, fh - cy - ch, cw, ch),
+                            2 /* TRANS_MIRROR */ => (fw - cx - cw, cy, cw, ch),
+                            3 /* TRANS_ROT180 */ => (fw - cx - cw, fh - cy - ch, cw, ch),
+                            4 /* TRANS_MIRROR_ROT270 */ => (cy, cx, ch, cw),
+                            5 /* TRANS_ROT90 */ => (fh - cy - ch, cx, ch, cw),
+                            6 /* TRANS_ROT270 */ => (cy, fw - cx - cw, ch, cw),
+                            7 /* TRANS_MIRROR_ROT90 */ => (fh - cy - ch, fw - cx - cw, ch, cw),
+                            _ => (cx, cy, cw, ch),
+                        };
+                        (sx + tx, sy + ty, tw, th, sx, sy, fw, fh, img)
+                    };
+
+                    let sample_sprite_alpha = |spr_id: ObjectId,
+                                               screen_x: i32,
+                                               screen_y: i32,
+                                               sx: i32,
+                                               sy: i32,
+                                               fw: i32,
+                                               fh: i32,
+                                               img: &Option<Image>,
+                                               heap: &Heap|
+                     -> u8 {
+                        let img = match img {
+                            Some(im) => im,
+                            None => return 255,
+                        };
+                        let frame = heap.get_field(spr_id, "frame").as_int().unwrap_or(0);
+                        let transform = heap.get_field(spr_id, "transform").as_int().unwrap_or(0);
+                        let (bw, bh) = if matches!(transform, 4..=7) {
+                            (fh, fw)
+                        } else {
+                            (fw, fh)
+                        };
+                        let lx = screen_x - sx;
+                        let ly = screen_y - sy;
+                        if lx < 0 || lx >= bw || ly < 0 || ly >= bh {
+                            return 0;
+                        }
+                        let (ux, uy) = match transform {
+                            0 => (lx, ly),
+                            1 => (lx, fh - 1 - ly),
+                            2 => (fw - 1 - lx, ly),
+                            3 => (fw - 1 - lx, fh - 1 - ly),
+                            4 => (ly, lx),
+                            5 => (ly, fh - 1 - lx),
+                            6 => (fw - 1 - ly, lx),
+                            7 => (fw - 1 - ly, fh - 1 - lx),
+                            _ => (lx, ly),
+                        };
+                        let cols = (img.width / fw).max(1);
+                        let src_x = (frame % cols) * fw + ux;
+                        let src_y = (frame / cols) * fh + uy;
+                        if src_x >= 0 && src_x < img.width && src_y >= 0 && src_y < img.height {
+                            ((img.pixels[(src_y * img.width + src_x) as usize] >> 24) & 0xFF) as u8
+                        } else {
+                            0
+                        }
+                    };
+
+                    let (x1, y1, w1, h1, sx1, sy1, fw1, fh1, img1) =
+                        get_sprite_info(r, heap, context);
+                    if w1 <= 0 || h1 <= 0 {
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
+
+                    let target_obj = match args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        Some(id) => id,
+                        None => {
+                            let exc = heap.alloc_instance("java/lang/NullPointerException");
+                            return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                        }
+                    };
+
+                    if descriptor == "(Ljavax/microedition/lcdui/game/Sprite;Z)Z" {
+                        let pixel_level =
+                            args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0) != 0;
+                        let other_vis =
+                            heap.get_field(target_obj, "visible").as_int().unwrap_or(1) != 0;
+                        if !other_vis {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        let (x2, y2, w2, h2, sx2, sy2, fw2, fh2, img2) =
+                            get_sprite_info(target_obj, heap, context);
+                        if w2 <= 0 || h2 <= 0 {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        let ix1 = x1.max(x2);
+                        let iy1 = y1.max(y2);
+                        let ix2 = (x1 + w1).min(x2 + w2);
+                        let iy2 = (y1 + h1).min(y2 + h2);
+                        if ix2 <= ix1 || iy2 <= iy1 {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        if !pixel_level {
+                            return Ok(Some(JavaValue::Int(1)));
+                        }
+                        for py in iy1..iy2 {
+                            for px in ix1..ix2 {
+                                if sample_sprite_alpha(r, px, py, sx1, sy1, fw1, fh1, &img1, heap)
+                                    > 0
+                                    && sample_sprite_alpha(
+                                        target_obj, px, py, sx2, sy2, fw2, fh2, &img2, heap,
+                                    ) > 0
+                                {
+                                    return Ok(Some(JavaValue::Int(1)));
+                                }
+                            }
+                        }
+                        return Ok(Some(JavaValue::Int(0)));
+                    } else if descriptor == "(Ljavax/microedition/lcdui/game/TiledLayer;Z)Z" {
+                        let pixel_level =
+                            args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0) != 0;
+                        let tl_vis =
+                            heap.get_field(target_obj, "visible").as_int().unwrap_or(1) != 0;
+                        if !tl_vis {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        let tl = match context.tiled_layers.get(&target_obj) {
+                            Some(t) => t,
+                            None => return Ok(Some(JavaValue::Int(0))),
+                        };
+                        let tl_x = heap.get_field(target_obj, "x").as_int().unwrap_or(0);
+                        let tl_y = heap.get_field(target_obj, "y").as_int().unwrap_or(0);
+                        let tl_w = tl.columns * tl.tile_width;
+                        let tl_h = tl.rows * tl.tile_height;
+                        let ix1 = x1.max(tl_x);
+                        let iy1 = y1.max(tl_y);
+                        let ix2 = (x1 + w1).min(tl_x + tl_w);
+                        let iy2 = (y1 + h1).min(tl_y + tl_h);
+                        if ix2 <= ix1 || iy2 <= iy1 {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        let tl_img = tl.image_id.and_then(|id| context.images.get(&id));
+                        let tiles_per_row = tl_img
+                            .map(|im| (im.width / tl.tile_width).max(1))
+                            .unwrap_or(1);
+
+                        let min_col = ((ix1 - tl_x) / tl.tile_width).max(0);
+                        let max_col = ((ix2 - 1 - tl_x) / tl.tile_width).min(tl.columns - 1);
+                        let min_row = ((iy1 - tl_y) / tl.tile_height).max(0);
+                        let max_row = ((iy2 - 1 - tl_y) / tl.tile_height).min(tl.rows - 1);
+
+                        for row in min_row..=max_row {
+                            for col in min_col..=max_col {
+                                let cell_val = tl.cells[(row * tl.columns + col) as usize];
+                                let static_idx = if cell_val < 0 {
+                                    let slot = (-cell_val - 1) as usize;
+                                    tl.animated_tiles.get(slot).copied().unwrap_or(0)
+                                } else {
+                                    cell_val
+                                };
+                                if static_idx <= 0 {
+                                    continue;
+                                }
+                                if !pixel_level {
+                                    return Ok(Some(JavaValue::Int(1)));
+                                }
+                                let cell_x1 = (tl_x + col * tl.tile_width).max(ix1);
+                                let cell_y1 = (tl_y + row * tl.tile_height).max(iy1);
+                                let cell_x2 = (tl_x + (col + 1) * tl.tile_width).min(ix2);
+                                let cell_y2 = (tl_y + (row + 1) * tl.tile_height).min(iy2);
+                                let tile_src_x =
+                                    ((static_idx - 1) % tiles_per_row) * tl.tile_width;
+                                let tile_src_y =
+                                    ((static_idx - 1) / tiles_per_row) * tl.tile_height;
+                                for py in cell_y1..cell_y2 {
+                                    for px in cell_x1..cell_x2 {
+                                        if sample_sprite_alpha(
+                                            r, px, py, sx1, sy1, fw1, fh1, &img1, heap,
+                                        ) == 0
+                                        {
+                                            continue;
+                                        }
+                                        let tl_alpha = if let Some(im) = tl_img {
+                                            let tx =
+                                                tile_src_x + (px - (tl_x + col * tl.tile_width));
+                                            let ty =
+                                                tile_src_y + (py - (tl_y + row * tl.tile_height));
+                                            if tx >= 0
+                                                && tx < im.width
+                                                && ty >= 0
+                                                && ty < im.height
+                                            {
+                                                ((im.pixels[(ty * im.width + tx) as usize] >> 24)
+                                                    & 0xFF)
+                                                    as u8
+                                            } else {
+                                                0
+                                            }
+                                        } else {
+                                            255
+                                        };
+                                        if tl_alpha > 0 {
+                                            return Ok(Some(JavaValue::Int(1)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Some(JavaValue::Int(0)));
+                    } else if descriptor == "(Ljavax/microedition/lcdui/Image;IIZ)Z" {
+                        let img_x = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                        let img_y = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                        let pixel_level =
+                            args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0) != 0;
+                        let other_img = match context.images.get(&target_obj) {
+                            Some(im) => im,
+                            None => return Ok(Some(JavaValue::Int(0))),
+                        };
+                        let ix1 = x1.max(img_x);
+                        let iy1 = y1.max(img_y);
+                        let ix2 = (x1 + w1).min(img_x + other_img.width);
+                        let iy2 = (y1 + h1).min(img_y + other_img.height);
+                        if ix2 <= ix1 || iy2 <= iy1 {
+                            return Ok(Some(JavaValue::Int(0)));
+                        }
+                        if !pixel_level {
+                            return Ok(Some(JavaValue::Int(1)));
+                        }
+                        for py in iy1..iy2 {
+                            for px in ix1..ix2 {
+                                if sample_sprite_alpha(r, px, py, sx1, sy1, fw1, fh1, &img1, heap)
+                                    == 0
+                                {
+                                    continue;
+                                }
+                                let ox = px - img_x;
+                                let oy = py - img_y;
+                                if ox >= 0
+                                    && ox < other_img.width
+                                    && oy >= 0
+                                    && oy < other_img.height
+                                {
+                                    let a = (other_img.pixels[(oy * other_img.width + ox) as usize]
+                                        >> 24)
+                                        & 0xFF;
+                                    if a > 0 {
+                                        return Ok(Some(JavaValue::Int(1)));
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
                     return Ok(Some(JavaValue::Int(0)));
                 }
                 _ => {}
@@ -6565,17 +7574,29 @@ impl NativeBridge {
                         let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                         return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
                     }
-                    if let Some(img) = context.images.get(&img_id.unwrap()) {
+                    let new_num_static = if let Some(img) = context.images.get(&img_id.unwrap()) {
                         if img.width % tw != 0 || img.height % th != 0 {
                             let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                             return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
                         }
-                    }
+                        (img.width / tw) * (img.height / th)
+                    } else {
+                        1
+                    };
 
                     if let Some(tl) = context.tiled_layers.get_mut(&tl_id) {
+                        let old_num_static = tl
+                            .image_id
+                            .and_then(|id| context.images.get(&id))
+                            .map(|im| (im.width / tl.tile_width.max(1)) * (im.height / tl.tile_height.max(1)))
+                            .unwrap_or(0);
                         tl.image_id = img_id;
                         tl.tile_width = tw;
                         tl.tile_height = th;
+                        if new_num_static < old_num_static {
+                            tl.cells.fill(0);
+                            tl.animated_tiles.clear();
+                        }
                         heap.set_field(tl_id, "tileWidth", JavaValue::Int(tw));
                         heap.set_field(tl_id, "tileHeight", JavaValue::Int(th));
                         heap.set_field(tl_id, "width", JavaValue::Int(tl.columns * tw));
@@ -6583,6 +7604,87 @@ impl NativeBridge {
                         heap.set_field(tl_id, "image", JavaValue::Object(img_id));
                     }
                     return Ok(None);
+                }
+                "getColumns" => {
+                    let cols = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.columns)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "columns").as_int().unwrap_or(0));
+                    return Ok(Some(JavaValue::Int(cols)));
+                }
+                "getRows" => {
+                    let rows = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.rows)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "rows").as_int().unwrap_or(0));
+                    return Ok(Some(JavaValue::Int(rows)));
+                }
+                "getCellWidth" => {
+                    let tw = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.tile_width)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "tileWidth").as_int().unwrap_or(16));
+                    return Ok(Some(JavaValue::Int(tw)));
+                }
+                "getCellHeight" => {
+                    let th = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.tile_height)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "tileHeight").as_int().unwrap_or(16));
+                    return Ok(Some(JavaValue::Int(th)));
+                }
+                "getWidth" => {
+                    let w = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.columns * tl.tile_width)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "width").as_int().unwrap_or(16));
+                    return Ok(Some(JavaValue::Int(w)));
+                }
+                "getHeight" => {
+                    let h = context
+                        .tiled_layers
+                        .get(&tl_id)
+                        .map(|tl| tl.rows * tl.tile_height)
+                        .unwrap_or_else(|| heap.get_field(tl_id, "height").as_int().unwrap_or(16));
+                    return Ok(Some(JavaValue::Int(h)));
+                }
+                "getX" => {
+                    let x = heap.get_field(tl_id, "x").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(x)));
+                }
+                "getY" => {
+                    let y = heap.get_field(tl_id, "y").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(y)));
+                }
+                "setPosition" => {
+                    let x = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let y = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(tl_id, "x", JavaValue::Int(x));
+                    heap.set_field(tl_id, "y", JavaValue::Int(y));
+                    return Ok(None);
+                }
+                "move" => {
+                    let dx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let dy = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x = heap.get_field(tl_id, "x").as_int().unwrap_or(0);
+                    let y = heap.get_field(tl_id, "y").as_int().unwrap_or(0);
+                    heap.set_field(tl_id, "x", JavaValue::Int(x + dx));
+                    heap.set_field(tl_id, "y", JavaValue::Int(y + dy));
+                    return Ok(None);
+                }
+                "setVisible" => {
+                    let v = args.first().and_then(|v| v.as_int().ok()).unwrap_or(1);
+                    heap.set_field(tl_id, "visible", JavaValue::Int(v));
+                    return Ok(None);
+                }
+                "isVisible" => {
+                    let v = heap.get_field(tl_id, "visible").as_int().unwrap_or(1);
+                    return Ok(Some(JavaValue::Int(v)));
                 }
                 "paint" => {
                     let g_id = args.first().and_then(|v| v.as_object().ok()).flatten();
@@ -6766,7 +7868,7 @@ impl NativeBridge {
                 }
                 "fillRect" => {
                     context.fill_rect_count = context.fill_rect_count.wrapping_add(1);
-                    let x = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let y = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let w = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let h = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
@@ -6780,7 +7882,7 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "drawRect" => {
-                    let x = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let y = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let w = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let h = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
@@ -6794,7 +7896,7 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "drawLine" => {
-                    let x1 = args.get(0).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x1 = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let y1 = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let x2 = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let y2 = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
@@ -6861,8 +7963,8 @@ impl NativeBridge {
                 }
                 "drawRGB" => {
                     let rgb_arr_id = args[0].as_object().ok().flatten();
-                    let offset = args[1].as_int().unwrap_or(0) as usize;
-                    let scanlength = args[2].as_int().unwrap_or(0) as usize;
+                    let offset = args[1].as_int().unwrap_or(0);
+                    let scanlength = args[2].as_int().unwrap_or(0);
                     let x = args[3].as_int().unwrap_or(0);
                     let y = args[4].as_int().unwrap_or(0);
                     let width = args[5].as_int().unwrap_or(0);
@@ -6877,9 +7979,9 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
-                                g_copy.draw_rgb(
+                                g_copy.draw_rgb_signed(
                                     buf,
                                     &data,
                                     offset,
@@ -6908,7 +8010,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         g_copy.copy_area(buf, sx, sy, w, h, dx, dy, anchor);
                     });
@@ -6927,7 +8029,7 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &s, x, y, anchor);
                             });
@@ -6951,7 +8053,7 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &sub, x, y, anchor);
                             });
@@ -6971,7 +8073,7 @@ impl NativeBridge {
                             .graphics_contexts
                             .get(&g_id)
                             .map(|gc| gc.graphics.clone())
-                            .unwrap();
+                            .unwrap_or_else(|| context.graphics.clone());
                         let s = c.to_string();
                         with_graphics_target_mut(context, target, |buf| {
                             g_copy.draw_string(buf, &s, x, y, anchor);
@@ -6997,7 +8099,7 @@ impl NativeBridge {
                                     .graphics_contexts
                                     .get(&g_id)
                                     .map(|gc| gc.graphics.clone())
-                                    .unwrap();
+                                    .unwrap_or_else(|| context.graphics.clone());
                                 with_graphics_target_mut(context, target, |buf| {
                                     g_copy.draw_string(buf, &s, x, y, anchor);
                                 });
@@ -7040,7 +8142,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         g_copy.fill_round_rect(buf, x, y, w, h, arc_w, arc_h);
                     });
@@ -7057,7 +8159,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         g_copy.draw_round_rect(buf, x, y, w, h, arc_w, arc_h);
                     });
@@ -7075,7 +8177,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         g_copy.fill_triangle(buf, x1, y1, x2, y2, x3, y3);
                     });
@@ -7093,7 +8195,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         g_copy.draw_triangle(buf, x1, y1, x2, y2, x3, y3);
                     });
@@ -7111,7 +8213,7 @@ impl NativeBridge {
                             .graphics_contexts
                             .get(&g_id)
                             .map(|gc| gc.graphics.clone())
-                            .unwrap();
+                            .unwrap_or_else(|| context.graphics.clone());
                         with_graphics_target_mut(context, target, |buf| {
                             g_copy.fill_arc(buf, x, y, w, h, start_angle, arc_angle);
                         });
@@ -7130,7 +8232,7 @@ impl NativeBridge {
                             .graphics_contexts
                             .get(&g_id)
                             .map(|gc| gc.graphics.clone())
-                            .unwrap();
+                            .unwrap_or_else(|| context.graphics.clone());
                         with_graphics_target_mut(context, target, |buf| {
                             g_copy.draw_arc(buf, x, y, w, h, start_angle, arc_angle);
                         });
@@ -7332,7 +8434,7 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
                                 DirectGraphics::draw_pixels_int(
                                     &g_copy,
@@ -7380,7 +8482,7 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
                                 DirectGraphics::draw_pixels_short(
                                     &g_copy,
@@ -7432,7 +8534,7 @@ impl NativeBridge {
                                 .graphics_contexts
                                 .get(&g_id)
                                 .map(|gc| gc.graphics.clone())
-                                .unwrap();
+                                .unwrap_or_else(|| context.graphics.clone());
                             with_graphics_target_mut(context, target, |buf| {
                                 DirectGraphics::draw_pixels_byte(
                                     &g_copy,
@@ -7712,7 +8814,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         DirectGraphics::fill_polygon(
                             &g_copy,
@@ -7803,7 +8905,7 @@ impl NativeBridge {
                         .graphics_contexts
                         .get(&g_id)
                         .map(|gc| gc.graphics.clone())
-                        .unwrap();
+                        .unwrap_or_else(|| context.graphics.clone());
                     with_graphics_target_mut(context, target, |buf| {
                         DirectGraphics::draw_polygon(
                             &g_copy,
@@ -8051,6 +9153,15 @@ impl NativeBridge {
                         Some(heap.alloc_string("audio/midi")),
                         Some(heap.alloc_string("audio/mid")),
                         Some(heap.alloc_string("audio/x-mid")),
+                        Some(heap.alloc_string("audio/sp-midi")),
+                        Some(heap.alloc_string("audio/amr")),
+                        Some(heap.alloc_string("audio/amr-wb")),
+                        Some(heap.alloc_string("audio/3gpp")),
+                        Some(heap.alloc_string("audio/mpeg")),
+                        Some(heap.alloc_string("audio/mp3")),
+                        Some(heap.alloc_string("audio/x-mp3")),
+                        Some(heap.alloc_string("audio/x-tone-seq")),
+                        Some(heap.alloc_string("audio/tone")),
                     ];
                     let arr_id = heap.alloc_array(ArrayData::Reference(types));
                     return Ok(Some(JavaValue::Object(Some(arr_id))));
@@ -8059,6 +9170,8 @@ impl NativeBridge {
                     let protos = vec![
                         Some(heap.alloc_string("device")),
                         Some(heap.alloc_string("capture")),
+                        Some(heap.alloc_string("http")),
+                        Some(heap.alloc_string("file")),
                     ];
                     let arr_id = heap.alloc_array(ArrayData::Reference(protos));
                     return Ok(Some(JavaValue::Object(Some(arr_id))));
@@ -8145,6 +9258,20 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Long(ms)));
                 }
                 "getControl" => {
+                    let ctrl_type = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .unwrap_or_default();
+                    if ctrl_type.contains("ToneControl") {
+                        let tc_id =
+                            heap.alloc_instance("javax/microedition/media/control/ToneControl");
+                        if let Some(r) = receiver {
+                            heap.set_field(tc_id, "playerObj", JavaValue::Object(Some(r)));
+                        }
+                        return Ok(Some(JavaValue::Object(Some(tc_id))));
+                    }
                     let vc_id = if let Some(r) = receiver {
                         if let Some(&id) = context.player_volume_controls.get(&r) {
                             id
@@ -8200,7 +9327,13 @@ impl NativeBridge {
                             .insert(id, crate::bridge::context::VolumeControlState::default());
                         id
                     };
-                    let arr_id = heap.alloc_array(ArrayData::Reference(vec![Some(vc_id)]));
+                    let tc_id =
+                        heap.alloc_instance("javax/microedition/media/control/ToneControl");
+                    if let Some(r) = receiver {
+                        heap.set_field(tc_id, "playerObj", JavaValue::Object(Some(r)));
+                    }
+                    let arr_id =
+                        heap.alloc_array(ArrayData::Reference(vec![Some(vc_id), Some(tc_id)]));
                     return Ok(Some(JavaValue::Object(Some(arr_id))));
                 }
                 "addPlayerListener" | "removePlayerListener" => return Ok(None),
@@ -8252,6 +9385,42 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Int(if state.muted { 1 } else { 0 })));
                 }
                 _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/media/control/ToneControl"
+            || class_loader.is_instance_of(&cls, "javax/microedition/media/control/ToneControl")
+        {
+            let rec = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => return Ok(None),
+                "setSequence" => {
+                    let seq_arr_id = match args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        Some(id) => id,
+                        None => {
+                            let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                            return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
+                        }
+                    };
+                    let seq_bytes: Vec<i8> = match heap.get(seq_arr_id) {
+                        Some(ObjectData::Array(ArrayData::Byte(b))) => b.clone(),
+                        _ => Vec::new(),
+                    };
+                    let p_obj = heap.get_field(rec, "playerObj").as_object().ok().flatten();
+                    if let Some(player_obj) = p_obj {
+                        let sr = context.audio.sample_rate;
+                        if let Ok(dec) =
+                            crate::media::wav::WavDecoder::parse_tone_sequence(&seq_bytes, sr)
+                        {
+                            if let Some(player) = context.players.get_mut(&player_obj) {
+                                player.wav_decoder = Some(dec);
+                                player.wav_play_head = 0;
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
             }
         }
 
@@ -8338,7 +9507,7 @@ impl NativeBridge {
                     let count = context
                         .rms
                         .open(&name, false)
-                        .map(|s| s.get_num_records() as i32)
+                        .map(|s| s.get_num_records())
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(count)));
                 }
@@ -8446,7 +9615,7 @@ impl NativeBridge {
 
                     if let Ok(store) = context.rms.open(&name, true) {
                         let rid = store.add_record(&slice);
-                        return Ok(Some(JavaValue::Int(rid as i32)));
+                        return Ok(Some(JavaValue::Int(rid)));
                     }
                     return Ok(Some(JavaValue::Int(0)));
                 }
@@ -8564,6 +9733,32 @@ impl NativeBridge {
                     }
                     let arr_id = heap.alloc_array(ArrayData::Reference(str_objs));
                     return Ok(Some(JavaValue::Object(Some(arr_id))));
+                }
+                "getVersion" => {
+                    let name = Self::get_rms_name(receiver, heap);
+                    let ver = context
+                        .rms
+                        .open(&name, false)
+                        .map(|s| s.version)
+                        .unwrap_or(1);
+                    return Ok(Some(JavaValue::Int(ver)));
+                }
+                "getLastModified" => {
+                    let name = Self::get_rms_name(receiver, heap);
+                    let lm = context
+                        .rms
+                        .open(&name, false)
+                        .map(|s| s.last_modified as i64)
+                        .unwrap_or(scheduler.current_time_ms as i64);
+                    return Ok(Some(JavaValue::Long(lm)));
+                }
+                "getName" => {
+                    let name = Self::get_rms_name(receiver, heap);
+                    let sid = heap.alloc_string(&name);
+                    return Ok(Some(JavaValue::Object(Some(sid))));
+                }
+                "addRecordListener" | "removeRecordListener" => {
+                    return Ok(None);
                 }
                 _ => {}
             }
@@ -9032,40 +10227,18 @@ impl NativeBridge {
                     let inst = heap.alloc_instance("javax/microedition/m3g/Graphics3D");
                     return Ok(Some(JavaValue::Object(Some(inst))));
                 }
-                "bindTarget" | "releaseTarget" | "render" | "setViewport" | "setCamera" => {
-                    return Ok(None);
-                }
-                "clear" => {
-                    if let Some(bg_obj) = args.first().and_then(|v| v.as_object().ok().flatten()) {
-                        let color_enabled = heap
-                            .get_field(bg_obj, "colorClearEnable")
-                            .as_int()
-                            .unwrap_or(1)
-                            != 0;
-                        if color_enabled {
-                            let argb = heap.get_field(bg_obj, "color").as_int().unwrap_or(0) as u32;
-                            if argb != 0 {
-                                context.framebuffer.fill(argb);
-                                context.screen_dirty = true;
-                            }
-                        }
-                    }
-                    return Ok(None);
+                "bindTarget" | "releaseTarget" | "render" | "setViewport" | "setCamera" | "clear" => {
+                    // Fall through to full Graphics3D implementation below
                 }
                 _ => {}
             }
         }
 
-        if cls == "javax/microedition/m3g/Loader" {
-            match method_name {
-                "load" => {
-                    // JSR-184: returns Object3D[] where the root is a World instance
-                    let world_id = heap.alloc_instance("javax/microedition/m3g/World");
-                    let arr_id = heap.alloc_array(ArrayData::Reference(vec![Some(world_id)]));
-                    return Ok(Some(JavaValue::Object(Some(arr_id))));
-                }
-                _ => {}
-            }
+        if cls == "javax/microedition/m3g/Loader" && method_name == "load" {
+            // JSR-184: returns Object3D[] where the root is a World instance
+            let world_id = heap.alloc_instance("javax/microedition/m3g/World");
+            let arr_id = heap.alloc_array(ArrayData::Reference(vec![Some(world_id)]));
+            return Ok(Some(JavaValue::Object(Some(arr_id))));
         }
 
         if cls == "javax/microedition/m3g/Group"
@@ -9129,6 +10302,1128 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Object(Some(bg_id))));
                 }
                 "setBackground" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Transform" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    let mat = if let Some(other_id) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    {
+                        context
+                            .m3g_transforms
+                            .get(&other_id)
+                            .copied()
+                            .unwrap_or_default()
+                    } else {
+                        crate::m3d::Mat4::identity()
+                    };
+                    context.m3g_transforms.insert(r, mat);
+                    return Ok(None);
+                }
+                "setIdentity" => {
+                    context
+                        .m3g_transforms
+                        .insert(r, crate::m3d::Mat4::identity());
+                    return Ok(None);
+                }
+                "set" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get(arr_id) {
+                            context
+                                .m3g_transforms
+                                .insert(r, crate::m3d::Mat4::from_slice(f));
+                        } else if let Some(&other_mat) = context.m3g_transforms.get(&arr_id) {
+                            context.m3g_transforms.insert(r, other_mat);
+                        }
+                    }
+                    return Ok(None);
+                }
+                "get" => {
+                    let mat = context
+                        .m3g_transforms
+                        .get(&r)
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
+                            let n = f.len().min(16);
+                            f[..n].copy_from_slice(&mat.m[..n]);
+                        }
+                    }
+                    return Ok(None);
+                }
+                "postMultiply" => {
+                    if let Some(other_id) = args.first().and_then(|v| v.as_object().ok()).flatten()
+                    {
+                        let rhs = context
+                            .m3g_transforms
+                            .get(&other_id)
+                            .copied()
+                            .unwrap_or_default();
+                        let entry = context.m3g_transforms.entry(r).or_default();
+                        *entry = entry.mul(&rhs);
+                    }
+                    return Ok(None);
+                }
+                "postTranslate" => {
+                    let tx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ty = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let tz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_translate(tx, ty, tz);
+                    return Ok(None);
+                }
+                "postScale" => {
+                    let sx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_scale(sx, sy, sz);
+                    return Ok(None);
+                }
+                "postRotate" => {
+                    let ang = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_rotate(ang, ax, ay, az);
+                    return Ok(None);
+                }
+                "postRotateQuat" => {
+                    let qx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let qy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let qz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let qw = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_rotate_quat(qx, qy, qz, qw);
+                    return Ok(None);
+                }
+                "invert" => {
+                    context.m3g_transforms.entry(r).or_default().invert();
+                    return Ok(None);
+                }
+                "transpose" => {
+                    context.m3g_transforms.entry(r).or_default().transpose();
+                    return Ok(None);
+                }
+                "transform" => {
+                    let mat = context
+                        .m3g_transforms
+                        .get(&r)
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
+                            let mut i = 0;
+                            while i + 3 < f.len() {
+                                let out = mat.transform_vec4([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+                                f[i] = out[0];
+                                f[i + 1] = out[1];
+                                f[i + 2] = out[2];
+                                f[i + 3] = out[3];
+                                i += 4;
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Camera" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    context.m3g_transforms.insert(
+                        r,
+                        crate::m3d::Mat4::perspective(
+                            60.0,
+                            context.screen_width as f32 / context.screen_height.max(1) as f32,
+                            0.1,
+                            1000.0,
+                        ),
+                    );
+                    return Ok(None);
+                }
+                "setPerspective" => {
+                    let fovy = args.first().and_then(|v| v.as_float().ok()).unwrap_or(60.0);
+                    let aspect = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let near = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.1);
+                    let far = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(1000.0);
+                    let mat = crate::m3d::Mat4::perspective(fovy, aspect, near, far);
+                    context.m3g_transforms.insert(r, mat);
+                    context.renderer_3d.camera_proj = mat;
+                    return Ok(None);
+                }
+                "setParallel" => {
+                    let h = args.first().and_then(|v| v.as_float().ok()).unwrap_or(10.0);
+                    let aspect = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let near = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.1);
+                    let far = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(1000.0);
+                    let mat = crate::m3d::Mat4::parallel(h, aspect, near, far);
+                    context.m3g_transforms.insert(r, mat);
+                    context.renderer_3d.camera_proj = mat;
+                    return Ok(None);
+                }
+                "setGeneric" => {
+                    if let Some(t_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let mat = context
+                            .m3g_transforms
+                            .get(&t_id)
+                            .copied()
+                            .unwrap_or_default();
+                        context.m3g_transforms.insert(r, mat);
+                        context.renderer_3d.camera_proj = mat;
+                    }
+                    return Ok(None);
+                }
+                "getProjection" => {
+                    let mat = context
+                        .m3g_transforms
+                        .get(&r)
+                        .copied()
+                        .unwrap_or(context.renderer_3d.camera_proj);
+                    if let Some(arg_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arg_id) {
+                            if f.len() >= 4 {
+                                f[0] = 60.0;
+                                f[1] = 1.0;
+                                f[2] = 0.1;
+                                f[3] = 1000.0;
+                            }
+                        } else {
+                            context.m3g_transforms.insert(arg_id, mat);
+                        }
+                    }
+                    return Ok(Some(JavaValue::Int(50)));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/VertexArray" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    let count = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0);
+                    let comps = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(3).max(1);
+                    let size = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(2).max(1);
+                    heap.set_field(r, "vertexCount", JavaValue::Int(count));
+                    heap.set_field(r, "componentCount", JavaValue::Int(comps));
+                    heap.set_field(r, "componentSize", JavaValue::Int(size));
+                    let total = (count * comps) as usize;
+                    let data_arr = heap.alloc_array(ArrayData::Float(vec![0.0; total]));
+                    heap.set_field(r, "data", JavaValue::Object(Some(data_arr)));
+                    return Ok(None);
+                }
+                "set" => {
+                    let first_v = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let num_v = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let src_id = args.get(2).and_then(|v| v.as_object().ok()).flatten();
+                    let comps = heap.get_field(r, "componentCount").as_int().unwrap_or(3).max(1) as usize;
+                    let data_id = heap.get_field(r, "data").as_object().ok().flatten();
+                    if let (Some(sid), Some(did)) = (src_id, data_id) {
+                        let vals: Vec<f32> = match heap.get(sid) {
+                            Some(ObjectData::Array(ArrayData::Short(s))) => {
+                                s.iter().take(num_v * comps).map(|&x| x as f32).collect()
+                            }
+                            Some(ObjectData::Array(ArrayData::Byte(b))) => {
+                                b.iter().take(num_v * comps).map(|&x| x as f32).collect()
+                            }
+                            Some(ObjectData::Array(ArrayData::Float(f))) => {
+                                f.iter().take(num_v * comps).copied().collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        if let Some(ObjectData::Array(ArrayData::Float(dst))) = heap.get_mut(did) {
+                            let start = first_v * comps;
+                            for (i, &v) in vals.iter().enumerate() {
+                                if start + i < dst.len() {
+                                    dst[start + i] = v;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                "getVertexCount" => {
+                    let c = heap.get_field(r, "vertexCount").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(c)));
+                }
+                "getComponentCount" => {
+                    let c = heap.get_field(r, "componentCount").as_int().unwrap_or(3);
+                    return Ok(Some(JavaValue::Int(c)));
+                }
+                "getComponentType" => {
+                    let s = heap.get_field(r, "componentSize").as_int().unwrap_or(2);
+                    return Ok(Some(JavaValue::Int(s)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/VertexBuffer" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "defaultColor", JavaValue::Int(0xFFFFFFFFu32 as i32));
+                    heap.set_field(r, "posScale", JavaValue::Float(1.0));
+                    heap.set_field(r, "texScale", JavaValue::Float(1.0));
+                    return Ok(None);
+                }
+                "setPositions" => {
+                    let arr = args.first().copied().unwrap_or(JavaValue::NULL);
+                    let scale = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    heap.set_field(r, "positions", arr);
+                    heap.set_field(r, "posScale", JavaValue::Float(scale));
+                    if let Some(bias_id) = args.get(2).and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(b))) = heap.get(bias_id) {
+                            let bx = b.first().copied().unwrap_or(0.0);
+                            let by = b.get(1).copied().unwrap_or(0.0);
+                            let bz = b.get(2).copied().unwrap_or(0.0);
+                            heap.set_field(r, "posBiasX", JavaValue::Float(bx));
+                            heap.set_field(r, "posBiasY", JavaValue::Float(by));
+                            heap.set_field(r, "posBiasZ", JavaValue::Float(bz));
+                        }
+                    }
+                    return Ok(None);
+                }
+                "getPositions" => return Ok(Some(heap.get_field(r, "positions"))),
+                "setTexCoords" => {
+                    let arr = args.get(1).copied().unwrap_or(JavaValue::NULL);
+                    let scale = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    heap.set_field(r, "texCoords", arr);
+                    heap.set_field(r, "texScale", JavaValue::Float(scale));
+                    if let Some(bias_id) = args.get(3).and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(b))) = heap.get(bias_id) {
+                            let bx = b.first().copied().unwrap_or(0.0);
+                            let by = b.get(1).copied().unwrap_or(0.0);
+                            heap.set_field(r, "texBiasU", JavaValue::Float(bx));
+                            heap.set_field(r, "texBiasV", JavaValue::Float(by));
+                        }
+                    }
+                    return Ok(None);
+                }
+                "getTexCoords" => return Ok(Some(heap.get_field(r, "texCoords"))),
+                "setNormals" => {
+                    if let Some(arr) = args.first() {
+                        heap.set_field(r, "normals", *arr);
+                    }
+                    return Ok(None);
+                }
+                "getNormals" => return Ok(Some(heap.get_field(r, "normals"))),
+                "setColors" => {
+                    if let Some(arr) = args.first() {
+                        heap.set_field(r, "colors", *arr);
+                    }
+                    return Ok(None);
+                }
+                "getColors" => return Ok(Some(heap.get_field(r, "colors"))),
+                "setDefaultColor" => {
+                    let c = args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                    heap.set_field(r, "defaultColor", JavaValue::Int(c));
+                    return Ok(None);
+                }
+                "getDefaultColor" => {
+                    let c = heap.get_field(r, "defaultColor").as_int().unwrap_or(-1);
+                    return Ok(Some(JavaValue::Int(c)));
+                }
+                "getVertexCount" => {
+                    let count = heap
+                        .get_field(r, "positions")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|pid| heap.get_field(pid, "vertexCount").as_int().ok())
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(count)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/TriangleStripArray"
+            || cls == "javax/microedition/m3g/IndexBuffer"
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(first_arg) = args.first() {
+                        match first_arg {
+                            JavaValue::Int(first_idx) => {
+                                heap.set_field(r, "firstIndex", JavaValue::Int(*first_idx));
+                            }
+                            JavaValue::Object(Some(indices_id)) => {
+                                heap.set_field(
+                                    r,
+                                    "indices",
+                                    JavaValue::Object(Some(*indices_id)),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(strips_arg) = args.get(1) {
+                        heap.set_field(r, "stripLengths", *strips_arg);
+                    }
+                    return Ok(None);
+                }
+                "getIndexCount" => {
+                    let count = heap
+                        .get_field(r, "stripLengths")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|sid| match heap.get(sid) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => {
+                                Some(v.iter().map(|&l| (l - 2).max(0) * 3).sum::<i32>())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(count)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Image2D" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    let fmt = args.first().and_then(|v| v.as_int().ok()).unwrap_or(99);
+                    heap.set_field(r, "format", JavaValue::Int(fmt));
+                    if args.len() == 2 {
+                        if let Some(img_obj) = args.get(1).and_then(|v| v.as_object().ok()).flatten() {
+                            if let Some(img) = context.images.get(&img_obj) {
+                                heap.set_field(r, "width", JavaValue::Int(img.width));
+                                heap.set_field(r, "height", JavaValue::Int(img.height));
+                            }
+                            heap.set_field(r, "image", JavaValue::Object(Some(img_obj)));
+                        }
+                    } else if args.len() >= 3 {
+                        let w = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(16).max(1);
+                        let h = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(16).max(1);
+                        heap.set_field(r, "width", JavaValue::Int(w));
+                        heap.set_field(r, "height", JavaValue::Int(h));
+                    }
+                    return Ok(None);
+                }
+                "getWidth" => {
+                    let w = heap.get_field(r, "width").as_int().unwrap_or(16);
+                    return Ok(Some(JavaValue::Int(w)));
+                }
+                "getHeight" => {
+                    let h = heap.get_field(r, "height").as_int().unwrap_or(16);
+                    return Ok(Some(JavaValue::Int(h)));
+                }
+                "getFormat" => {
+                    let f = heap.get_field(r, "format").as_int().unwrap_or(99);
+                    return Ok(Some(JavaValue::Int(f)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Texture2D" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" | "setImage" => {
+                    if let Some(img2d) = args.first() {
+                        heap.set_field(r, "image2D", *img2d);
+                    }
+                    return Ok(None);
+                }
+                "getImage" => return Ok(Some(heap.get_field(r, "image2D"))),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Appearance" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => return Ok(None),
+                "setTexture" => {
+                    if let Some(tex) = args.get(1) {
+                        heap.set_field(r, "texture0", *tex);
+                    }
+                    return Ok(None);
+                }
+                "getTexture" => return Ok(Some(heap.get_field(r, "texture0"))),
+                "setPolygonMode" => {
+                    if let Some(pm) = args.first() {
+                        heap.set_field(r, "polygonMode", *pm);
+                    }
+                    return Ok(None);
+                }
+                "getPolygonMode" => return Ok(Some(heap.get_field(r, "polygonMode"))),
+                "setCompositingMode" => {
+                    if let Some(cm) = args.first() {
+                        heap.set_field(r, "compositingMode", *cm);
+                    }
+                    return Ok(None);
+                }
+                "getCompositingMode" => return Ok(Some(heap.get_field(r, "compositingMode"))),
+                "setMaterial" => {
+                    if let Some(m) = args.first() {
+                        heap.set_field(r, "material", *m);
+                    }
+                    return Ok(None);
+                }
+                "getMaterial" => return Ok(Some(heap.get_field(r, "material"))),
+                _ => return Ok(None),
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Mesh"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Mesh")
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(vb) = args.first() {
+                        heap.set_field(r, "vertexBuffer", *vb);
+                    }
+                    if let Some(ib) = args.get(1) {
+                        heap.set_field(r, "indexBuffer", *ib);
+                    }
+                    if let Some(ap) = args.get(2) {
+                        heap.set_field(r, "appearance", *ap);
+                    }
+                    return Ok(None);
+                }
+                "getVertexBuffer" => return Ok(Some(heap.get_field(r, "vertexBuffer"))),
+                "getIndexBuffer" => return Ok(Some(heap.get_field(r, "indexBuffer"))),
+                "getAppearance" => return Ok(Some(heap.get_field(r, "appearance"))),
+                "setAppearance" => {
+                    if let Some(ap) = args.get(1) {
+                        heap.set_field(r, "appearance", *ap);
+                    }
+                    return Ok(None);
+                }
+                "getSubmeshCount" => return Ok(Some(JavaValue::Int(1))),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Graphics3D" {
+            match method_name {
+                "getInstance" => {
+                    let inst = heap.alloc_instance("javax/microedition/m3g/Graphics3D");
+                    return Ok(Some(JavaValue::Object(Some(inst))));
+                }
+                "bindTarget" => {
+                    let target_obj = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let mut bound = GraphicsTarget::Display;
+                    if let Some(tid) = target_obj {
+                        if let Some(gc) = context.graphics_contexts.get(&tid) {
+                            bound = gc.target;
+                        } else if context.images.contains_key(&tid) {
+                            bound = GraphicsTarget::Image(tid);
+                        } else if context.game_canvas_buffers.contains_key(&tid) {
+                            bound = GraphicsTarget::GameCanvas(tid);
+                        }
+                    }
+                    let (tw, th) = match bound {
+                        GraphicsTarget::Image(iid) => context
+                            .images
+                            .get(&iid)
+                            .map(|im| (im.width, im.height))
+                            .unwrap_or((context.screen_width as i32, context.screen_height as i32)),
+                        _ => (context.screen_width as i32, context.screen_height as i32),
+                    };
+                    context.renderer_3d.resize(tw, th);
+                    context.renderer_3d.clear_depth();
+                    context.m3g_bound_target = Some(bound);
+                    return Ok(None);
+                }
+                "releaseTarget" => {
+                    context.m3g_bound_target = None;
+                    return Ok(None);
+                }
+                "setViewport" => {
+                    let x = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let y = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let w = args
+                        .get(2)
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(context.screen_width as i32);
+                    let h = args
+                        .get(3)
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(context.screen_height as i32);
+                    context.renderer_3d.set_viewport(x, y, w, h);
+                    return Ok(None);
+                }
+                "setCamera" => {
+                    if let Some(cam_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(&proj) = context.m3g_transforms.get(&cam_id) {
+                            context.renderer_3d.camera_proj = proj;
+                        }
+                    }
+                    if let Some(tr_id) = args.get(1).and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(&(mut view)) = context.m3g_transforms.get(&tr_id) {
+                            view.invert();
+                            context.renderer_3d.camera_view = view;
+                        }
+                    } else {
+                        context.renderer_3d.camera_view = crate::m3d::Mat4::identity();
+                    }
+                    return Ok(None);
+                }
+                "clear" => {
+                    let target = context
+                        .m3g_bound_target
+                        .unwrap_or(GraphicsTarget::Display);
+                    let mut clear_depth = true;
+                    let mut clear_color_rgba: Option<u32> = None;
+                    if let Some(bg_obj) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let color_enabled = heap
+                            .get_field(bg_obj, "colorClearEnable")
+                            .as_int()
+                            .unwrap_or(1)
+                            != 0;
+                        clear_depth = heap
+                            .get_field(bg_obj, "depthClearEnable")
+                            .as_int()
+                            .unwrap_or(1)
+                            != 0;
+                        if color_enabled {
+                            let argb =
+                                heap.get_field(bg_obj, "color").as_int().unwrap_or(0) as u32;
+                            if argb != 0 {
+                                let a = ((argb >> 24) & 0xFF) as u8;
+                                let r = ((argb >> 16) & 0xFF) as u8;
+                                let g = ((argb >> 8) & 0xFF) as u8;
+                                let b = (argb & 0xFF) as u8;
+                                clear_color_rgba =
+                                    Some(make_rgba(r, g, b, if a == 0 { 255 } else { a }));
+                            }
+                        }
+                    }
+                    if clear_depth {
+                        context.renderer_3d.clear_depth();
+                    }
+                    if let Some(rgba) = clear_color_rgba {
+                        let renderer_clone = context.renderer_3d.clone();
+                        with_graphics_target_mut(context, target, |buf| {
+                            renderer_clone.clear_color(buf, rgba);
+                        });
+                    }
+                    return Ok(None);
+                }
+                "render" => {
+                    let target = context
+                        .m3g_bound_target
+                        .unwrap_or(GraphicsTarget::Display);
+
+                    let render_vb_ib = |vb_id: ObjectId,
+                                        ib_id: ObjectId,
+                                        ap_id: Option<ObjectId>,
+                                        model_mat: crate::m3d::Mat4,
+                                        heap: &Heap,
+                                        context: &mut VmContext| {
+                        let pos_id = match heap
+                            .get_field(vb_id, "positions")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                        {
+                            Some(id) => id,
+                            None => return,
+                        };
+                        let v_count = heap
+                            .get_field(pos_id, "vertexCount")
+                            .as_int()
+                            .unwrap_or(0) as usize;
+                        if v_count == 0 {
+                            return;
+                        }
+                        let pos_comps = heap
+                            .get_field(pos_id, "componentCount")
+                            .as_int()
+                            .unwrap_or(3)
+                            .max(1) as usize;
+                        let pos_scale =
+                            heap.get_field(vb_id, "posScale").as_float().unwrap_or(1.0);
+                        let pos_bx = heap.get_field(vb_id, "posBiasX").as_float().unwrap_or(0.0);
+                        let pos_by = heap.get_field(vb_id, "posBiasY").as_float().unwrap_or(0.0);
+                        let pos_bz = heap.get_field(vb_id, "posBiasZ").as_float().unwrap_or(0.0);
+                        let pos_data: Vec<f32> = heap
+                            .get_field(pos_id, "data")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|did| match heap.get(did) {
+                                Some(ObjectData::Array(ArrayData::Float(f))) => Some(f.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+
+                        let tex_id = heap
+                            .get_field(vb_id, "texCoords")
+                            .as_object()
+                            .ok()
+                            .flatten();
+                        let tex_scale =
+                            heap.get_field(vb_id, "texScale").as_float().unwrap_or(1.0);
+                        let tex_bu = heap.get_field(vb_id, "texBiasU").as_float().unwrap_or(0.0);
+                        let tex_bv = heap.get_field(vb_id, "texBiasV").as_float().unwrap_or(0.0);
+                        let (tex_comps, tex_data): (usize, Vec<f32>) = tex_id
+                            .map(|tid| {
+                                let c = heap
+                                    .get_field(tid, "componentCount")
+                                    .as_int()
+                                    .unwrap_or(2)
+                                    .max(1) as usize;
+                                let d = heap
+                                    .get_field(tid, "data")
+                                    .as_object()
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|did| match heap.get(did) {
+                                        Some(ObjectData::Array(ArrayData::Float(f))) => {
+                                            Some(f.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                (c, d)
+                            })
+                            .unwrap_or((2, Vec::new()));
+
+                        let def_argb =
+                            heap.get_field(vb_id, "defaultColor").as_int().unwrap_or(-1) as u32;
+                        let da = ((def_argb >> 24) & 0xFF) as u8;
+                        let dr = ((def_argb >> 16) & 0xFF) as u8;
+                        let dg = ((def_argb >> 8) & 0xFF) as u8;
+                        let db = (def_argb & 0xFF) as u8;
+                        let def_rgba = make_rgba(dr, dg, db, if da == 0 { 255 } else { da });
+
+                        let mut vertices = Vec::with_capacity(v_count);
+                        for i in 0..v_count {
+                            let pi = i * pos_comps;
+                            let px = pos_data.get(pi).copied().unwrap_or(0.0) * pos_scale + pos_bx;
+                            let py =
+                                pos_data.get(pi + 1).copied().unwrap_or(0.0) * pos_scale + pos_by;
+                            let pz = if pos_comps >= 3 {
+                                pos_data.get(pi + 2).copied().unwrap_or(0.0) * pos_scale + pos_bz
+                            } else {
+                                pos_bz
+                            };
+                            let ti = i * tex_comps;
+                            let u =
+                                tex_data.get(ti).copied().unwrap_or(0.0) * tex_scale + tex_bu;
+                            let v = tex_data.get(ti + 1).copied().unwrap_or(0.0) * tex_scale
+                                + tex_bv;
+                            vertices.push(crate::m3d::Vertex3D {
+                                pos: [px, py, pz],
+                                uv: [u, v],
+                                color: def_rgba,
+                            });
+                        }
+
+                        let strip_lengths: Vec<i32> = heap
+                            .get_field(ib_id, "stripLengths")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|sid| match heap.get(sid) {
+                                Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let explicit_indices: Option<Vec<i32>> = heap
+                            .get_field(ib_id, "indices")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|iid| match heap.get(iid) {
+                                Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                                _ => None,
+                            });
+                        let mut cur_idx =
+                            heap.get_field(ib_id, "firstIndex").as_int().unwrap_or(0).max(0)
+                                as usize;
+
+                        let tex_img: Option<Image> = ap_id
+                            .and_then(|aid| heap.get_field(aid, "texture0").as_object().ok().flatten())
+                            .and_then(|t2d| heap.get_field(t2d, "image2D").as_object().ok().flatten())
+                            .and_then(|i2d| heap.get_field(i2d, "image").as_object().ok().flatten())
+                            .and_then(|imid| context.images.get(&imid).cloned());
+
+                        let mvp = context
+                            .renderer_3d
+                            .camera_proj
+                            .mul(&context.renderer_3d.camera_view)
+                            .mul(&model_mat);
+
+                        let mut renderer = context.renderer_3d.clone();
+                        with_graphics_target_mut(context, target, |buf| {
+                            for len in strip_lengths {
+                                let len = len.max(0) as usize;
+                                if len >= 3 {
+                                    for j in 0..(len - 2) {
+                                        let (i0, i1, i2) = if let Some(ref inds) = explicit_indices {
+                                            let a = inds.get(cur_idx + j).copied().unwrap_or(0) as usize;
+                                            let b =
+                                                inds.get(cur_idx + j + 1).copied().unwrap_or(0) as usize;
+                                            let c =
+                                                inds.get(cur_idx + j + 2).copied().unwrap_or(0) as usize;
+                                            if j % 2 == 0 { (a, b, c) } else { (b, a, c) }
+                                        } else {
+                                            let a = cur_idx + j;
+                                            let b = cur_idx + j + 1;
+                                            let c = cur_idx + j + 2;
+                                            if j % 2 == 0 { (a, b, c) } else { (b, a, c) }
+                                        };
+                                        if i0 < vertices.len()
+                                            && i1 < vertices.len()
+                                            && i2 < vertices.len()
+                                        {
+                                            renderer.draw_triangle(
+                                                buf,
+                                                &vertices[i0],
+                                                &vertices[i1],
+                                                &vertices[i2],
+                                                &mvp,
+                                                tex_img.as_ref(),
+                                                true,
+                                                true,
+                                                162,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                cur_idx += len;
+                            }
+                        });
+                        context.renderer_3d = renderer;
+                    };
+
+                    if args.len() >= 3 {
+                        let vb_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
+                        let ib_opt = args.get(1).and_then(|v| v.as_object().ok()).flatten();
+                        let ap_opt = args.get(2).and_then(|v| v.as_object().ok()).flatten();
+                        let tr_mat = args
+                            .get(3)
+                            .and_then(|v| v.as_object().ok())
+                            .flatten()
+                            .and_then(|tid| context.m3g_transforms.get(&tid).copied())
+                            .unwrap_or_default();
+                        if let (Some(vb_id), Some(ib_id)) = (vb_opt, ib_opt) {
+                            render_vb_ib(vb_id, ib_id, ap_opt, tr_mat, heap, context);
+                        }
+                    } else if let Some(root_id) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    {
+                        let base_tr = args
+                            .get(1)
+                            .and_then(|v| v.as_object().ok())
+                            .flatten()
+                            .and_then(|tid| context.m3g_transforms.get(&tid).copied())
+                            .unwrap_or_default();
+                        let mut queue = vec![root_id];
+                        let mut visited = std::collections::HashSet::new();
+                        while let Some(node_id) = queue.pop() {
+                            if !visited.insert(node_id) {
+                                continue;
+                            }
+                            if let Some(children) = context.m3g_children.get(&node_id).cloned() {
+                                for c in children {
+                                    queue.push(c);
+                                }
+                            }
+                            let vb_opt = heap
+                                .get_field(node_id, "vertexBuffer")
+                                .as_object()
+                                .ok()
+                                .flatten();
+                            let ib_opt = heap
+                                .get_field(node_id, "indexBuffer")
+                                .as_object()
+                                .ok()
+                                .flatten();
+                            let ap_opt = heap
+                                .get_field(node_id, "appearance")
+                                .as_object()
+                                .ok()
+                                .flatten();
+                            if let (Some(vb_id), Some(ib_id)) = (vb_opt, ib_opt) {
+                                let node_tr = context
+                                    .m3g_transforms
+                                    .get(&node_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                render_vb_ib(
+                                    vb_id,
+                                    ib_id,
+                                    ap_opt,
+                                    base_tr.mul(&node_tr),
+                                    heap,
+                                    context,
+                                );
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        // MascotCapsule Micro3D v3 (com/mascotcapsule/micro3d/v3/*)
+        if cls == "com/mascotcapsule/micro3d/v3/Util3D" {
+            match method_name {
+                "sin" => {
+                    let a = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(crate::m3d::MascotUtil3D::sin(a))));
+                }
+                "cos" => {
+                    let a = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(crate::m3d::MascotUtil3D::cos(a))));
+                }
+                "sqrt" => {
+                    let x = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(crate::m3d::MascotUtil3D::sqrt(x))));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/Vector3D" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if args.len() >= 3 {
+                        let x = args[0].as_int().unwrap_or(0);
+                        let y = args[1].as_int().unwrap_or(0);
+                        let z = args[2].as_int().unwrap_or(0);
+                        heap.set_field(r, "x", JavaValue::Int(x));
+                        heap.set_field(r, "y", JavaValue::Int(y));
+                        heap.set_field(r, "z", JavaValue::Int(z));
+                    } else if let Some(other_id) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    {
+                        let x = heap.get_field(other_id, "x").as_int().unwrap_or(0);
+                        let y = heap.get_field(other_id, "y").as_int().unwrap_or(0);
+                        let z = heap.get_field(other_id, "z").as_int().unwrap_or(0);
+                        heap.set_field(r, "x", JavaValue::Int(x));
+                        heap.set_field(r, "y", JavaValue::Int(y));
+                        heap.set_field(r, "z", JavaValue::Int(z));
+                    }
+                    return Ok(None);
+                }
+                "getX" => return Ok(Some(heap.get_field(r, "x"))),
+                "getY" => return Ok(Some(heap.get_field(r, "y"))),
+                "getZ" => return Ok(Some(heap.get_field(r, "z"))),
+                "setX" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "x", *v);
+                    }
+                    return Ok(None);
+                }
+                "setY" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "y", *v);
+                    }
+                    return Ok(None);
+                }
+                "setZ" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "z", *v);
+                    }
+                    return Ok(None);
+                }
+                "set" => {
+                    if args.len() >= 3 {
+                        heap.set_field(r, "x", args[0]);
+                        heap.set_field(r, "y", args[1]);
+                        heap.set_field(r, "z", args[2]);
+                    } else if let Some(other_id) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    {
+                        let x = heap.get_field(other_id, "x");
+                        let y = heap.get_field(other_id, "y");
+                        let z = heap.get_field(other_id, "z");
+                        heap.set_field(r, "x", x);
+                        heap.set_field(r, "y", y);
+                        heap.set_field(r, "z", z);
+                    }
+                    return Ok(None);
+                }
+                "unit" => {
+                    let x = heap.get_field(r, "x").as_int().unwrap_or(0) as f64;
+                    let y = heap.get_field(r, "y").as_int().unwrap_or(0) as f64;
+                    let z = heap.get_field(r, "z").as_int().unwrap_or(0) as f64;
+                    let len = (x * x + y * y + z * z).sqrt();
+                    if len > 1e-6 {
+                        heap.set_field(r, "x", JavaValue::Int(((x * 4096.0) / len).round() as i32));
+                        heap.set_field(r, "y", JavaValue::Int(((y * 4096.0) / len).round() as i32));
+                        heap.set_field(r, "z", JavaValue::Int(((z * 4096.0) / len).round() as i32));
+                    }
+                    return Ok(None);
+                }
+                "innerProduct" => {
+                    if args.len() == 2 {
+                        let a = args[0].as_object().ok().flatten().unwrap_or(r);
+                        let b = args[1].as_object().ok().flatten().unwrap_or(r);
+                        let ax = heap.get_field(a, "x").as_int().unwrap_or(0) as i64;
+                        let ay = heap.get_field(a, "y").as_int().unwrap_or(0) as i64;
+                        let az = heap.get_field(a, "z").as_int().unwrap_or(0) as i64;
+                        let bx = heap.get_field(b, "x").as_int().unwrap_or(0) as i64;
+                        let by = heap.get_field(b, "y").as_int().unwrap_or(0) as i64;
+                        let bz = heap.get_field(b, "z").as_int().unwrap_or(0) as i64;
+                        return Ok(Some(JavaValue::Int((ax * bx + ay * by + az * bz) as i32)));
+                    } else if let Some(b) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let ax = heap.get_field(r, "x").as_int().unwrap_or(0) as i64;
+                        let ay = heap.get_field(r, "y").as_int().unwrap_or(0) as i64;
+                        let az = heap.get_field(r, "z").as_int().unwrap_or(0) as i64;
+                        let bx = heap.get_field(b, "x").as_int().unwrap_or(0) as i64;
+                        let by = heap.get_field(b, "y").as_int().unwrap_or(0) as i64;
+                        let bz = heap.get_field(b, "z").as_int().unwrap_or(0) as i64;
+                        return Ok(Some(JavaValue::Int((ax * bx + ay * by + az * bz) as i32)));
+                    }
+                    return Ok(Some(JavaValue::Int(0)));
+                }
+                "outerProduct" => {
+                    let (a, b) = if args.len() >= 2 {
+                        (
+                            args[0].as_object().ok().flatten().unwrap_or(r),
+                            args[1].as_object().ok().flatten().unwrap_or(r),
+                        )
+                    } else {
+                        (
+                            r,
+                            args.first()
+                                .and_then(|v| v.as_object().ok())
+                                .flatten()
+                                .unwrap_or(r),
+                        )
+                    };
+                    let ax = heap.get_field(a, "x").as_int().unwrap_or(0) as i64;
+                    let ay = heap.get_field(a, "y").as_int().unwrap_or(0) as i64;
+                    let az = heap.get_field(a, "z").as_int().unwrap_or(0) as i64;
+                    let bx = heap.get_field(b, "x").as_int().unwrap_or(0) as i64;
+                    let by = heap.get_field(b, "y").as_int().unwrap_or(0) as i64;
+                    let bz = heap.get_field(b, "z").as_int().unwrap_or(0) as i64;
+                    heap.set_field(r, "x", JavaValue::Int((ay * bz - az * by) as i32));
+                    heap.set_field(r, "y", JavaValue::Int((az * bx - ax * bz) as i32));
+                    heap.set_field(r, "z", JavaValue::Int((ax * by - ay * bx) as i32));
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/AffineTrans" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            let init_identity = |id: ObjectId, heap: &mut Heap| {
+                heap.set_field(id, "m00", JavaValue::Int(4096));
+                heap.set_field(id, "m01", JavaValue::Int(0));
+                heap.set_field(id, "m02", JavaValue::Int(0));
+                heap.set_field(id, "m03", JavaValue::Int(0));
+                heap.set_field(id, "m10", JavaValue::Int(0));
+                heap.set_field(id, "m11", JavaValue::Int(4096));
+                heap.set_field(id, "m12", JavaValue::Int(0));
+                heap.set_field(id, "m13", JavaValue::Int(0));
+                heap.set_field(id, "m20", JavaValue::Int(0));
+                heap.set_field(id, "m21", JavaValue::Int(0));
+                heap.set_field(id, "m22", JavaValue::Int(4096));
+                heap.set_field(id, "m23", JavaValue::Int(0));
+            };
+            match method_name {
+                "<init>" | "setIdentity" => {
+                    init_identity(r, heap);
+                    return Ok(None);
+                }
+                "transform" | "transPoint" => {
+                    if let Some(v_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let vx = heap.get_field(v_id, "x").as_int().unwrap_or(0) as i64;
+                        let vy = heap.get_field(v_id, "y").as_int().unwrap_or(0) as i64;
+                        let vz = heap.get_field(v_id, "z").as_int().unwrap_or(0) as i64;
+                        let m00 = heap.get_field(r, "m00").as_int().unwrap_or(4096) as i64;
+                        let m01 = heap.get_field(r, "m01").as_int().unwrap_or(0) as i64;
+                        let m02 = heap.get_field(r, "m02").as_int().unwrap_or(0) as i64;
+                        let m03 = heap.get_field(r, "m03").as_int().unwrap_or(0) as i64;
+                        let m10 = heap.get_field(r, "m10").as_int().unwrap_or(0) as i64;
+                        let m11 = heap.get_field(r, "m11").as_int().unwrap_or(4096) as i64;
+                        let m12 = heap.get_field(r, "m12").as_int().unwrap_or(0) as i64;
+                        let m13 = heap.get_field(r, "m13").as_int().unwrap_or(0) as i64;
+                        let m20 = heap.get_field(r, "m20").as_int().unwrap_or(0) as i64;
+                        let m21 = heap.get_field(r, "m21").as_int().unwrap_or(0) as i64;
+                        let m22 = heap.get_field(r, "m22").as_int().unwrap_or(4096) as i64;
+                        let m23 = heap.get_field(r, "m23").as_int().unwrap_or(0) as i64;
+                        let ox = ((m00 * vx + m01 * vy + m02 * vz + 2048) >> 12) + m03;
+                        let oy = ((m10 * vx + m11 * vy + m12 * vz + 2048) >> 12) + m13;
+                        let oz = ((m20 * vx + m21 * vy + m22 * vz + 2048) >> 12) + m23;
+                        let out_id = args
+                            .get(1)
+                            .and_then(|v| v.as_object().ok())
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                heap.alloc_instance("com/mascotcapsule/micro3d/v3/Vector3D")
+                            });
+                        heap.set_field(out_id, "x", JavaValue::Int(ox as i32));
+                        heap.set_field(out_id, "y", JavaValue::Int(oy as i32));
+                        heap.set_field(out_id, "z", JavaValue::Int(oz as i32));
+                        return Ok(Some(JavaValue::Object(Some(out_id))));
+                    }
+                    let out_id = heap.alloc_instance("com/mascotcapsule/micro3d/v3/Vector3D");
+                    return Ok(Some(JavaValue::Object(Some(out_id))));
+                }
+                "rotationX" | "setRotationX" => {
+                    let a = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let s = crate::m3d::MascotUtil3D::sin(a);
+                    let c = crate::m3d::MascotUtil3D::cos(a);
+                    init_identity(r, heap);
+                    heap.set_field(r, "m11", JavaValue::Int(c));
+                    heap.set_field(r, "m12", JavaValue::Int(-s));
+                    heap.set_field(r, "m21", JavaValue::Int(s));
+                    heap.set_field(r, "m22", JavaValue::Int(c));
+                    return Ok(None);
+                }
+                "rotationY" | "setRotationY" => {
+                    let a = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let s = crate::m3d::MascotUtil3D::sin(a);
+                    let c = crate::m3d::MascotUtil3D::cos(a);
+                    init_identity(r, heap);
+                    heap.set_field(r, "m00", JavaValue::Int(c));
+                    heap.set_field(r, "m02", JavaValue::Int(s));
+                    heap.set_field(r, "m20", JavaValue::Int(-s));
+                    heap.set_field(r, "m22", JavaValue::Int(c));
+                    return Ok(None);
+                }
+                "rotationZ" | "setRotationZ" => {
+                    let a = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let s = crate::m3d::MascotUtil3D::sin(a);
+                    let c = crate::m3d::MascotUtil3D::cos(a);
+                    init_identity(r, heap);
+                    heap.set_field(r, "m00", JavaValue::Int(c));
+                    heap.set_field(r, "m01", JavaValue::Int(-s));
+                    heap.set_field(r, "m10", JavaValue::Int(s));
+                    heap.set_field(r, "m11", JavaValue::Int(c));
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -9553,59 +11848,11 @@ impl NativeBridge {
     }
 
     fn decode_string_bytes(bytes: &[u8], enc: Option<&str>) -> String {
-        let is_cp1251 = enc
-            .map(|e| e.eq_ignore_ascii_case("windows-1251") || e.eq_ignore_ascii_case("cp1251"))
-            .unwrap_or(false);
-        if is_cp1251 {
-            let mut s = String::with_capacity(bytes.len());
-            for &b in bytes {
-                if b < 0x80 {
-                    s.push(b as char);
-                } else if b == 0xA8 {
-                    s.push('Ё');
-                } else if b == 0xB8 {
-                    s.push('ё');
-                } else if b >= 0xC0 {
-                    // 0xC0..=0xFF map to 0x0410..=0x044F
-                    if let Some(c) = char::from_u32(0x0410 + (b - 0xC0) as u32) {
-                        s.push(c);
-                    } else {
-                        s.push('?');
-                    }
-                } else {
-                    s.push('?');
-                }
-            }
-            s
-        } else {
-            String::from_utf8_lossy(bytes).to_string()
-        }
+        crate::cldc::encoding::decode_bytes(bytes, enc.unwrap_or("UTF-8"))
     }
 
     fn encode_string_bytes(s: &str, enc: Option<&str>) -> Vec<u8> {
-        let is_cp1251 = enc
-            .map(|e| e.eq_ignore_ascii_case("windows-1251") || e.eq_ignore_ascii_case("cp1251"))
-            .unwrap_or(false);
-        if is_cp1251 {
-            let mut bytes = Vec::with_capacity(s.len());
-            for c in s.chars() {
-                let u = c as u32;
-                if u < 0x80 {
-                    bytes.push(u as u8);
-                } else if c == 'Ё' {
-                    bytes.push(0xA8);
-                } else if c == 'ё' {
-                    bytes.push(0xB8);
-                } else if (0x0410..=0x044F).contains(&u) {
-                    bytes.push((0xC0 + (u - 0x0410)) as u8);
-                } else {
-                    bytes.push(b'?');
-                }
-            }
-            bytes
-        } else {
-            s.as_bytes().to_vec()
-        }
+        crate::cldc::encoding::encode_string(s, enc.unwrap_or("UTF-8"))
     }
 
     pub fn java_objects_equal(heap: &Heap, a: Option<ObjectId>, b: Option<ObjectId>) -> bool {

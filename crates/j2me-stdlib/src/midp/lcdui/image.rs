@@ -1,8 +1,75 @@
-#[derive(Debug, Clone)]
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
+
+/// Copy-on-write pixel buffer backed by `Arc<Vec<u32>>`.
+/// Cloning `Image` (e.g. across `drawImage`, `drawRegion`, `Sprite.paint`, `TiledLayer.paint`)
+/// is an O(1) atomic reference count bump with zero heap allocation, while mutating a mutable
+/// offscreen `Image` via `DerefMut` uses `Arc::make_mut`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PixelBuffer(pub Arc<Vec<u32>>);
+
+impl PixelBuffer {
+    #[inline]
+    pub fn new(vec: Vec<u32>) -> Self {
+        Self(Arc::new(vec))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        self.0.as_slice()
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u32] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
+impl From<Vec<u32>> for PixelBuffer {
+    #[inline]
+    fn from(v: Vec<u32>) -> Self {
+        Self::new(v)
+    }
+}
+
+impl Deref for PixelBuffer {
+    type Target = [u32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u32] {
+        self.0.as_slice()
+    }
+}
+
+impl DerefMut for PixelBuffer {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u32] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
+impl serde::Serialize for PixelBuffer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PixelBuffer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let vec = Vec::<u32>::deserialize(deserializer)?;
+        Ok(Self::new(vec))
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Image {
     pub width: i32,
     pub height: i32,
-    pub pixels: Vec<u32>, // RGBA8888 (in memory: byte 0=R, 1=G, 2=B, 3=A)
+    pub pixels: PixelBuffer, // RGBA8888 (in memory: byte 0=R, 1=G, 2=B, 3=A)
     pub is_mutable: bool,
 }
 
@@ -28,7 +95,7 @@ impl Image {
         Self {
             width: w,
             height: h,
-            pixels: vec![make_rgba(255, 255, 255, 255); size], // Default white
+            pixels: PixelBuffer::new(vec![make_rgba(255, 255, 255, 255); size]), // Default white
             is_mutable: true,
         }
     }
@@ -45,7 +112,7 @@ impl Image {
         Self {
             width: w,
             height: h,
-            pixels: vec![pixel; size],
+            pixels: PixelBuffer::new(vec![pixel; size]),
             is_mutable: true,
         }
     }
@@ -54,7 +121,7 @@ impl Image {
         Self {
             width: width.max(1),
             height: height.max(1),
-            pixels,
+            pixels: PixelBuffer::new(pixels),
             is_mutable: false,
         }
     }
@@ -64,17 +131,45 @@ impl Image {
         if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
             Self::decode_png_non_strict(bytes)
         } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-            let (w, h) = Self::decode_jpeg_dimensions(bytes).unwrap_or((176, 208));
-            let pixels = vec![0xFF202020; (w * h) as usize];
-            Ok(Self {
-                width: w,
-                height: h,
-                is_mutable: false,
-                pixels,
-            })
+            Self::decode_jpeg(bytes)
         } else {
             Err("Unsupported image format".to_string())
         }
+    }
+
+    fn decode_jpeg(bytes: &[u8]) -> Result<Self, String> {
+        let options = DecoderOptions::default()
+            .jpeg_set_out_colorspace(ColorSpace::RGBA)
+            .set_strict_mode(false);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        if let Ok(rgba_bytes) = decoder.decode() {
+            if let Some(info) = decoder.info() {
+                let w = (info.width as i32).max(1);
+                let h = (info.height as i32).max(1);
+                let total = (w as usize) * (h as usize);
+                let mut pixels = Vec::with_capacity(total);
+                if rgba_bytes.len() >= total * 4 {
+                    for chunk in rgba_bytes.as_chunks::<4>().0.iter().take(total) {
+                        pixels.push(make_rgba(chunk[0], chunk[1], chunk[2], chunk[3]));
+                    }
+                    return Ok(Self::new_immutable(w, h, pixels));
+                } else if rgba_bytes.len() >= total * 3 {
+                    for chunk in rgba_bytes.as_chunks::<3>().0.iter().take(total) {
+                        pixels.push(make_rgba(chunk[0], chunk[1], chunk[2], 255));
+                    }
+                    return Ok(Self::new_immutable(w, h, pixels));
+                } else if rgba_bytes.len() >= total {
+                    for &luma in rgba_bytes.iter().take(total) {
+                        pixels.push(make_rgba(luma, luma, luma, 255));
+                    }
+                    return Ok(Self::new_immutable(w, h, pixels));
+                }
+            }
+        }
+        // Fallback for header-only or truncated JPEG streams
+        let (w, h) = Self::decode_jpeg_dimensions(bytes).unwrap_or((176, 208));
+        let pixels = vec![0xFF202020; (w * h) as usize];
+        Ok(Self::new_immutable(w, h, pixels))
     }
 
     fn decode_jpeg_dimensions(bytes: &[u8]) -> Option<(i32, i32)> {
@@ -209,7 +304,7 @@ impl Image {
             _ => 1,
         };
 
-        let stride = (width as usize * bpp * bit_depth as usize + 7) / 8;
+        let stride = (width as usize * bpp * bit_depth as usize).div_ceil(8);
         let mut pixels = vec![0u32; (width * height) as usize];
         let mut prev_row = vec![0u8; stride];
         let mut cur_row = vec![0u8; stride];
@@ -394,7 +489,7 @@ impl Image {
         }
 
         let (target_w, target_h) = match transform {
-            4 | 5 | 6 | 7 => (h, w), // Rotated 90, 270 or transposed
+            4..=7 => (h, w), // Rotated 90, 270 or transposed
             _ => (w, h),
         };
 
@@ -423,6 +518,7 @@ impl Image {
         Ok(Self::new_immutable(target_w, target_h, out_pixels))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_rgb(
         &self,
         rgb_data: &mut [i32],

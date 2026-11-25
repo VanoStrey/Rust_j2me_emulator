@@ -22,7 +22,23 @@ impl GarbageCollector {
             if let Some(id) = t.java_thread_obj {
                 roots.push(id);
             }
+            match t.state {
+                crate::threads::green_thread::ThreadState::Waiting {
+                    monitor: Some(mon_id),
+                    ..
+                }
+                | crate::threads::green_thread::ThreadState::Blocked {
+                    monitor: mon_id, ..
+                } => {
+                    roots.push(mon_id);
+                }
+                _ => {}
+            }
+            roots.extend_from_slice(&t.pending_monitor_releases);
             for frame in &t.call_stack {
+                if let Some(mon_id) = frame.sync_monitor {
+                    roots.push(mon_id);
+                }
                 for val in &frame.stack {
                     if let JavaValue::Object(Some(id)) = val {
                         roots.push(*id);

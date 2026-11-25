@@ -8,6 +8,10 @@ description = "Native implementations and standard libraries for J2ME CLDC 1.1 /
 [dependencies]
 j2me-core = { path = "../j2me-core" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zune-jpeg = { version = "0.5", default-features = false }
+nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
+amr-nb = { version = "0.2", default-features = false }
 
 [dev-dependencies]

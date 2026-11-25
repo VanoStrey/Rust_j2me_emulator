@@ -70,10 +70,15 @@ pub struct AudioRingBuffer {
 
 impl AudioRingBuffer {
     pub fn new(sample_rate: u32) -> Self {
+        let sr = if sample_rate == 0 {
+            44100
+        } else {
+            sample_rate.min(192000)
+        };
         Self {
-            samples: VecDeque::with_capacity((sample_rate * 2) as usize),
-            sample_rate,
-            max_capacity: (sample_rate * 2) as usize,
+            samples: VecDeque::with_capacity((sr * 2) as usize),
+            sample_rate: sr,
+            max_capacity: (sr * 2) as usize,
             generated_samples: 0,
             consumed_samples: 0,
             dropped_samples: 0,
@@ -83,6 +88,25 @@ impl AudioRingBuffer {
             clipped_samples: 0,
             total_energy: 0.0,
             dc_blocker: DcBlockingFilter::new(0.995),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.peak_level = 0.0;
+        self.dc_blocker = DcBlockingFilter::new(0.995);
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = if sample_rate == 0 {
+            44100
+        } else {
+            sample_rate.clamp(8000, 192000)
+        };
+        self.sample_rate = sr;
+        self.max_capacity = (sr * 2) as usize;
+        while self.samples.len() > self.max_capacity {
+            self.samples.pop_front();
         }
     }
 
@@ -146,15 +170,18 @@ impl AudioRingBuffer {
     }
 
     pub fn synthesize_tone(&mut self, note: i32, duration_ms: i32, volume: i32) {
-        if duration_ms <= 0 {
+        if duration_ms <= 0 || self.sample_rate == 0 {
             return;
         }
+        let clamped_dur = duration_ms.min(2000);
         let freq = 440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0);
-        let num_samples = (self.sample_rate as f32 * (duration_ms as f32 / 1000.0)) as usize;
+        let num_samples = ((self.sample_rate as f32 * (clamped_dur as f32 / 1000.0)) as usize)
+            .min(self.max_capacity);
         let amp = (volume.clamp(0, 100) as f32 / 100.0) * 0.35;
 
         let attack_samples = (self.sample_rate as f32 * 0.010).min(num_samples as f32 / 4.0) as usize;
         let release_samples = (self.sample_rate as f32 * 0.015).min(num_samples as f32 / 4.0) as usize;
+        let existing_len = self.samples.len();
 
         for i in 0..num_samples {
             let env = if attack_samples > 0 && i < attack_samples {
@@ -166,7 +193,18 @@ impl AudioRingBuffer {
             };
             let t = i as f32 / self.sample_rate as f32;
             let sample = (amp * env * (2.0 * std::f32::consts::PI * freq * t).sin()).tanh();
-            self.write_sample(sample);
+            if i < existing_len {
+                if let Some(slot) = self.samples.get_mut(i) {
+                    let mixed = (*slot + sample).clamp(-1.0, 1.0);
+                    *slot = mixed;
+                    let abs = mixed.abs();
+                    if abs > self.peak_level {
+                        self.peak_level = abs;
+                    }
+                }
+            } else {
+                self.write_sample(sample);
+            }
         }
     }
 
@@ -194,10 +232,17 @@ pub struct Player {
 
 impl Player {
     pub fn new(id: i32, content_type: &str, media_data: Vec<u8>, sample_rate: u32) -> Self {
-        let is_midi = content_type.contains("midi")
+        let ct_lower = content_type.to_ascii_lowercase();
+        let is_midi = ct_lower.contains("midi")
             || (media_data.len() >= 4 && &media_data[0..4] == b"MThd");
         let is_wav =
-            content_type.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF");
+            ct_lower.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF");
+        let is_amr =
+            ct_lower.contains("amr") || (media_data.len() >= 6 && &media_data[0..6] == b"#!AMR\n");
+        let is_mp3 = ct_lower.contains("mp3")
+            || ct_lower.contains("mpeg")
+            || (media_data.len() >= 3 && &media_data[0..3] == b"ID3")
+            || (media_data.len() >= 2 && media_data[0] == 0xFF && (media_data[1] & 0xE0) == 0xE0);
 
         let midi_synth = if is_midi {
             match MidiSequence::parse(&media_data) {
@@ -210,6 +255,16 @@ impl Player {
 
         let wav_decoder = if is_wav {
             WavDecoder::parse(&media_data, sample_rate).ok()
+        } else if is_amr {
+            WavDecoder::parse_amr(&media_data, sample_rate).ok()
+        } else if is_mp3 {
+            WavDecoder::parse_mp3(&media_data, sample_rate).ok()
+        } else if !is_midi && !media_data.is_empty() {
+            // Best-effort probe for unlabeled audio streams
+            WavDecoder::parse(&media_data, sample_rate)
+                .or_else(|_| WavDecoder::parse_amr(&media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_mp3(&media_data, sample_rate))
+                .ok()
         } else {
             None
         };

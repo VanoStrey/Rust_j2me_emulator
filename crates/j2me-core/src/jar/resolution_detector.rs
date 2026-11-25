@@ -224,26 +224,29 @@ impl ResolutionDetector {
 
                 // Typical width is 3 or 4 digits (e.g. 128, 176, 240, 320, 480, 800)
                 if (3..=4).contains(&w_digits) {
-                    if let Ok(w) = s[start_w..end_w].parse::<u32>() {
-                        // Check separator: 'x', 'X', '×', '*', '_', '-'
-                        if i < len {
-                            let sep = chars[i];
-                            let is_sep = sep == 'x' || sep == 'X' || sep == '×' || sep == '*' || sep == '_' || sep == '-';
-                            if is_sep {
-                                i += 1; // skip separator
-                                let start_h = i;
-                                while i < len && chars[i].is_ascii_digit() {
-                                    i += 1;
-                                }
-                                let end_h = i;
-                                let h_digits = end_h - start_h;
-                                if (3..=4).contains(&h_digits) {
-                                    if let Ok(h) = s[start_h..end_h].parse::<u32>() {
-                                        // Validate dimensions: either in standard table or valid aspect range
-                                        if Self::is_plausible_resolution(w, h) {
-                                            return Some((w, h));
-                                        }
-                                    }
+                    let w = chars[start_w..end_w]
+                        .iter()
+                        .fold(0u32, |acc, &c| acc * 10 + (c as u32 - b'0' as u32));
+                    // Check separator: 'x', 'X', '×', '*', '_', '-'
+                    if i < len {
+                        let sep = chars[i];
+                        let is_sep =
+                            sep == 'x' || sep == 'X' || sep == '×' || sep == '*' || sep == '_' || sep == '-';
+                        if is_sep {
+                            i += 1; // skip separator
+                            let start_h = i;
+                            while i < len && chars[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            let end_h = i;
+                            let h_digits = end_h - start_h;
+                            if (3..=4).contains(&h_digits) {
+                                let h = chars[start_h..end_h]
+                                    .iter()
+                                    .fold(0u32, |acc, &c| acc * 10 + (c as u32 - b'0' as u32));
+                                // Validate dimensions: either in standard table or valid aspect range
+                                if Self::is_plausible_resolution(w, h) {
+                                    return Some((w, h));
                                 }
                             }
                         }
@@ -347,7 +350,7 @@ impl ResolutionDetector {
     fn parse_dimension_str(s: &str) -> Option<(u32, u32)> {
         let clean = s.trim();
         let parts: Vec<&str> = if clean.contains('x') || clean.contains('X') {
-            clean.split(|c| c == 'x' || c == 'X').collect()
+            clean.split(['x', 'X']).collect()
         } else if clean.contains('×') {
             clean.split('×').collect()
         } else if clean.contains(',') {
