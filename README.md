@@ -1,96 +1,80 @@
-# Rust J2ME Emulator (KVM & MIDP 2.0 / Nokia UI / MMAPI)
+# Rust J2ME Emulator (CLDC 1.1 / MIDP 2.0 / Nokia UI / JSR-135 / JSR-184 M3G)
 
-Высокопроизводительный, модульный, автономный эмулятор платформы **Java 2 Micro Edition (CLDC 1.1 / MIDP 2.0)**, полностью спроектированный и реализованный с нуля на языке **Rust**.
-
-Компилируется как в нативный бинарник (CLI-раннер, headless-тесты, бенчмаркинг), так и в **WebAssembly (`wasm32-unknown-unknown`)** с прямым доступом к общей памяти (Zero-Copy Shared Framebuffer) для работы в браузере со стабильными 60 FPS.
+Автономный модульный эмулятор платформы **Java 2 Micro Edition**, написанный на **Rust** (~50k SLOC across 4 workspace crates). Компилируется как в нативный бинарник (`j2me-cli` для headless-прогонов, сценарного оракула, фаззинга и пакетного аудита), так и в клиентский **WebAssembly (`wasm32-unknown-unknown`)** с Zero-Copy `RGBA8888` фреймбуфером.
 
 ---
 
-## Архитектура Workspace (Cargo Crates)
+## Каноническая документация (Omega Doc-First Architecture)
 
-```
+Вся разработка ведётся по принципу **Doc-First** (`Spec -> Failing Test -> Implementation -> Empirical Verification -> Doc Sync`):
+
+- [`AGENTS.md`](AGENTS.md) — быстрая топология файлов, архитектурные инварианты и словарь контрактов WASM C-ABI.
+- [`docs/00_OMEGA_VISION_AND_SCOPE.md`](docs/00_OMEGA_VISION_AND_SCOPE.md) — формальные критерии финала (`OMEGA-1..OMEGA-5`), профили телефонов и политика отказа от заглушек.
+- [`docs/01_SPEC_COMPLIANCE_MATRIX.md`](docs/01_SPEC_COMPLIANCE_MATRIX.md) — автогенерируемая по реальному коду матрица покрытия 129 классов J2ME (`scripts/generate_spec_matrix.py`).
+- [`docs/02_VM_MEMORY_AND_HOTPATH_SPEC.md`](docs/02_VM_MEMORY_AND_HOTPATH_SPEC.md) — спецификация безотказного интерпретатора, точного GC, `<clinit>`, мониторов, `SymbolId`/`FieldSlot` и формата `J2SS`.
+- [`docs/03_VERIFICATION_GATES_AND_ORACLE.md`](docs/03_VERIFICATION_GATES_AND_ORACLE.md) — автоматические гейты `G-01..G-08` и правила `PROVEN GAMEPLAY` с отрицательным контролем (`inputs: []`).
+- [`docs/04_REVERSE_ROADMAP_AND_BACKLOG.md`](docs/04_REVERSE_ROADMAP_AND_BACKLOG.md) — обратная декомпозиция и исполняемый бэклог `Stage 1 -> Stage 5`.
+- [`docs/independent_verification/00_FINAL_VERDICT.md`](docs/independent_verification/00_FINAL_VERDICT.md) — независимый состязательный аудит текущего состояния (`3 PROVEN GAMEPLAY`: *Bounce Tales*, *Gravity Defied*, *Doom RPG*; `5 PROVEN INPUT_SMOKE` в меню).
+
+---
+
+## Архитектура Workspace (`crates/`)
+
+```text
 Rust_j2me_emulator/
-├── Cargo.toml                         # Корневой workspace
+├── Cargo.toml                         # Корневой workspace (release: LTO, panic = "abort")
+├── AGENTS.md                          # Карта топологии и инвариантов
+├── docs/                              # Канонические спецификации (00..04), аудит и архив
+├── scripts/
+│   ├── agent_check.sh                 # Единый быстрый гейт верификации (G-01..G-05)
+│   └── generate_spec_matrix.py        # Программный инвентаризатор покрытия спецификаций
 ├── crates/
-│   ├── j2me-core/                     # no_std / чистый Rust: ядро VM и парсеры
-│   │   ├── src/classfile/             # JVM ClassFile, ConstantPool, Attributes, Preverification
-│   │   ├── src/jar/                   # In-Memory ZIP Reader & MANIFEST.MF parser
-│   │   ├── src/heap/                  # SlotMap / Arena Heap, ObjectId, Mark-and-Sweep GC
-│   │   ├── src/threads/               # Детерминированный Green Threads Scheduler
-│   │   └── src/vm/                    # Pre-decoded Instruction Stream & 200+ JVM Opcode Interpreter
-│   ├── j2me-stdlib/                   # Стандартные библиотеки и нативный мост (CLDC 1.1 + MIDP 2.0)
-│   │   ├── src/bridge/                # NativeBridge JNI Interceptor & VmContext
-│   │   ├── src/cldc/                  # java.lang, java.io, Windows-1251 / UTF-8 / ISO encodings
-│   │   ├── src/midp/                  # lcdui (Graphics, Image, Font), Game API (Sprite), RMS
-│   │   ├── src/nokia/                 # com.nokia.mid.ui (FullCanvas, DirectGraphics, DeviceControl)
-│   │   ├── src/media/                 # MMAPI (JSR-135): Manager, Player, PCM Tone Synthesizer
-│   │   ├── src/m3d/                   # 3D Stubs: Mascot Capsule v3 & JSR-184 M3G
-│   │   └── src/emulator.rs            # Главный координатор виртуальной машины
-│   ├── j2me-wasm/                     # Zero-Copy C-ABI / WASM экспорты для браузера
-│   └── j2me-cli/                      # Headless CLI раннер и верификационный тест-сьют
+│   ├── j2me-core/     (~8.0k SLOC)    # ClassFile/JAR/JAD, ClassLoader, Heap, GC, Green Threads, CLDC 1.1 VM
+│   ├── j2me-stdlib/   (~33.3k SLOC)   # NativeBridge, LCDUI, Game API, Nokia UI, RMS, MMAPI, M3G/Micro3D, J2SS
+│   ├── j2me-wasm/     (~1.2k SLOC)    # Безопасный C-ABI мост wasm32-unknown-unknown (RefCell WasmState)
+│   └── j2me-cli/      (~7.5k SLOC)    # Headless-раннер, сценарный оракул, фаззер и пакетный аудитор
 └── web/
-    ├── index.html                     # Ретро-интерфейс мобильного телефона с 60 FPS канвасом
-    └── j2me_wasm.wasm                 # Скомпилированный WASM бинарник (404 КБ)
+    ├── index.html                     # Браузерная оболочка эмулятора
+    ├── j2me_wasm.wasm                 # Релизный WASM-бинарник (~1.82 MB / ~1.74 MiB)
+    └── *.jar                          # Эталонные интеграционные ROM-архивы (не удалять)
 ```
 
 ---
 
-## Ключевые инженерные решения
+## Реализованные подсистемы и текущие метрики
 
-1. **Pre-decoded Threaded Instruction Stream**:
-   Байткод каждого метода парсится и предвычисляется один раз при загрузке. Все смещения `goto`/переходов преобразуются в прямые индексы инструкций, а индексы `ConstantPool` — в разрешенные строковые/числовые значения. Это устраняет строковые поиски в горячем цикле интерпретатора!
-2. **Кооперативный планировщик зеленых потоков (Green Threads Scheduler)**:
-   Поскольку стандартный браузерный WASM выполняется в одном потоке, эмулятор реализует детерминированный планировщик потоков внутри самой VM. Потоки квантуются по 5 000 инструкций и моментально отдают управление при `Thread.sleep()`, `yield()`, `wait()`.
-3. **Non-Strict PNG CRC Decoder (Palette Swapping Hack)**:
-   Многие игры 2004–2008 годов (Gameloft, EA Mobile, Glu) динамически переписывали байты `PLTE` и `tRNS` чанков в памяти без пересчета контрольной суммы CRC32/Adler32. Наш PNG-декодер игнорирует CRC32 чанков и восстанавливает палитру без падений.
-4. **Zero-Copy Shared Framebuffer**:
-   Пиксельный буфер `Vec<u32>` в формате `RGBA8888` транслируется в JS без единой аллокации через `new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, len), width, height)`.
-5. **Встроенный растровый шрифтовой движок**:
-   Глифы 8x8 с полной поддержкой ASCII + кириллицы (Windows-1251, `А-Я`, `а-я`, `Ё`, `ё`), масштабируемые для трех размеров (`SMALL`, `MEDIUM`, `LARGE`) и стилей (`PLAIN`, `BOLD`, `ITALIC`, `UNDERLINED`).
-6. **Полноценная реализация Nokia UI DirectGraphics**:
-   Растеризация полигонов (`fillPolygon`, `drawPolygon`), прямое манипулирование пикселями (`drawPixels` для `TYPE_INT_8888_ARGB`), побитовые повороты и зеркалирования (`FLIP_HORIZONTAL`, `FLIP_VERTICAL`, `ROTATE_90/180/270`).
-7. **MMAPI & RMS**:
-   - Синтезатор синусоидальных тонов по формуле $f = 440 \times 2^{(note - 69) / 12}$ и кольцевой PCM буфер для Web Audio API.
-   - Двунаправленная бинарная сериализация RecordStore для синхронизации сохранений с `IndexedDB` / `localStorage`.
+- **JVM Core (`j2me-core`)**: преддекодированный поток инструкций (`OnceLock<Arc<Vec<Instruction>>>`), кооперативный планировщик зелёных потоков с мониторами `wait`/`notify`, автоопределение разрешения `.jar`/`.jad` и Mark-and-Sweep GC.
+- **2D Графика & UI (`j2me-stdlib`)**: `Canvas`, `GameCanvas`, `FullCanvas`, `Sprite` (попиксельные коллизии и трансформации), `TiledLayer`, `LayerManager`, `DirectGraphics` (`ARGB8888`, `ARGB4444`, `RGB565`, полигоны), толерантный к битым CRC32 PNG-декодер (palette-swapping) и чистый Rust JPEG (`zune-jpeg`).
+- **3D Растеризатор (`m3d`)**: программный Z-buffer растеризатор треугольников с перспективно-корректными UV и освещением Гуро для базового графа **JSR-184 M3G** и фиксированной математики **MascotCapsule v3** (`Util3D`, `Vector3D`, `AffineTrans`) — в процессе доведения до полного покрытия `.m3g`/`.mbac` (Stage 4).
+- **Аудио (`media`) и Persistence (`rms` / `J2SS`)**: чисто клиентский синтез MIDI, декодирование PCM WAV, MP3 (`nanomp3`), AMR-NB (`amr-nb`) и `ToneControl`; бинарный экспорт/импорт `RecordStore` (RMS) и сжатых снапшотов состояния VM (`J2SS`).
+- **Автоматизированные тесты**: **242 проходящих теста** в Cargo workspace (`cargo test --workspace`).
 
 ---
 
-## Сборка и тестирование
+## Сборка и проверка
 
-### 1. Запуск верификационного тест-сьюта (11 тестов из 11):
+### 1. Единый гейт разработки (Doc-First + Clippy + WASM + Unit Tests):
 ```bash
-cargo run --release -p j2me-cli -- --test
+./scripts/agent_check.sh
 ```
 
-### 2. Запуск headless-раннера для `.jar` с поддержкой JAD, аудио-дампа и скрипта ввода:
+### 2. Полный регрессионный прогон workspace:
 ```bash
-cargo run --release -p j2me-cli -- /path/to/game.jar \
-  --ticks 120 \
+cargo test --workspace
+```
+
+### 3. Headless-запуск `.jar` (строго в `--release` для замеров и прогонов):
+```bash
+cargo run --release -p j2me-cli -- web/bounce_tales.jar \
+  --ticks 700 \
   --dump-dir target/audit/run \
   --audio-dump target/audit/audio.wav \
   --input "60:down:FIRE,90:up:FIRE"
 ```
-- **JAD Descriptor**: если рядом с `.jar` лежит одноименный `.jad`, он подхватывается автоматически с соблюдением приоритета MIDP (JAD переопределяет MANIFEST.MF). Также можно указать явно: `--jad /path/to/file.jad`.
-- **Audio Dump**: сохраняет 16-bit PCM WAV файл и выводит статистику: число сэмплов, частоту, % слышимого сигнала, пиковую амплитуду и клиппинг.
-- **Input Script**: формат `tick:action:key`, поддерживаются `FIRE`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `SOFT1`, `SOFT2`, `0`..`9`, `*`, `#`.
 
-### 3. Переменные окружения для точечной отладки (Debug Flags):
-- `J2ME_DEBUG_THREADS=1`: трейсинг зеленых потоков (спавн, квантование, `Thread.sleep()`, завершение) в планировщике `Scheduler`.
-- `J2ME_DEBUG_STATE=1`: отслеживание жизненного цикла эмулятора и переключения `Displayable`.
-- `J2ME_DEBUG_INPUT=1`: подробный лог очереди ввода, физических состояний клавиш и вызовов `keyPressed`/`keyReleased`.
-- `J2ME_DEBUG_PROPS=1`: трассировка чтения свойств MIDlet через `getAppProperty` (приоритет JAD > Manifest).
-- `J2ME_DEBUG_RMS=1`: детальный аудит операций Record Management System (открытие хранилищ, чтение/запись записей, перечисления).
-
-### 4. Компиляция в WebAssembly:
+### 4. Сборка релизного WebAssembly модуля:
 ```bash
 cargo build -p j2me-wasm --target wasm32-unknown-unknown --release
-cp target/wasm32-unknown-unknown/release/j2me_wasm.wasm web/
+cp target/wasm32-unknown-unknown/release/j2me_wasm.wasm web/j2me_wasm.wasm
+cp target/wasm32-unknown-unknown/release/j2me_wasm.wasm web/emulator.wasm
 ```
-
-### 5. Запуск веб-эмулятора в браузере:
-Откройте локальный сервер в папке `web/`:
-```bash
-python3 -m http.server 8080 --directory web
-```
-И перейдите по адресу: [http://localhost:8080](http://localhost:8080).
-Вы можете перетащить любой `.jar` файл в зону дропа для немедленного запуска!

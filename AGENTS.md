@@ -26,6 +26,7 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 | **WASM C-ABI Exports & Memory Safety** | `web/index.html`, `market_ui/wasm/j2me_wasm.js` | — | `crates/j2me-wasm/src/lib.rs` | `WasmState` (`thread_local! RefCell`), `#[no_mangle] extern "C"` |
 | **Portal Integration Bridge (`j2me_market`)** | `/Users/foolvan/Desktop/j2me_market/market_ui/index.html` | — | `/Users/foolvan/Desktop/j2me_market/market_ui/js/emulator/WasmBridge.js`, `wasm/j2me_wasm.js` | `WasmEmulatorProvider`, `window.J2MEWasm` |
 | **CLI Harness, Batch Audit & Fuzzing** | — | — | `crates/j2me-cli/src/main.rs`, `market.rs`, `gui_server.rs`, `fuzzer/anomaly_sentinel.rs` | `AnomalySentinel`, `RuntimeObservabilityReport` |
+| **Omega Specs & Compliance Matrix** | `docs/00..04_*.md` | — | `scripts/generate_spec_matrix.py`, `scripts/agent_check.sh` | `OMEGA-1..5`, `G-01..G-08`, `STG1..5` |
 
 ---
 
@@ -33,12 +34,14 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 
 1. **Zero `static mut` & Zero Unchecked Raw Pointer Dereferences in WASM ABI**:
    - All WASM state in `crates/j2me-wasm/src/lib.rs` MUST reside inside `thread_local! { static STATE: RefCell<WasmState> }`.
-   - Every C-ABI export receiving a pointer MUST validate alignment, nullity, and bounds via `validate_slice` / `validate_mut_slice` and clamp allocation sizes to `MAX_WASM_ALLOC_SIZE` (64 MB).
-2. **Zero Per-Opcode & Zero Per-Frame Allocations in Hot Loops**:
+   - Every C-ABI export receiving a pointer MUST validate alignment, nullity, overflow, and bounds via `validate_slice` / `validate_mut_slice` / `is_valid_memory_range` and clamp allocation sizes to `MAX_ABI_BUFFER_SIZE` (64 MB).
+2. **Zero Guest-Path Panics (`panic = "abort"`) & Zero Hot-Loop Allocations**:
+   - Guest bytecode execution (`interpreter.rs`, `frame.rs`, `instruction.rs`), classfile parsing, image/media decoding, and `J2SS`/RMS deserialization MUST return `Result` — never `.unwrap()` or `.expect()` on guest-controlled inputs.
    - Method bytecode instructions are decoded once and cached as `Arc<Vec<Instruction>>` in `MethodInfo::decoded_code` (`OnceLock`). Never clone `Instruction` inside the dispatch loop.
    - `Image::pixels` uses `PixelBuffer(Arc<Vec<u32>>)` for O(1) zero-copy cloning; never clone raw `Vec<u32>` image buffers on read paths.
-3. **GC Root Completeness**:
-   - Every native map in `VmContext` keyed by `ObjectId` (`images`, `graphics_states`, `sprites`, `tiled_layers`, `layer_managers`, `forms`, `lists`, `text_boxes`, `string_items`, `dates`, `volume_controls`, `player_volume_controls`, `m3g_children`, `m3g_transforms`, `displayable_commands`) and every thread `waiting_on`, `sync_monitor`, and `MonitorState` MUST be rooted or pruned in `J2meEmulator::force_gc()`.
+3. **Exact GC Root vs. Weak Native Peer Discipline**:
+   - **Never** push keys of native peer maps (`sprites`, `dates`, `lists`, `forms`, `text_boxes`, `string_items`, `tiled_layers`, `layer_managers`, `volume_controls`, `m3g_children`, `m3g_transforms`, `message_digests`, `images`, `graphics_contexts`, `displayable_commands`) unconditionally into GC `roots` — doing so pins temporary objects forever.
+   - Instead: (a) Strong `roots` hold only live threads, statics, `midlet_obj`, `current_displayable`, active `timers`, `ui_queue` (`callSerially`), and `Started` `players`; (b) Outgoing references inside native peers (`displayable_commands`, `forms`, `lists`, `tiled_layers`, `layer_managers`, `m3g_children`, `graphics_contexts`, `player_volume_controls`) are passed as **conditional `native_edges` (`K -> V`)** traversed iff `K` is marked live; (c) `Heap::string_pool` and all `VmContext` peer maps prune unmarked `ObjectId`s on sweep.
 4. **100% Client-Side Pure-Rust Media & 3D Execution**:
    - Never rely on external server proxies for JPEG (`zune-jpeg`), PNG, MIDI, WAV, MP3 (`nanomp3`), AMR-NB (`amr-nb`), ToneSequences, JSR-184 M3G, or MascotCapsule v3 rendering.
 5. **Preserve Real Test ROMs**:
@@ -58,6 +61,7 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 | `emu_key_event` | `(key_code: i32, pressed: i32)` | Delivers MIDP/Nokia key press (`1`) or release (`0`). |
 | `emu_pointer_event` | `(action: i32, x: i32, y: i32)` | Delivers touch/mouse pointer event (`0` = press, `1` = release, `2` = drag). |
 | `emu_set_sample_rate` | `(sample_rate: u32)` | Dynamically updates synthesizer and ring buffer sample rate (`8000..=192000` Hz). |
+| `emu_set_sound` | `(enabled: i32)` | Enables (`1`) or mutes (`0`) emulator audio synthesis and clears queued samples when muted. |
 | `emu_clear_audio` | `()` | Clears audio ring buffer and stops active audio synthesis on pause/switch. |
 | `emu_export_rms` / `emu_import_rms` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports binary RecordStore (RMS) data (`localStorage` key `j2me_rms_<slug>`). |
 | `emu_export_savestate` / `emu_import_savestate` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports deflate-compressed full VM snapshot (`J2SS` magic header). |
