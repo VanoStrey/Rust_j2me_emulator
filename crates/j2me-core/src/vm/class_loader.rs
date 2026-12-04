@@ -35,6 +35,14 @@ impl PredecodedMethod {
 
 pub type MethodCacheEntry = (String, String, String, Option<Arc<PredecodedMethod>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassInitState {
+    Uninitialized,
+    BeingInitialized(u32),
+    Initialized,
+    Erroneous,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClassLoader {
     pub classes: HashMap<String, Arc<ClassFile>>,
@@ -42,6 +50,7 @@ pub struct ClassLoader {
     pub static_fields: HashMap<String, HashMap<String, JavaValue>>,
     pub pending_string_constants: HashMap<(String, String), String>,
     pub initialized_classes: HashSet<String>,
+    pub class_init_states: std::cell::RefCell<HashMap<String, ClassInitState>>,
     pub class_objects: HashMap<String, ObjectId>,
     pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry>>,
     pub field_owner_cache: std::cell::RefCell<HashMap<u64, (String, String, String, String)>>,
@@ -445,12 +454,99 @@ impl ClassLoader {
 
     pub fn is_initialized(&self, class_name: &str) -> bool {
         let normalized = normalize_class_name(class_name);
-        self.initialized_classes.contains(normalized.as_ref())
+        if self.initialized_classes.contains(normalized.as_ref()) {
+            return true;
+        }
+        matches!(
+            self.class_init_states.borrow().get(normalized.as_ref()),
+            Some(ClassInitState::Initialized)
+        )
+    }
+
+    pub fn get_init_state(&self, class_name: &str) -> ClassInitState {
+        let normalized = normalize_class_name(class_name);
+        if let Some(&state) = self.class_init_states.borrow().get(normalized.as_ref()) {
+            return state;
+        }
+        if self.initialized_classes.contains(normalized.as_ref()) {
+            ClassInitState::Initialized
+        } else {
+            ClassInitState::Uninitialized
+        }
+    }
+
+    pub fn mark_being_initialized(&mut self, class_name: &str, owner_tid: u32) {
+        let normalized = normalize_class_name(class_name).into_owned();
+        self.initialized_classes.remove(&normalized);
+        self.class_init_states
+            .borrow_mut()
+            .insert(normalized, ClassInitState::BeingInitialized(owner_tid));
     }
 
     pub fn mark_initialized(&mut self, class_name: &str) {
-        let normalized = normalize_class_name(class_name);
-        self.initialized_classes.insert(normalized.into_owned());
+        let normalized = normalize_class_name(class_name).into_owned();
+        self.initialized_classes.insert(normalized.clone());
+        self.class_init_states
+            .borrow_mut()
+            .insert(normalized, ClassInitState::Initialized);
+    }
+
+    pub fn mark_erroneous(&self, class_name: &str) {
+        let normalized = normalize_class_name(class_name).into_owned();
+        self.class_init_states
+            .borrow_mut()
+            .insert(normalized, ClassInitState::Erroneous);
+    }
+
+    /// Returns `true` iff `class_name` is a standard/supported platform class or array descriptor
+    /// implemented by this J2ME runtime (Sony Ericsson JP-8 / Nokia S40/S60 profile).
+    /// Unimplemented exotic vendor classes (e.g., `com.motorola.funlight.*`, `com.samsung.*`,
+    /// `com.vodafone.*`, `javax.microedition.location.*`) return `false` so `Class.forName`
+    /// honestly throws `ClassNotFoundException` and activates the MIDlet's standard fallback.
+    pub fn is_supported_platform_class(class_name: &str) -> bool {
+        let norm = normalize_class_name(class_name);
+        let s = norm.as_ref();
+        if s.is_empty() {
+            return false;
+        }
+        if s.starts_with('[') {
+            let elem = s.trim_start_matches('[');
+            return match elem {
+                "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" => true,
+                _ if elem.starts_with('L') && elem.ends_with(';') => {
+                    Self::is_supported_platform_class(&elem[1..elem.len() - 1])
+                }
+                _ => false,
+            };
+        }
+        if builtin_super(s).is_some() {
+            return true;
+        }
+        s.starts_with("java/lang/")
+            || s.starts_with("java/io/")
+            || s.starts_with("java/util/")
+            || s == "java/security/MessageDigest"
+            || s.starts_with("javax/microedition/midlet/")
+            || s.starts_with("javax/microedition/lcdui/")
+            || s.starts_with("javax/microedition/rms/")
+            || s.starts_with("javax/microedition/media/")
+            || s.starts_with("javax/microedition/m3g/")
+            || matches!(
+                s,
+                "javax/microedition/io/Connector"
+                    | "javax/microedition/io/Connection"
+                    | "javax/microedition/io/InputConnection"
+                    | "javax/microedition/io/OutputConnection"
+                    | "javax/microedition/io/StreamConnection"
+                    | "javax/microedition/io/ContentConnection"
+                    | "javax/microedition/io/HttpConnection"
+                    | "javax/microedition/io/SocketConnection"
+                    | "javax/microedition/io/DatagramConnection"
+                    | "javax/microedition/io/Datagram"
+            )
+            || s.starts_with("com/nokia/mid/ui/")
+            || s.starts_with("com/nokia/mid/sound/")
+            || s.starts_with("com/mascotcapsule/micro3d/v3/")
     }
 
     pub fn get_class(&self, name: &str) -> Option<Arc<ClassFile>> {

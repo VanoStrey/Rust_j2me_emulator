@@ -337,6 +337,7 @@ impl J2meEmulator {
         // If a previous JAR was already loaded, reset all guest state (threads, heap, audio, players, RMS)
         if self.context.jar.is_some() {
             let strict_mode = self.context.strict_mode;
+            let whitebox_enabled = self.context.whitebox.is_some();
             let target_fps = self.target_fps;
             let sample_rate = self.context.audio.sample_rate;
             let w = self.context.screen_width;
@@ -345,6 +346,7 @@ impl J2meEmulator {
             let prev_filename = self.context.jar_filename.take();
             *self = Self::new(w, h, sample_rate);
             self.set_strict_mode(strict_mode);
+            self.set_whitebox_enabled(whitebox_enabled);
             self.set_target_fps(target_fps);
             self.context.jad = jad;
             self.context.jar_filename = prev_filename;
@@ -623,6 +625,7 @@ impl J2meEmulator {
         if !self.is_running {
             return false;
         }
+        self.context.tick_count = self.context.tick_count.saturating_add(1);
 
         let actual_delta = if delta_ms > 0.0 {
             delta_ms.min(1000.0)
@@ -698,7 +701,10 @@ impl J2meEmulator {
                 .instructions_executed
                 .saturating_sub(prev_inst)) as usize;
             total_executed += executed.max(1);
-            self.context.vm_time_us += t_vm.elapsed_micros();
+            let vm_elapsed = t_vm.elapsed_micros();
+            #[cfg(target_arch = "wasm32")]
+            let vm_elapsed = vm_elapsed.max((executed as u64).div_ceil(16));
+            self.context.vm_time_us += vm_elapsed;
 
             let tid = self.scheduler.threads[ready_idx].id;
             while let Some(m) = self.scheduler.threads[ready_idx]
@@ -1385,7 +1391,7 @@ impl J2meEmulator {
 
         let w = self.context.screen_width as usize;
         let h = self.context.screen_height as usize;
-        let bar_h = 20usize;
+        let bar_h = self.context.softkey_bar_height() as usize;
         if h <= bar_h {
             return;
         }
@@ -1527,7 +1533,8 @@ impl J2meEmulator {
 
         let item_h = 24i32;
         let start_y = title_h + 4;
-        let visible_items = ((h - title_h - 24) / item_h).max(1);
+        let sb_h = self.context.softkey_bar_height() as i32;
+        let visible_items = ((h - title_h - sb_h) / item_h).max(1);
 
         let scroll_top = if list.selected_index >= visible_items {
             list.selected_index - visible_items + 1
@@ -2637,6 +2644,13 @@ impl J2meEmulator {
 
         self.heap = state.heap;
         self.class_loader.static_fields = state.static_fields;
+        self.class_loader.class_init_states.borrow_mut().clear();
+        for cls in &state.initialized_classes {
+            self.class_loader.class_init_states.borrow_mut().insert(
+                cls.clone(),
+                j2me_core::vm::class_loader::ClassInitState::Initialized,
+            );
+        }
         self.class_loader.initialized_classes = state.initialized_classes;
         self.class_loader.class_objects = state.class_objects;
         self.scheduler.threads = restored_threads;
@@ -2802,6 +2816,287 @@ impl J2meEmulator {
 
     pub fn is_strict_mode(&self) -> bool {
         self.context.strict_mode
+    }
+
+    pub fn set_whitebox_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.context.whitebox.is_none() {
+                self.context.whitebox = Some(Box::new(crate::bridge::whitebox::WhiteBoxState::new()));
+            }
+        } else {
+            self.context.whitebox = None;
+        }
+    }
+
+    pub fn is_whitebox_enabled(&self) -> bool {
+        self.context.whitebox.is_some()
+    }
+
+    pub fn coverage_edge_count(&self) -> usize {
+        self.context
+            .whitebox
+            .as_ref()
+            .map(|wb| wb.coverage.unique_edges())
+            .unwrap_or(0)
+    }
+
+    pub fn coverage_hash(&self) -> u64 {
+        self.context
+            .whitebox
+            .as_ref()
+            .map(|wb| wb.coverage.coverage_hash())
+            .unwrap_or(0)
+    }
+
+    pub fn coverage_bucket(&self) -> u64 {
+        self.context
+            .whitebox
+            .as_ref()
+            .map(|wb| wb.coverage.coverage_bucket())
+            .unwrap_or(0)
+    }
+
+    pub fn coverage_native_count(&self) -> usize {
+        self.context.apis_invoked.len()
+    }
+
+    pub fn reset_coverage(&mut self) {
+        if let Some(wb) = self.context.whitebox.as_mut() {
+            wb.coverage.reset();
+        }
+    }
+
+    pub fn inspect_ui_snapshot(&self) -> crate::bridge::whitebox::UiSnapshot {
+        use crate::bridge::whitebox::{CommandInfo, UiSnapshot};
+
+        let Some(disp_id) = self.context.current_displayable else {
+            return UiSnapshot {
+                displayable_kind: "None".to_string(),
+                ..UiSnapshot::default()
+            };
+        };
+
+        let disp_class = match self.heap.get(disp_id) {
+            Some(ObjectData::Instance(inst)) => Some(inst.class_name.clone()),
+            _ => None,
+        };
+
+        let kind = if self.context.lists.contains_key(&disp_id) {
+            "List"
+        } else if self.context.forms.contains_key(&disp_id) {
+            "Form"
+        } else if self.context.text_boxes.contains_key(&disp_id) {
+            "TextBox"
+        } else if let Some(ref cls) = disp_class {
+            if self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/Alert")
+            {
+                "Alert"
+            } else if self
+                .class_loader
+                .is_instance_of(cls, "com/nokia/mid/ui/FullCanvas")
+            {
+                "FullCanvas"
+            } else if self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/game/GameCanvas")
+            {
+                "GameCanvas"
+            } else if self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/Canvas")
+            {
+                "Canvas"
+            } else {
+                "Displayable"
+            }
+        } else {
+            "Displayable"
+        };
+
+        let (soft1_id, soft2_id) = self.context.get_soft_commands(disp_id, &self.heap);
+        let build_cmd = |cmd_id: ObjectId| -> CommandInfo {
+            let label = self
+                .heap
+                .get_field(cmd_id, "label")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|sid| self.heap.get_string_utf8(sid))
+                .unwrap_or_default();
+            let long_label = self
+                .heap
+                .get_field(cmd_id, "longLabel")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|sid| self.heap.get_string_utf8(sid));
+            let command_type = self.heap.get_field(cmd_id, "commandType").as_int().unwrap_or(1);
+            let priority = self.heap.get_field(cmd_id, "priority").as_int().unwrap_or(1);
+            let bound_softkey = if soft1_id == Some(cmd_id) {
+                Some("SOFT1".to_string())
+            } else if soft2_id == Some(cmd_id) {
+                Some("SOFT2".to_string())
+            } else {
+                None
+            };
+            CommandInfo {
+                object_id: cmd_id.0,
+                label,
+                long_label,
+                command_type,
+                command_type_name: CommandInfo::type_name_for(command_type).to_string(),
+                priority,
+                bound_softkey,
+            }
+        };
+
+        let mut commands = Vec::new();
+        let mut is_full_screen = kind == "FullCanvas";
+        let mut has_command_listener = false;
+        if let Some(dc) = self.context.displayable_commands.get(&disp_id) {
+            is_full_screen = is_full_screen || dc.is_full_screen;
+            has_command_listener = dc.listener.is_some();
+            for &cid in &dc.commands {
+                commands.push(build_cmd(cid));
+            }
+        }
+        let soft1 = soft1_id.map(&build_cmd);
+        let soft2 = soft2_id.map(&build_cmd);
+
+        let mut title = self
+            .heap
+            .get_field(disp_id, "title")
+            .as_object()
+            .ok()
+            .flatten()
+            .and_then(|sid| self.heap.get_string_utf8(sid));
+        let mut list_type = None;
+        let mut list_items = Vec::new();
+        let mut selected_index = None;
+        let mut alert_text = None;
+        let mut textbox_text = None;
+        let mut form_items = Vec::new();
+
+        if let Some(ls) = self.context.lists.get(&disp_id) {
+            if title.is_none() && !ls.title.is_empty() {
+                title = Some(ls.title.clone());
+            }
+            list_type = Some(ls.list_type);
+            selected_index = Some(ls.selected_index);
+            list_items = ls.elements.iter().map(|e| e.string_part.clone()).collect();
+        }
+        if let Some(tb) = self.context.text_boxes.get(&disp_id) {
+            if title.is_none() && !tb.title.is_empty() {
+                title = Some(tb.title.clone());
+            }
+            textbox_text = Some(tb.text.clone());
+        }
+        if let Some(fs) = self.context.forms.get(&disp_id) {
+            if title.is_none() && !fs.title.is_empty() {
+                title = Some(fs.title.clone());
+            }
+            for &item_id in &fs.items {
+                if let Some(si) = self.context.string_items.get(&item_id) {
+                    let lbl = si.label.as_deref().unwrap_or("");
+                    let txt = si.text.as_deref().unwrap_or("");
+                    form_items.push(format!("{}{}", lbl, txt));
+                } else if let Some(tb) = self.context.text_boxes.get(&item_id) {
+                    form_items.push(format!("{}: {}", tb.title, tb.text));
+                }
+            }
+        }
+        if kind == "Alert" {
+            alert_text = self
+                .heap
+                .get_field(disp_id, "text")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|sid| self.heap.get_string_utf8(sid));
+        }
+
+        UiSnapshot {
+            displayable_id: Some(disp_id.0),
+            displayable_kind: kind.to_string(),
+            displayable_class: disp_class,
+            title,
+            is_full_screen,
+            has_command_listener,
+            soft1,
+            soft2,
+            commands,
+            list_type,
+            list_items,
+            selected_index,
+            alert_text,
+            textbox_text,
+            form_items,
+        }
+    }
+
+    pub fn whitebox_snapshot(&self) -> crate::bridge::whitebox::WhiteBoxSnapshot {
+        use crate::bridge::whitebox::{ThreadSnapshot, WhiteBoxSnapshot};
+
+        let threads = self
+            .scheduler
+            .threads
+            .iter()
+            .map(|t| {
+                let top_frame = t.call_stack.last().map(|f| {
+                    format!("{}.{}{} pc={}", f.class_name, f.method_name, f.descriptor, f.pc)
+                });
+                ThreadSnapshot {
+                    id: t.id.0,
+                    name: t.name.clone(),
+                    state: format!("{:?}", t.state),
+                    priority: t.priority,
+                    instructions_executed: t.instructions_executed,
+                    stack_depth: t.call_stack.len(),
+                    top_frame,
+                }
+            })
+            .collect();
+
+        let ui = self.inspect_ui_snapshot();
+        let heap_bytes = self.total_managed_bytes();
+
+        if let Some(wb) = self.context.whitebox.as_ref() {
+            WhiteBoxSnapshot {
+                enabled: true,
+                tick_count: self.context.tick_count,
+                total_instructions: self.scheduler.total_instructions(),
+                ui,
+                frame_texts: wb.current_frame_texts().to_vec(),
+                coverage_edges: wb.coverage.unique_edges(),
+                coverage_hash: wb.coverage.coverage_hash(),
+                unique_native_calls: self.context.apis_invoked.len(),
+                unhandled_native_calls: self.context.unhandled_native_calls,
+                recent_exceptions: wb.recent_exceptions.iter().cloned().collect(),
+                recent_unhandled_apis: wb.recent_unhandled_apis(),
+                threads,
+                live_heap_objects: self.heap.live_objects(),
+                heap_bytes,
+            }
+        } else {
+            WhiteBoxSnapshot {
+                enabled: false,
+                tick_count: self.context.tick_count,
+                total_instructions: self.scheduler.total_instructions(),
+                ui,
+                frame_texts: Vec::new(),
+                coverage_edges: 0,
+                coverage_hash: 0,
+                unique_native_calls: self.context.apis_invoked.len(),
+                unhandled_native_calls: self.context.unhandled_native_calls,
+                recent_exceptions: Vec::new(),
+                recent_unhandled_apis: Vec::new(),
+                threads,
+                live_heap_objects: self.heap.live_objects(),
+                heap_bytes,
+            }
+        }
     }
 
     pub fn evaluate_observability(&self, wall_timeout: bool) -> crate::bridge::context::RuntimeObservabilityReport {

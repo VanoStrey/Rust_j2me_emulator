@@ -34,6 +34,7 @@ pub struct Scheduler {
     pub last_auto_healing_signature: Option<String>,
     pub monitors: HashMap<ObjectId, MonitorState>,
     pub strict_mode: bool,
+    pub dispatch_counter: u64,
     next_id: u32,
 }
 
@@ -55,7 +56,8 @@ impl Default for Scheduler {
             total_completed_auto_healings: 0,
             last_auto_healing_signature: None,
             monitors: HashMap::new(),
-            strict_mode: false,
+            strict_mode: true,
+            dispatch_counter: 0,
             next_id: 1,
         }
     }
@@ -242,24 +244,6 @@ impl Scheduler {
             }
         }
 
-        // 3. If all threads are Blocked (deadlock monitor cycle), grant monitor to first blocked thread
-        for t in &mut self.threads {
-            if let ThreadState::Blocked {
-                monitor,
-                pending_recursion,
-            } = t.state
-            {
-                let tid = t.id;
-                if let Some(mon) = self.monitors.get_mut(&monitor) {
-                    mon.entry_set.retain(|(id, _)| *id != tid);
-                    mon.owner = Some(tid);
-                    mon.recursion = pending_recursion;
-                    t.state = ThreadState::Ready;
-                    return true;
-                }
-            }
-        }
-
         false
     }
 
@@ -285,10 +269,27 @@ impl Scheduler {
             return None;
         }
 
+        self.dispatch_counter = self.dispatch_counter.wrapping_add(1);
+        let honor_priority = !self.dispatch_counter.is_multiple_of(16);
+
+        let mut target_priority = i32::MIN;
+        if honor_priority {
+            for t in &self.threads {
+                if t.state == ThreadState::Ready
+                    && t.yield_count_in_frame == min_yields
+                    && t.priority > target_priority
+                {
+                    target_priority = t.priority;
+                }
+            }
+        }
+
         for i in 0..total {
             let idx = (self.current_index + i) % total;
-            if self.threads[idx].state == ThreadState::Ready
-                && self.threads[idx].yield_count_in_frame == min_yields
+            let t = &self.threads[idx];
+            if t.state == ThreadState::Ready
+                && t.yield_count_in_frame == min_yields
+                && (!honor_priority || t.priority == target_priority)
             {
                 self.current_index = (idx + 1) % total;
                 return Some(idx);

@@ -223,6 +223,7 @@ pub enum Instruction {
     },
     IfNull(usize),
     IfNonNull(usize),
+    InvalidOpcode(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -712,7 +713,8 @@ impl Predecoder {
                         0xA9 => {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::Ret(idx)))
                         }
-                        _ => intermediate.push(IntermediateInstr::Resolved(Instruction::Nop)),
+                        other => intermediate
+                            .push(IntermediateInstr::Resolved(Instruction::InvalidOpcode(other))),
                     }
                 }
                 0xC5 => {
@@ -733,8 +735,9 @@ impl Predecoder {
                     ));
                 }
                 _ => {
-                    // Unknown or unsupported opcode fallback
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::Nop));
+                    intermediate.push(IntermediateInstr::Resolved(Instruction::InvalidOpcode(
+                        opcode,
+                    )));
                 }
             }
         }
@@ -774,7 +777,7 @@ impl Predecoder {
                             0xA8 | 0xC9 => Instruction::Jsr(target_idx),
                             0xC6 => Instruction::IfNull(target_idx),
                             0xC7 => Instruction::IfNonNull(target_idx),
-                            _ => Instruction::Nop,
+                            _ => Instruction::InvalidOpcode(op),
                         };
                         final_instructions.push(resolved);
                     }
@@ -829,7 +832,7 @@ impl Predecoder {
                 let s = cp.get_utf8(*name_index).unwrap_or("");
                 Instruction::LdcClass(s.to_string())
             }
-            _ => Instruction::Nop,
+            _ => Instruction::InvalidOpcode(0x12),
         }
     }
 
@@ -837,7 +840,7 @@ impl Predecoder {
         match cp.entries.get(idx as usize) {
             Some(ConstantPoolEntry::Long(v)) => Instruction::LdcLong(*v),
             Some(ConstantPoolEntry::Double(v)) => Instruction::LdcDouble(*v),
-            _ => Instruction::Nop,
+            _ => Instruction::InvalidOpcode(0x14),
         }
     }
 }

@@ -27,6 +27,7 @@ fn test_auto_healing_recorded_and_prevents_false_pass() {
         Arc::new(HashMap::new()),
     );
     let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), parent_frame, None);
+    thread.strict_mode = false; // Explicitly exercise legacy non-strict telemetry
 
     let child_frame = Frame::new(
         "com/game/Physics".to_string(),
@@ -253,6 +254,7 @@ fn test_strict_mode_prevents_auto_healing_and_returns_unhandled_exception() {
         Arc::new(HashMap::new()),
     );
     let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), parent_frame, None);
+    thread.strict_mode = false; // Explicitly exercise legacy non-strict telemetry
     thread.strict_mode = true; // Strict mode enabled
 
     let child_frame = Frame::new(

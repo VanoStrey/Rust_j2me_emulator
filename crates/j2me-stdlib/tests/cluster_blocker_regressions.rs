@@ -294,7 +294,22 @@ fn test_cluster2_class_reflections_and_stream_exceptions() {
     ));
     let mut context = VmContext::new(240, 320, 44100);
 
-    // 1. Class.forName
+    // 1. Class.forName on a registered class succeeds (unknown classes throw ClassNotFoundException)
+    cl.define_class(j2me_core::classfile::class_file::ClassFile {
+        magic: 0xCAFEBABE,
+        minor_version: 0,
+        major_version: 47,
+        constant_pool: j2me_core::classfile::constant_pool::ConstantPool {
+            entries: vec![j2me_core::classfile::constant_pool::ConstantPoolEntry::Empty],
+        },
+        access_flags: 0x0001,
+        this_class: "com/test/GameService".to_string(),
+        super_class: Some("java/lang/Object".to_string()),
+        interfaces: vec![],
+        fields: vec![],
+        methods: vec![],
+        attributes: vec![],
+    });
     let class_name_str = heap.alloc_string("com.test.GameService");
     let cls_obj = NativeBridge::dispatch(
         "java/lang/Class",
@@ -4493,6 +4508,7 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
         Arc::new(HashMap::new()),
     );
     let mut thread = GreenThread::new(ThreadId(1), "test-thread".to_string(), parent_frame, None);
+    thread.strict_mode = false; // Explicitly exercise legacy non-strict auto-healing path
 
     // Child frame: descriptor "()I", throwing unhandled exception
     let child_frame = Frame::new(

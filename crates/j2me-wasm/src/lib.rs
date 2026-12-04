@@ -919,7 +919,9 @@ pub extern "C" fn emu_get_parity_state_ptr() -> *const u8 {
             let canvas_h = if is_full {
                 emu.context.screen_height
             } else {
-                emu.context.screen_height.saturating_sub(24)
+                emu.context
+                    .screen_height
+                    .saturating_sub(emu.context.softkey_bar_height())
             };
 
             let gc = &emu.context.graphics;

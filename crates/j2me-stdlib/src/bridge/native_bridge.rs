@@ -301,6 +301,11 @@ impl NativeBridge {
                     let key = key_id
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
+                    if key == "com.nokia.mid.ui.softkey.height" {
+                        let s = context.softkey_bar_height().to_string();
+                        let str_id = heap.alloc_string(&s);
+                        return Ok(Some(JavaValue::Object(Some(str_id))));
+                    }
                     let val: Option<&str> = match key.as_str() {
                         "microedition.platform" => Some("Nokia6230i/3.80"),
                         "microedition.profiles" => Some("MIDP-2.0"),
@@ -318,7 +323,6 @@ impl NativeBridge {
                         "com.nokia.mid.dateformat" => Some("dd.MM.yyyy"),
                         "com.nokia.mid.timeformat" => Some("HH:mm:ss"),
                         "com.nokia.network.access" => Some("true"),
-                        "com.nokia.mid.ui.softkey.height" => Some("24"),
                         _ => None,
                     };
                     if let Some(v) = val {
@@ -637,11 +641,45 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Object(Some(name_id))));
                 }
                 "forName" => {
-                    let str_id = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let cls_name = str_id
-                        .and_then(|id| heap.get_string_utf8(id))
-                        .unwrap_or_default();
-                    let cls_obj = class_loader.get_or_create_class_object(heap, &cls_name);
+                    let Some(str_id) = args.first().and_then(|v| v.as_object().ok()).flatten()
+                    else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                    };
+                    let cls_name = heap.get_string_utf8(str_id).unwrap_or_default();
+                    let norm = cls_name.replace('.', "/");
+                    let mut exists = !norm.is_empty()
+                        && (class_loader.get_class(&norm).is_some()
+                            || class_loader
+                                .predecoded_methods
+                                .keys()
+                                .any(|(c, _, _)| c == &norm)
+                            || ClassLoader::is_supported_platform_class(&norm));
+
+                    if !exists && !norm.is_empty() && !norm.starts_with('[') {
+                        let entry_path = format!("{}.class", norm);
+                        let raw_bytes = context
+                            .jar
+                            .as_ref()
+                            .and_then(|jar| jar.get_entry(&entry_path).map(|b| b.to_vec()));
+                        if let Some(bytes) = raw_bytes {
+                            if let Ok(cf) =
+                                j2me_core::classfile::class_file::ClassFile::parse(&bytes)
+                            {
+                                class_loader.define_class(cf);
+                                exists = true;
+                            }
+                        }
+                    }
+
+                    if !exists {
+                        let exc = heap.alloc_instance("java/lang/ClassNotFoundException");
+                        let msg_id = heap.alloc_string(&cls_name);
+                        heap.set_field(exc, "detailMessage", JavaValue::Object(Some(msg_id)));
+                        return Err(format!("EXC:java/lang/ClassNotFoundException:{}", exc.0));
+                    }
+
+                    let cls_obj = class_loader.get_or_create_class_object(heap, &norm);
                     return Ok(Some(JavaValue::Object(Some(cls_obj))));
                 }
                 "newInstance" => {
@@ -700,7 +738,128 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Object(Some(new_id))));
                 }
                 "isInstance" => {
-                    return Ok(Some(JavaValue::Int(1)));
+                    let Some(obj_id) = args.first().and_then(|v| v.as_object().ok()).flatten()
+                    else {
+                        return Ok(Some(JavaValue::Int(0)));
+                    };
+                    let target_cls = receiver
+                        .and_then(|id| {
+                            heap.get_field(id, "target_class")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .or_else(|| {
+                            receiver
+                                .and_then(|id| heap.get_field(id, "name").as_object().ok().flatten())
+                                .and_then(|id| heap.get_string_utf8(id))
+                                .map(|s| s.replace('.', "/"))
+                        })
+                        .unwrap_or_else(|| "java/lang/Object".to_string());
+                    let is_inst = j2me_core::vm::interpreter::Interpreter::check_object_is_instance(
+                        heap,
+                        class_loader,
+                        obj_id,
+                        &target_cls,
+                    );
+                    return Ok(Some(JavaValue::Int(if is_inst { 1 } else { 0 })));
+                }
+                "isAssignableFrom" => {
+                    let Some(other_cls_obj) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                    };
+                    let resolve_cls_name = |cid: ObjectId| -> String {
+                        heap.get_field(cid, "target_class")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|id| heap.get_string_utf8(id))
+                            .or_else(|| {
+                                heap.get_field(cid, "name")
+                                    .as_object()
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|id| heap.get_string_utf8(id))
+                                    .map(|s| s.replace('.', "/"))
+                            })
+                            .unwrap_or_else(|| "java/lang/Object".to_string())
+                    };
+                    let self_cls = receiver
+                        .map(&resolve_cls_name)
+                        .unwrap_or_else(|| "java/lang/Object".to_string());
+                    let other_cls = resolve_cls_name(other_cls_obj);
+                    let assignable = if other_cls.starts_with('[') {
+                        class_loader.is_array_assignable_to(&other_cls, &self_cls)
+                    } else if self_cls.starts_with('[') {
+                        false
+                    } else {
+                        class_loader.is_instance_of(&other_cls, &self_cls)
+                    };
+                    return Ok(Some(JavaValue::Int(if assignable { 1 } else { 0 })));
+                }
+                "isInterface" => {
+                    let self_cls = receiver
+                        .and_then(|id| {
+                            heap.get_field(id, "target_class")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .unwrap_or_default();
+                    let is_iface = class_loader
+                        .get_class(&self_cls)
+                        .map(|cf| {
+                            cf.access_flags & j2me_core::classfile::class_file::ACC_INTERFACE != 0
+                        })
+                        .unwrap_or_else(|| {
+                            matches!(
+                                self_cls.as_str(),
+                                "java/lang/Runnable"
+                                    | "java/util/Enumeration"
+                                    | "java/io/DataInput"
+                                    | "java/io/DataOutput"
+                                    | "javax/microedition/lcdui/CommandListener"
+                                    | "javax/microedition/lcdui/ItemStateListener"
+                                    | "javax/microedition/lcdui/ItemCommandListener"
+                                    | "com/nokia/mid/ui/DirectGraphics"
+                                    | "javax/microedition/media/Player"
+                                    | "javax/microedition/media/Control"
+                                    | "javax/microedition/media/PlayerListener"
+                                    | "javax/microedition/media/control/VolumeControl"
+                                    | "javax/microedition/media/control/ToneControl"
+                                    | "javax/microedition/rms/RecordEnumeration"
+                                    | "javax/microedition/rms/RecordFilter"
+                                    | "javax/microedition/rms/RecordComparator"
+                                    | "javax/microedition/rms/RecordListener"
+                                    | "javax/microedition/io/Connection"
+                                    | "javax/microedition/io/InputConnection"
+                                    | "javax/microedition/io/OutputConnection"
+                                    | "javax/microedition/io/StreamConnection"
+                                    | "javax/microedition/io/ContentConnection"
+                                    | "javax/microedition/io/HttpConnection"
+                                    | "javax/microedition/io/SocketConnection"
+                            )
+                        });
+                    return Ok(Some(JavaValue::Int(if is_iface { 1 } else { 0 })));
+                }
+                "isArray" => {
+                    let self_cls = receiver
+                        .and_then(|id| {
+                            heap.get_field(id, "target_class")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .unwrap_or_default();
+                    return Ok(Some(JavaValue::Int(
+                        if self_cls.starts_with('[') { 1 } else { 0 },
+                    )));
                 }
                 _ => {}
             }
@@ -911,7 +1070,65 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                "setPriority" | "getPriority" => return Ok(Some(JavaValue::Int(5))),
+                "setPriority" => {
+                    let prio = args.first().and_then(|v| v.as_int().ok()).unwrap_or(5);
+                    if !(1..=10).contains(&prio) {
+                        let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                        return Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0));
+                    }
+                    if let Some(rid) = receiver {
+                        heap.set_field(rid, "priority", JavaValue::Int(prio));
+                        for t in &mut scheduler.threads {
+                            if t.java_thread_obj == Some(rid) {
+                                t.priority = prio;
+                            }
+                        }
+                    } else if let Some(t) = scheduler.threads.get_mut(thread_idx) {
+                        t.priority = prio;
+                    }
+                    return Ok(None);
+                }
+                "getPriority" => {
+                    if let Some(rid) = receiver {
+                        if let Some(t) = scheduler
+                            .threads
+                            .iter()
+                            .find(|t| t.java_thread_obj == Some(rid))
+                        {
+                            return Ok(Some(JavaValue::Int(t.priority)));
+                        }
+                        let field_p = heap.get_field(rid, "priority").as_int().unwrap_or(0);
+                        if (1..=10).contains(&field_p) {
+                            return Ok(Some(JavaValue::Int(field_p)));
+                        }
+                    }
+                    let fallback = scheduler
+                        .threads
+                        .get(thread_idx)
+                        .map(|t| t.priority)
+                        .unwrap_or(5);
+                    return Ok(Some(JavaValue::Int(fallback)));
+                }
+                "activeCount" => {
+                    let active = scheduler
+                        .threads
+                        .iter()
+                        .filter(|t| t.is_alive())
+                        .count() as i32;
+                    return Ok(Some(JavaValue::Int(active.max(1))));
+                }
+                "interrupt" => {
+                    if let Some(rid) = receiver {
+                        for t in &mut scheduler.threads {
+                            if t.java_thread_obj == Some(rid)
+                                && matches!(t.state, ThreadState::Sleeping { .. })
+                            {
+                                t.state = ThreadState::Ready;
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
                 "currentThread" => {
                     let cur_th_obj = scheduler.threads.get_mut(thread_idx).map(|t| {
                         if let Some(obj) = t.java_thread_obj {
@@ -4703,7 +4920,7 @@ impl NativeBridge {
                     let h = if is_full {
                         context.screen_height as i32
                     } else {
-                        (context.screen_height as i32) - 24
+                        (context.screen_height as i32) - (context.softkey_bar_height() as i32)
                     };
                     return Ok(Some(JavaValue::Int(h)));
                 }
@@ -4802,7 +5019,11 @@ impl NativeBridge {
                         entry.is_full_screen = mode;
 
                         let w = context.screen_width as i32;
-                        let h = if mode { context.screen_height as i32 } else { (context.screen_height as i32) - 24 };
+                        let h = if mode {
+                            context.screen_height as i32
+                        } else {
+                            (context.screen_height as i32) - (context.softkey_bar_height() as i32)
+                        };
 
                         if prev_mode != mode {
                             if let Some(ObjectData::Instance(inst)) = heap.get(disp_id) {

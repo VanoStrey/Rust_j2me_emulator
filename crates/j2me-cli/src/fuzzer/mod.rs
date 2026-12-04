@@ -3,6 +3,7 @@
 pub mod anomaly_sentinel;
 pub mod batch;
 pub mod chaos_agent;
+pub mod explorer;
 pub mod replay_recorder;
 pub mod triage;
 

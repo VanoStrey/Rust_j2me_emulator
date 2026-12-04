@@ -27,6 +27,14 @@ pub enum StepResult {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClinitAction {
+    Proceed,
+    PushedFrames,
+    YieldWait,
+    Erroneous,
+}
+
 pub struct Interpreter;
 
 impl Interpreter {
@@ -60,7 +68,11 @@ impl Interpreter {
 
             if top_pc >= top_len {
                 // Reached end of method without explicit return
-                thread.call_stack.pop();
+                if let Some(popped) = thread.call_stack.pop() {
+                    if popped.method_name == "<clinit>" {
+                        class_loader.mark_initialized(&popped.class_name);
+                    }
+                }
                 if thread.call_stack.is_empty() {
                     if let Some(m) = top_sync_m {
                         thread.pending_monitor_releases.push(m);
@@ -110,10 +122,21 @@ impl Interpreter {
                 }
                 | Instruction::InvokeStatic {
                     class_name: cls, ..
-                } if Self::check_and_trigger_clinit(thread, class_loader, cls) => {
-                    cached_code = None;
-                    continue;
-                }
+                } => match Self::check_and_trigger_clinit(thread, class_loader, cls) {
+                    ClinitAction::Proceed => {}
+                    ClinitAction::PushedFrames => {
+                        cached_code = None;
+                        continue;
+                    }
+                    ClinitAction::YieldWait => {
+                        thread.on_yield();
+                        return StepResult::Yield;
+                    }
+                    ClinitAction::Erroneous => {
+                        let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
+                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                    }
+                },
                 _ => {}
             }
 
@@ -1301,7 +1324,11 @@ impl Interpreter {
                 }
                 Instruction::Return => {
                     let sync_m = frame.sync_monitor;
-                    thread.call_stack.pop();
+                    if let Some(popped) = thread.call_stack.pop() {
+                        if popped.method_name == "<clinit>" {
+                            class_loader.mark_initialized(&popped.class_name);
+                        }
+                    }
                     cached_code = None;
                     if thread.call_stack.is_empty() {
                         if let Some(m) = sync_m {
@@ -1715,13 +1742,19 @@ impl Interpreter {
                         }
                     }
                 }
+                Instruction::InvalidOpcode(op) => {
+                    return StepResult::Error(format!(
+                        "VerifyError: illegal bytecode opcode 0x{:02X}",
+                        op
+                    ));
+                }
             }
         }
 
         StepResult::QuantumYield
     }
 
-    fn check_object_is_instance(
+    pub fn check_object_is_instance(
         heap: &Heap,
         class_loader: &ClassLoader,
         id: ObjectId,
@@ -1815,16 +1848,31 @@ impl Interpreter {
         thread: &mut GreenThread,
         class_loader: &mut ClassLoader,
         class_name: &str,
-    ) -> bool {
+    ) -> ClinitAction {
+        use crate::vm::class_loader::ClassInitState;
+
         let normalized = class_name.replace('.', "/");
-        if class_loader.is_initialized(&normalized) {
-            return false;
+        match class_loader.get_init_state(&normalized) {
+            ClassInitState::Initialized => return ClinitAction::Proceed,
+            ClassInitState::Erroneous => return ClinitAction::Erroneous,
+            ClassInitState::BeingInitialized(owner) if owner == thread.id.0 => {
+                return ClinitAction::Proceed;
+            }
+            ClassInitState::BeingInitialized(_) => {
+                if let Some(current_frame) = thread.call_stack.last_mut() {
+                    if current_frame.pc > 0 {
+                        current_frame.pc -= 1;
+                    }
+                }
+                return ClinitAction::YieldWait;
+            }
+            ClassInitState::Uninitialized => {}
         }
 
-        // Build hierarchy chain from base (e.g. Object -> SuperClass -> Class) with cycle guard
+        // Build hierarchy chain from base (Object -> SuperClass -> Class) with cycle guard
         let mut hierarchy = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        let mut curr = Some(normalized.clone());
+        let mut curr = Some(normalized);
         while let Some(cls_name) = curr {
             if !visited.insert(cls_name.clone()) {
                 break;
@@ -1840,30 +1888,45 @@ impl Interpreter {
 
         let mut clinit_methods = Vec::new();
         for cls_name in &hierarchy {
-            if !class_loader.is_initialized(cls_name) {
-                class_loader.mark_initialized(cls_name);
-                if let Some(m) = class_loader.predecoded_methods.get(&(
-                    cls_name.clone(),
-                    "<clinit>".to_string(),
-                    "()V".to_string(),
-                )) {
-                    clinit_methods.push((cls_name.clone(), Arc::clone(m)));
+            match class_loader.get_init_state(cls_name) {
+                ClassInitState::Initialized => {}
+                ClassInitState::Erroneous => return ClinitAction::Erroneous,
+                ClassInitState::BeingInitialized(owner) if owner == thread.id.0 => {}
+                ClassInitState::BeingInitialized(_) => {
+                    if let Some(current_frame) = thread.call_stack.last_mut() {
+                        if current_frame.pc > 0 {
+                            current_frame.pc -= 1;
+                        }
+                    }
+                    return ClinitAction::YieldWait;
+                }
+                ClassInitState::Uninitialized => {
+                    if let Some(m) = class_loader
+                        .predecoded_methods
+                        .get(&(cls_name.clone(), "<clinit>".to_string(), "()V".to_string()))
+                        .cloned()
+                    {
+                        class_loader.mark_being_initialized(cls_name, thread.id.0);
+                        clinit_methods.push((cls_name.clone(), m));
+                    } else {
+                        class_loader.mark_initialized(cls_name);
+                    }
                 }
             }
         }
 
         if clinit_methods.is_empty() {
-            return false;
+            return ClinitAction::Proceed;
         }
 
-        // Rewind current frame PC
+        // Rewind current frame PC so the triggering instruction re-runs once `<clinit>` completes
         if let Some(current_frame) = thread.call_stack.last_mut() {
             if current_frame.pc > 0 {
                 current_frame.pc -= 1;
             }
         }
 
-        // Push clinit frames in reverse order so base class clinit is at the top of stack
+        // Push clinit frames in reverse order so base class clinit executes first
         for (cls_name, method) in clinit_methods.into_iter().rev() {
             let clinit_frame = Frame::new(
                 cls_name,
@@ -1878,7 +1941,7 @@ impl Interpreter {
             thread.call_stack.push(clinit_frame);
         }
 
-        true
+        ClinitAction::PushedFrames
     }
 
     fn throw_npe(
@@ -2074,6 +2137,9 @@ impl Interpreter {
         if let (Some(target_f_idx), Some(handler_idx)) = (target_frame_idx, target_handler_idx) {
             while thread.call_stack.len() > target_f_idx + 1 {
                 if let Some(frame) = thread.call_stack.pop() {
+                    if frame.method_name == "<clinit>" {
+                        class_loader.mark_erroneous(&frame.class_name);
+                    }
                     if let Some(m) = frame.sync_monitor {
                         thread.pending_monitor_releases.push(m);
                     }
@@ -2117,7 +2183,12 @@ impl Interpreter {
             }
         }
 
-        // Phase 3: No catch handler in entire call stack - Auto-Healing Uncaught Handler
+        // Phase 3: No catch handler in entire call stack - mark any failing `<clinit>` as Erroneous
+        for f in &thread.call_stack {
+            if f.method_name == "<clinit>" {
+                class_loader.mark_erroneous(&f.class_name);
+            }
+        }
         thread.exceptions_uncaught += 1;
         let signature = format!("{}.{}{} pc={} [{}]", throw_class, throw_method, throw_desc, throw_pc, exc_name);
         thread.last_exception_event = Some(ExceptionEvent {

@@ -90,7 +90,7 @@ impl GreenThread {
             wait_start_instructions: 0,
             yield_count_in_frame: 0,
             consecutive_yields: 0,
-            strict_mode: false,
+            strict_mode: true,
         }
     }
 

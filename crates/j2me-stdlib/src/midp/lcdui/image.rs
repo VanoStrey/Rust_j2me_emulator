@@ -229,23 +229,21 @@ impl Image {
             pos += 4;
 
             match chunk_type {
-                b"IHDR" => {
-                    if chunk_data.len() >= 13 {
-                        width = u32::from_be_bytes([
-                            chunk_data[0],
-                            chunk_data[1],
-                            chunk_data[2],
-                            chunk_data[3],
-                        ]) as i32;
-                        height = u32::from_be_bytes([
-                            chunk_data[4],
-                            chunk_data[5],
-                            chunk_data[6],
-                            chunk_data[7],
-                        ]) as i32;
-                        bit_depth = chunk_data[8];
-                        color_type = chunk_data[9];
-                    }
+                b"IHDR" if chunk_data.len() >= 13 => {
+                    width = u32::from_be_bytes([
+                        chunk_data[0],
+                        chunk_data[1],
+                        chunk_data[2],
+                        chunk_data[3],
+                    ]) as i32;
+                    height = u32::from_be_bytes([
+                        chunk_data[4],
+                        chunk_data[5],
+                        chunk_data[6],
+                        chunk_data[7],
+                    ]) as i32;
+                    bit_depth = chunk_data[8];
+                    color_type = chunk_data[9];
                 }
                 b"PLTE" => {
                     let count = chunk_data.len() / 3;
@@ -257,13 +255,11 @@ impl Image {
                         palette.push((r, g, b, 255));
                     }
                 }
-                b"tRNS" => {
-                    if color_type == 3 {
-                        // Palette transparency
-                        for (i, &alpha) in chunk_data.iter().enumerate() {
-                            if i < palette.len() {
-                                palette[i].3 = alpha;
-                            }
+                b"tRNS" if color_type == 3 => {
+                    // Palette transparency
+                    for (i, &alpha) in chunk_data.iter().enumerate() {
+                        if i < palette.len() {
+                            palette[i].3 = alpha;
                         }
                     }
                 }

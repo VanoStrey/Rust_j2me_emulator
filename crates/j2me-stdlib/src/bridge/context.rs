@@ -59,6 +59,7 @@ pub struct VmContext {
     pub audio_sample_remainder: f64,
     pub suppress_key_events: bool,
     pub paint_calls_count: u64,
+    pub tick_count: u64,
     pub fb_publishes_count: u64,
     pub last_framebuffer_hash: u64,
     pub framebuffer_changes_count: u64,
@@ -104,6 +105,7 @@ pub struct VmContext {
     pub draw_pixels_count: u32,
     next_player_id: i32,
     pub sound_enabled: bool,
+    pub whitebox: Option<Box<crate::bridge::whitebox::WhiteBoxState>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +408,7 @@ impl VmContext {
             audio_sample_remainder: 0.0,
             suppress_key_events: false,
             paint_calls_count: 0,
+            tick_count: 0,
             fb_publishes_count: 0,
             last_framebuffer_hash: 0,
             framebuffer_changes_count: 0,
@@ -417,7 +420,7 @@ impl VmContext {
             rms_reads_count: 0,
             last_input_event: None,
             last_native_call: None,
-            strict_mode: false,
+            strict_mode: true,
             repaints_this_tick: 0,
             max_repaints_per_tick: 1,
             tick_budget_exhausted: false,
@@ -451,6 +454,7 @@ impl VmContext {
             draw_pixels_count: 0,
             next_player_id: 1,
             sound_enabled: true,
+            whitebox: None,
         };
         ctx.render_standby();
         ctx
@@ -470,6 +474,18 @@ impl VmContext {
             total = total.saturating_add(buf.len().saturating_mul(4));
         }
         total
+    }
+
+    /// Canonical softkey bar height (in pixels) for non-fullscreen `Displayable`s.
+    /// Single source of truth across `Canvas.getHeight`, `render_softkey_bar`, `render_list`,
+    /// `System.getProperty("com.nokia.mid.ui.softkey.height")`, and WASM parity state.
+    #[inline]
+    pub fn softkey_bar_height(&self) -> u32 {
+        if self.screen_height >= 176 {
+            24
+        } else {
+            16
+        }
     }
 
     pub fn add_command(
@@ -654,13 +670,14 @@ impl VmContext {
         );
 
         // Bottom Softkeys
+        let sb_h = self.softkey_bar_height() as i32;
         self.graphics.set_color_rgb(0x1e293b);
         self.graphics
-            .fill_rect(&mut self.framebuffer, 0, h - 22, w, 22);
+            .fill_rect(&mut self.framebuffer, 0, h - sb_h, w, sb_h);
 
         self.graphics.set_color_rgb(0xffffff);
         self.graphics
-            .draw_string(&mut self.framebuffer, "Menu", 8, h - 18, 0);
+            .draw_string(&mut self.framebuffer, "Menu", 8, h - sb_h + 4, 0);
         self.graphics
             .draw_string(&mut self.framebuffer, "Names", w - 48, h - 18, 0);
 

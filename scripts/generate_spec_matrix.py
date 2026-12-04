@@ -449,7 +449,9 @@ def evaluate_class_status(
             return ("PARTIAL", line_refs, cov_n, tot_n, "; ".join(issues))
 
     if cls == "java/lang/Thread":
-        return ("PARTIAL", line_refs, cov_n, tot_n, "Green threads work; priority scheduling ignored in Scheduler")
+        sched_rs = (ROOT / "crates" / "j2me-core" / "src" / "threads" / "scheduler.rs").read_text(encoding="utf-8")
+        if "honor_priority" not in sched_rs:
+            return ("PARTIAL", line_refs, cov_n, tot_n, "Green threads work; priority scheduling ignored in Scheduler")
 
     if cls == "javax/microedition/lcdui/Font":
         font_rs = (ROOT / "crates" / "j2me-stdlib" / "src" / "midp" / "lcdui" / "font.rs").read_text(encoding="utf-8")
@@ -486,9 +488,14 @@ def scan_vm_and_wasm_metrics() -> dict[str, object]:
     interp_prod = interp_src.split("#[cfg(test)]")[0]
     interp_unwraps = len(re.findall(r"\.unwrap\(\)", interp_prod))
 
-    # Count decoded opcodes in instruction.rs (`0x.. =>`)
-    opcodes = set(re.findall(r"\b0x([0-9a-fA-F]{2})\s*(?:\||=>)", instr_src))
-    has_unknown_nop = "_ =>" in instr_src and "Instruction::Nop" in instr_src.split("_ =>")[-1][:200]
+    # Count decoded opcodes in instruction.rs (including `0x.. ..= 0x..` ranges)
+    opcodes: set[int] = set()
+    for m in re.finditer(r"0x([0-9a-fA-F]{2})\s*\.\.=\s*0x([0-9a-fA-F]{2})", instr_src):
+        for op in range(int(m.group(1), 16), int(m.group(2), 16) + 1):
+            opcodes.add(op)
+    for m in re.finditer(r"\b0x([0-9a-fA-F]{2})\s*(?:\||=>)", instr_src):
+        opcodes.add(int(m.group(1), 16))
+    has_unknown_nop = "InvalidOpcode" not in instr_src
 
     # Count WASM C-ABI exports and pointer safety
     wasm_prod = wasm_src.split("#[cfg(test)]")[0]

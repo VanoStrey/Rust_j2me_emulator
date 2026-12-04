@@ -259,33 +259,27 @@ impl WavDecoder {
             i += 2;
             match cmd {
                 -2 => {} // VERSION
-                -3 => {
-                    if arg > 0 {
-                        tempo = arg as f32;
-                    }
+                -3 if arg > 0 => {
+                    tempo = arg as f32;
                 }
-                -4 => {
-                    if arg > 0 {
-                        resolution = arg as f32;
-                    }
+                -4 if arg > 0 => {
+                    resolution = arg as f32;
                 }
                 -7..=-5 => {} // BLOCK_START / BLOCK_END / PLAY_BLOCK
                 -8 => {
                     volume = (arg as i32).clamp(0, 100) as f32;
                 }
-                -9 => {
+                -9 if i + 1 < seq.len() => {
                     // REPEAT: arg = count, followed by note, duration
-                    if i + 1 < seq.len() {
-                        let count = (arg as i32).clamp(1, 32);
-                        let note = seq[i];
-                        let dur = seq[i + 1];
-                        i += 2;
-                        let dur_sec =
-                            (dur.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
-                        let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
-                        for _ in 0..count {
-                            Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
-                        }
+                    let count = (arg as i32).clamp(1, 32);
+                    let note = seq[i];
+                    let dur = seq[i + 1];
+                    i += 2;
+                    let dur_sec =
+                        (dur.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
+                    for _ in 0..count {
+                        Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
                     }
                 }
                 -1 => {

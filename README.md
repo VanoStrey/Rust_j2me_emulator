@@ -43,11 +43,11 @@ Rust_j2me_emulator/
 
 ## Реализованные подсистемы и текущие метрики
 
-- **JVM Core (`j2me-core`)**: преддекодированный поток инструкций (`OnceLock<Arc<Vec<Instruction>>>`), кооперативный планировщик зелёных потоков с мониторами `wait`/`notify`, автоопределение разрешения `.jar`/`.jad` и Mark-and-Sweep GC.
+- **JVM Core (`j2me-core`)**: преддекодированный поток инструкций (`201` CLDC 1.1 опкод с `VerifyError` на невалидных опкодах, `0` `.unwrap()` на гостевых путях), кооперативный приоритетный планировщик зелёных потоков с честными мониторами и атомарным `<clinit>`, `strict_mode = true` по умолчанию и точный Mark-and-Sweep GC со слабым `string_pool` и условными рёбрами нативных пиров.
 - **2D Графика & UI (`j2me-stdlib`)**: `Canvas`, `GameCanvas`, `FullCanvas`, `Sprite` (попиксельные коллизии и трансформации), `TiledLayer`, `LayerManager`, `DirectGraphics` (`ARGB8888`, `ARGB4444`, `RGB565`, полигоны), толерантный к битым CRC32 PNG-декодер (palette-swapping) и чистый Rust JPEG (`zune-jpeg`).
 - **3D Растеризатор (`m3d`)**: программный Z-buffer растеризатор треугольников с перспективно-корректными UV и освещением Гуро для базового графа **JSR-184 M3G** и фиксированной математики **MascotCapsule v3** (`Util3D`, `Vector3D`, `AffineTrans`) — в процессе доведения до полного покрытия `.m3g`/`.mbac` (Stage 4).
 - **Аудио (`media`) и Persistence (`rms` / `J2SS`)**: чисто клиентский синтез MIDI, декодирование PCM WAV, MP3 (`nanomp3`), AMR-NB (`amr-nb`) и `ToneControl`; бинарный экспорт/импорт `RecordStore` (RMS) и сжатых снапшотов состояния VM (`J2SS`).
-- **Автоматизированные тесты**: **242 проходящих теста** в Cargo workspace (`cargo test --workspace`).
+- **Автоматизированные тесты**: **253 проходящих теста** в Cargo workspace (`cargo test --workspace`, `0` ошибок).
 
 ---
 
