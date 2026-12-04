@@ -47,7 +47,7 @@ Rust_j2me_emulator/
 - **2D Графика & UI (`j2me-stdlib`)**: `Canvas`, `GameCanvas`, `FullCanvas`, `Sprite` (попиксельные коллизии и трансформации), `TiledLayer`, `LayerManager`, `DirectGraphics` (`ARGB8888`, `ARGB4444`, `RGB565`, полигоны), толерантный к битым CRC32 PNG-декодер (palette-swapping) и чистый Rust JPEG (`zune-jpeg`).
 - **3D Растеризатор (`m3d`)**: программный Z-buffer растеризатор треугольников с перспективно-корректными UV и освещением Гуро для базового графа **JSR-184 M3G** и фиксированной математики **MascotCapsule v3** (`Util3D`, `Vector3D`, `AffineTrans`) — в процессе доведения до полного покрытия `.m3g`/`.mbac` (Stage 4).
 - **Аудио (`media`) и Persistence (`rms` / `J2SS`)**: чисто клиентский синтез MIDI, декодирование PCM WAV, MP3 (`nanomp3`), AMR-NB (`amr-nb`) и `ToneControl`; бинарный экспорт/импорт `RecordStore` (RMS) и сжатых снапшотов состояния VM (`J2SS`).
-- **Автоматизированные тесты**: **253 проходящих теста** в Cargo workspace (`cargo test --workspace`, `0` ошибок).
+- **Автоматизированные тесты**: **256 проходящих тестов** в Cargo workspace (`cargo test --workspace`, `0` ошибок).
 
 ---
 

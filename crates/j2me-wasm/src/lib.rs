@@ -266,6 +266,19 @@ pub extern "C" fn emu_tick(delta_ms: f64) -> i32 {
     })
 }
 
+/// Event-driven sleep hint in milliseconds (`0` = run now, `> 0` = sleep ms, `-1` = idle)
+#[no_mangle]
+pub extern "C" fn emu_next_wake_ms() -> i32 {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
+            emu.next_wake_ms()
+        } else {
+            -1
+        }
+    })
+}
+
 /// Set target FPS profile (15, 20, 30, 60)
 #[no_mangle]
 pub extern "C" fn emu_set_target_fps(fps: u32) -> u32 {

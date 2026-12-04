@@ -1,4 +1,5 @@
 use super::instruction::{Instruction, Predecoder};
+use super::symbol::{FieldSlot, InstanceLayout};
 use crate::classfile::attributes::ExceptionTableEntry;
 use crate::classfile::class_file::ClassFile;
 use crate::heap::object::{Heap, ObjectId};
@@ -34,6 +35,7 @@ impl PredecodedMethod {
 }
 
 pub type MethodCacheEntry = (String, String, String, Option<Arc<PredecodedMethod>>);
+pub type FieldSlotCacheEntry = (String, String, String, Option<FieldSlot>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassInitState {
@@ -54,6 +56,8 @@ pub struct ClassLoader {
     pub class_objects: HashMap<String, ObjectId>,
     pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry>>,
     pub field_owner_cache: std::cell::RefCell<HashMap<u64, (String, String, String, String)>>,
+    pub field_slot_cache: std::cell::RefCell<HashMap<u64, FieldSlotCacheEntry>>,
+    pub instance_layouts: std::cell::RefCell<HashMap<String, Arc<InstanceLayout>>>,
     pub instance_of_cache: std::cell::RefCell<HashMap<u64, (String, String, bool)>>,
     pub method_cache_hits: std::cell::Cell<u64>,
     pub method_cache_misses: std::cell::Cell<u64>,
@@ -443,13 +447,112 @@ impl ClassLoader {
         self.static_fields.insert(name.clone(), statics);
 
         let arc = Arc::new(class_file);
-        self.classes.insert(name, Arc::clone(&arc));
-        self.method_cache.borrow_mut().clear();
-        self.field_owner_cache.borrow_mut().clear();
-        self.instance_of_cache.borrow_mut().clear();
+        self.classes.insert(name.clone(), Arc::clone(&arc));
+
+        // Incremental cache invalidation: retain unrelated positive entries instead of wiping all caches
+        self.method_cache
+            .borrow_mut()
+            .retain(|_, (c, _, _, res)| res.is_some() && c != &name);
+        self.field_owner_cache
+            .borrow_mut()
+            .retain(|_, (c, _, _, owner)| c != &name && owner != &name);
+        self.field_slot_cache
+            .borrow_mut()
+            .retain(|_, (c, _, _, slot)| slot.is_some() && c != &name);
+        self.instance_layouts.borrow_mut().remove(&name);
+        self.instance_of_cache
+            .borrow_mut()
+            .retain(|_, (c1, c2, cached)| *cached && c1 != &name && c2 != &name);
         self.cache_invalidations
             .set(self.cache_invalidations.get() + 1);
         arc
+    }
+
+    /// Computes (and caches) the deterministic single-inheritance prefix `InstanceLayout`
+    /// for `class_name`: superclass non-static fields always occupy identical `FieldSlot(u16)`
+    /// offsets across all subclasses.
+    pub fn get_instance_layout(&self, class_name: &str) -> Arc<InstanceLayout> {
+        let norm = normalize_class_name(class_name);
+        if let Some(existing) = self.instance_layouts.borrow().get(norm.as_ref()) {
+            return Arc::clone(existing);
+        }
+
+        // Build base-first superclass chain with cycle guard
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur = Some(norm.to_string());
+        while let Some(c) = cur {
+            if !visited.insert(c.clone()) {
+                break;
+            }
+            if let Some(cf) = self.get_class(&c) {
+                chain.push(cf.clone());
+                cur = cf.super_class.clone();
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+
+        let mut layout = InstanceLayout::default();
+        for cf in chain {
+            for f in &cf.fields {
+                if f.access_flags & crate::classfile::class_file::ACC_STATIC != 0 {
+                    continue;
+                }
+                if layout.defaults.len() >= u16::MAX as usize {
+                    break;
+                }
+                let slot = FieldSlot(layout.defaults.len() as u16);
+                layout.slots.insert(
+                    (cf.this_class.clone(), f.name.clone(), f.descriptor.clone()),
+                    slot,
+                );
+                layout
+                    .defaults
+                    .push(JavaValue::default_for_descriptor(&f.descriptor));
+            }
+        }
+
+        let arc = Arc::new(layout);
+        self.instance_layouts
+            .borrow_mut()
+            .insert(norm.into_owned(), Arc::clone(&arc));
+        arc
+    }
+
+    /// Resolves `(class_name, field_name, descriptor)` to its O(1) flat `FieldSlot(u16)` if declared
+    /// in loaded `.class` metadata, using a fast FNV-1a cache.
+    pub fn resolve_field_slot(
+        &self,
+        class_name: &str,
+        field_name: &str,
+        descriptor: &str,
+    ) -> Option<FieldSlot> {
+        let norm = normalize_class_name(class_name);
+        let h = fast_hash3(norm.as_ref(), field_name, descriptor);
+        if let Some((c, f, d, cached)) = self.field_slot_cache.borrow().get(&h) {
+            if c == norm.as_ref() && f == field_name && d == descriptor {
+                return *cached;
+            }
+        }
+
+        let owner = self.resolve_field_owner(norm.as_ref(), field_name, descriptor);
+        let layout = self.get_instance_layout(norm.as_ref());
+        let slot = layout
+            .slots
+            .get(&(owner, field_name.to_string(), descriptor.to_string()))
+            .copied();
+        self.field_slot_cache.borrow_mut().insert(
+            h,
+            (
+                norm.into_owned(),
+                field_name.to_string(),
+                descriptor.to_string(),
+                slot,
+            ),
+        );
+        slot
     }
 
     pub fn is_initialized(&self, class_name: &str) -> bool {
@@ -1132,13 +1235,22 @@ mod static_fields_resolution_tests {
         assert_eq!(loader.field_cache_hits.get(), 1);
         assert_eq!(loader.field_cache_misses.get(), 1);
 
-        // Define class invalidates cache
+        // Defining an unrelated class preserves positive cache entries for CacheSubject (incremental)
         let inv_before = loader.cache_invalidations.get();
         let another = make_test_class("com/test/Another", Some("java/lang/Object"), &[]);
         loader.define_class(another);
         assert_eq!(loader.cache_invalidations.get(), inv_before + 1);
+        loader.resolve_field_owner("com/test/CacheSubject", "fieldA", "I");
+        assert_eq!(loader.field_cache_hits.get(), 2);
+        assert_eq!(loader.field_cache_misses.get(), 1);
 
-        // Next resolution is a miss again
+        // Redefining CacheSubject itself invalidates its cached entry -> miss
+        let redefined = make_test_class(
+            "com/test/CacheSubject",
+            Some("java/lang/Object"),
+            &[("fieldA", "I")],
+        );
+        loader.define_class(redefined);
         loader.resolve_field_owner("com/test/CacheSubject", "fieldA", "I");
         assert_eq!(loader.field_cache_misses.get(), 2);
     }

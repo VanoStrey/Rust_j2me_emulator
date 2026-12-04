@@ -106,6 +106,8 @@ pub struct J2meEmulator {
     pub next_gc_bytes: usize,
     pub target_fps: u32,
     pub max_repaints_per_tick: u32,
+    audio_mix_buf: Vec<f32>,
+    audio_player_buf: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +175,34 @@ impl J2meEmulator {
             next_gc_bytes: DEFAULT_GC_BYTE_WATERMARK,
             target_fps: 30,
             max_repaints_per_tick: 1,
+            audio_mix_buf: Vec::new(),
+            audio_player_buf: Vec::new(),
+        }
+    }
+
+    /// Event-driven sleep hint (in ms) until the next required VM wake-up:
+    /// - `0` if any thread is `Ready`, UI events are queued, or audio players are `STATE_STARTED`;
+    /// - `> 0` for the earliest sleeping thread or scheduled `TimerTask`;
+    /// - `-1` if completely idle (waiting for external user input).
+    pub fn next_wake_ms(&self) -> i32 {
+        if !self.context.ui_queue.is_empty()
+            || self
+                .context
+                .players
+                .values()
+                .any(|p| p.state == crate::media::manager::STATE_STARTED)
+        {
+            return 0;
+        }
+        let thread_wait = self.scheduler.next_wake_time_ms();
+        let timer_wait = self
+            .context
+            .timers
+            .next_fire_delay_ms(self.scheduler.current_time_ms);
+        match (thread_wait, timer_wait) {
+            (Some(a), Some(b)) => a.min(b).min(i32::MAX as u64) as i32,
+            (Some(a), None) | (None, Some(a)) => a.min(i32::MAX as u64) as i32,
+            (None, None) => -1,
         }
     }
 
@@ -1078,28 +1108,27 @@ impl J2meEmulator {
                 .any(|p| p.state == crate::media::manager::STATE_STARTED);
 
         if has_started_player {
-            // Honest synchronous component-wise mixing across all active players
-            let mut mixed_frame = vec![0.0f32; audio_samples_per_frame];
+            // Honest synchronous component-wise mixing using pre-allocated scratch buffers (0 allocs/frame)
+            self.audio_mix_buf.clear();
+            self.audio_mix_buf.resize(audio_samples_per_frame, 0.0f32);
             let mut any_player_rendered = false;
-            let mut player_buf = Vec::with_capacity(audio_samples_per_frame);
 
             for player in self.context.players.values_mut() {
                 if player.state == crate::media::manager::STATE_STARTED {
-                    player_buf.clear();
-                    player.render_audio_samples(audio_samples_per_frame, &mut player_buf);
-                    if !player_buf.is_empty() {
+                    self.audio_player_buf.clear();
+                    player.render_audio_samples(audio_samples_per_frame, &mut self.audio_player_buf);
+                    if !self.audio_player_buf.is_empty() {
                         any_player_rendered = true;
-                        for (i, &s) in player_buf.iter().enumerate() {
-                            if i < mixed_frame.len() {
-                                mixed_frame[i] += s;
-                            }
+                        let count = self.audio_player_buf.len().min(self.audio_mix_buf.len());
+                        for i in 0..count {
+                            self.audio_mix_buf[i] += self.audio_player_buf[i];
                         }
                     }
                 }
             }
 
             if any_player_rendered && self.context.sound_enabled {
-                for s in mixed_frame {
+                for &s in &self.audio_mix_buf {
                     self.context.audio.write_sample(s.clamp(-1.0, 1.0));
                 }
             }

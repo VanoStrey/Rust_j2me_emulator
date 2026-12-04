@@ -10,6 +10,29 @@ pub const TOP: i32 = 16;
 pub const BOTTOM: i32 = 32;
 pub const BASELINE: i32 = 64;
 
+/// Fast opaque RGBA8888 span fill: uses WASM SIMD128 (`v128_store`, 4 px/iter) when compiled
+/// with `+simd128` on `wasm32`, falling back to auto-vectorized slice fill everywhere else.
+#[inline]
+pub fn fill_span_u32(dst: &mut [u32], color: u32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u32x4_splat, v128, v128_store};
+        let splat = u32x4_splat(color);
+        let mut chunks = dst.chunks_exact_mut(4);
+        for chunk in &mut chunks {
+            // SAFETY: `chunk` is a valid, writable slice of 4 `u32` (16 bytes).
+            unsafe {
+                v128_store(chunk.as_mut_ptr() as *mut v128, splat);
+            }
+        }
+        chunks.into_remainder().fill(color);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        dst.fill(color);
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Graphics {
     pub width: i32,
@@ -146,7 +169,7 @@ impl Graphics {
                 let row_start = py * stride;
                 let end = (row_start + x2_u).min(pixels.len());
                 let start = (row_start + x1_u).min(end);
-                pixels[start..end].fill(color);
+                fill_span_u32(&mut pixels[start..end], color);
             }
         } else {
             for py in y1 as usize..y2 as usize {

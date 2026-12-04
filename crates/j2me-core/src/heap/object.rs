@@ -56,6 +56,9 @@ impl ArrayData {
 pub struct InstanceData {
     pub class_name: String,
     pub fields: HashMap<String, JavaValue>,
+    /// Contiguous O(1) flat slot array for resolved JVM class fields (`FieldSlot(u16)`).
+    #[serde(default)]
+    pub slots: Vec<JavaValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +106,9 @@ impl ObjectData {
 
     pub fn estimated_bytes(&self) -> usize {
         match self {
-            ObjectData::Instance(inst) => 32 + inst.class_name.len() + inst.fields.len() * 24,
+            ObjectData::Instance(inst) => {
+                32 + inst.class_name.len() + inst.fields.len() * 24 + inst.slots.len() * 16
+            }
             ObjectData::Array(arr) => 24 + arr.byte_size(),
             ObjectData::String(s) => 24 + s.len() * 2,
         }
@@ -164,7 +169,50 @@ impl Heap {
         self.alloc(ObjectData::Instance(InstanceData {
             class_name: class_name.to_string(),
             fields: HashMap::new(),
+            slots: Vec::new(),
         }))
+    }
+
+    pub fn alloc_instance_with_layout(
+        &mut self,
+        class_name: &str,
+        layout: &crate::vm::symbol::InstanceLayout,
+    ) -> ObjectId {
+        self.alloc(ObjectData::Instance(InstanceData {
+            class_name: class_name.to_string(),
+            fields: HashMap::new(),
+            slots: layout.defaults.clone(),
+        }))
+    }
+
+    #[inline]
+    pub fn get_field_slot(
+        &self,
+        id: ObjectId,
+        slot: crate::vm::symbol::FieldSlot,
+    ) -> Option<JavaValue> {
+        if let Some(ObjectData::Instance(inst)) = self.get(id) {
+            inst.slots.get(slot.0 as usize).copied()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn set_field_slot(
+        &mut self,
+        id: ObjectId,
+        slot: crate::vm::symbol::FieldSlot,
+        val: JavaValue,
+    ) -> bool {
+        if let Some(ObjectData::Instance(inst)) = self.get_mut(id) {
+            let idx = slot.0 as usize;
+            if idx < inst.slots.len() {
+                inst.slots[idx] = val;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn alloc_string(&mut self, s: &str) -> ObjectId {
@@ -250,22 +298,22 @@ impl Heap {
             if let Some(val) = inst.fields.get(field_name) {
                 return *val;
             }
-            let prefix = format!("{}:", field_name);
             for (k, v) in &inst.fields {
-                if k.starts_with(&prefix) {
-                    return *v;
+                if let Some(rest) = k.strip_prefix(field_name) {
+                    if rest.starts_with(':') {
+                        return *v;
+                    }
                 }
             }
-            let class_field_prefix = format!("/{}:", field_name);
             for (k, v) in &inst.fields {
-                if k.contains(&class_field_prefix) {
-                    return *v;
-                }
-            }
-            let class_field_end = format!("/{}", field_name);
-            for (k, v) in &inst.fields {
-                if k.ends_with(&class_field_end) {
-                    return *v;
+                if let Some((_, tail)) = k.rsplit_once('/') {
+                    if tail == field_name
+                        || tail
+                            .strip_prefix(field_name)
+                            .is_some_and(|r| r.starts_with(':'))
+                    {
+                        return *v;
+                    }
                 }
             }
             JavaValue::NULL
@@ -466,6 +514,14 @@ impl Heap {
                 match obj {
                     ObjectData::Instance(inst) => {
                         for val in inst.fields.values() {
+                            if let JavaValue::Object(Some(child_id)) = val {
+                                let cidx = child_id.0 as usize;
+                                if cidx > 0 && cidx < slot_count && !marked[cidx] {
+                                    queue.push(*child_id);
+                                }
+                            }
+                        }
+                        for val in &inst.slots {
                             if let JavaValue::Object(Some(child_id)) = val {
                                 let cidx = child_id.0 as usize;
                                 if cidx > 0 && cidx < slot_count && !marked[cidx] {

@@ -168,6 +168,23 @@ impl TimerManager {
         }
     }
 
+    /// Returns milliseconds until the earliest scheduled timer task fires, or `None` if idle.
+    pub fn next_fire_delay_ms(&self, current_time_ms: u64) -> Option<u64> {
+        let mut min_delay: Option<u64> = None;
+        for timer in self.timers.values() {
+            if timer.cancelled {
+                continue;
+            }
+            for task in &timer.tasks {
+                if task.state == TaskState::Scheduled {
+                    let d = task.next_execution_time.saturating_sub(current_time_ms);
+                    min_delay = Some(min_delay.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        min_delay
+    }
+
     pub fn scheduled_execution_time(&self, task_id: ObjectId) -> Option<u64> {
         if let Some(timer_id) = self.task_to_timer.get(&task_id) {
             if let Some(timer) = self.timers.get(timer_id) {

@@ -1370,9 +1370,24 @@ impl Interpreter {
                         Ok(None) => return Self::throw_npe(thread, heap, class_loader),
                         Err(e) => return StepResult::Error(e),
                     };
-                    let owner =
-                        class_loader.resolve_field_owner(class_name, field_name, descriptor);
-                    let val = heap.get_field_typed(obj_ref, &owner, field_name, descriptor);
+                    let val = if let Some(slot) =
+                        class_loader.resolve_field_slot(class_name, field_name, descriptor)
+                    {
+                        if let Some(v) = heap.get_field_slot(obj_ref, slot) {
+                            v
+                        } else {
+                            let owner = class_loader.resolve_field_owner(
+                                class_name,
+                                field_name,
+                                descriptor,
+                            );
+                            heap.get_field_typed(obj_ref, &owner, field_name, descriptor)
+                        }
+                    } else {
+                        let owner =
+                            class_loader.resolve_field_owner(class_name, field_name, descriptor);
+                        heap.get_field_typed(obj_ref, &owner, field_name, descriptor)
+                    };
                     frame.push(val);
                 }
                 Instruction::PutField {
@@ -1386,9 +1401,14 @@ impl Interpreter {
                         Ok(None) => return Self::throw_npe(thread, heap, class_loader),
                         Err(e) => return StepResult::Error(e),
                     };
-                    let owner =
-                        class_loader.resolve_field_owner(class_name, field_name, descriptor);
-                    heap.set_field_typed(obj_ref, &owner, field_name, descriptor, val);
+                    let stored_in_slot = class_loader
+                        .resolve_field_slot(class_name, field_name, descriptor)
+                        .is_some_and(|slot| heap.set_field_slot(obj_ref, slot, val));
+                    if !stored_in_slot {
+                        let owner =
+                            class_loader.resolve_field_owner(class_name, field_name, descriptor);
+                        heap.set_field_typed(obj_ref, &owner, field_name, descriptor, val);
+                    }
                 }
 
                 // Invocations
@@ -1581,7 +1601,12 @@ impl Interpreter {
 
                 // Objects & Arrays
                 Instruction::New(ref cls_name) => {
-                    let id = heap.alloc_instance(cls_name);
+                    let layout = class_loader.get_instance_layout(cls_name);
+                    let id = if layout.is_empty() {
+                        heap.alloc_instance(cls_name)
+                    } else {
+                        heap.alloc_instance_with_layout(cls_name, &layout)
+                    };
                     frame.push(JavaValue::Object(Some(id)));
                 }
                 Instruction::NewArray(atype) => {

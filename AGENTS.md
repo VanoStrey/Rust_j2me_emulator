@@ -58,6 +58,7 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 | `emu_alloc_buffer` / `emu_free_buffer` | `(size: usize) -> *mut u8` / `(ptr: *mut u8, size: usize)` | Tracked linear-memory allocation (max 64 MB) for passing JAR/RMS/SaveState/audio buffers. |
 | `emu_load_jar_with_filename` | `(ptr: *const u8, len: usize, name_ptr: *const u8, name_len: usize) -> i32` | Loads `.jar` bytes + filename hint for resolution auto-detection; returns `1` on success, `0` on failure. |
 | `emu_tick` | `(delta_ms: f32) -> i32` | Executes one frame slice; returns `1` if `screen_dirty` (framebuffer modified), `0` otherwise. |
+| `emu_next_wake_ms` | `() -> i32` | Event-driven sleep hint in milliseconds (`0` = run immediately, `>0` = sleep ms, `-1` = idle). |
 | `emu_key_event` | `(key_code: i32, pressed: i32)` | Delivers MIDP/Nokia key press (`1`) or release (`0`). |
 | `emu_pointer_event` | `(action: i32, x: i32, y: i32)` | Delivers touch/mouse pointer event (`0` = press, `1` = release, `2` = drag). |
 | `emu_set_sample_rate` | `(sample_rate: u32)` | Dynamically updates synthesizer and ring buffer sample rate (`8000..=192000` Hz). |

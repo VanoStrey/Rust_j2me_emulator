@@ -298,6 +298,31 @@ impl Scheduler {
         None
     }
 
+    /// Event-driven sleep support: returns milliseconds until the next thread wakeup
+    /// (`Some(0)` if any thread is `Ready`/`Running`, `Some(delta)` for the earliest `Sleeping`
+    /// or timed `Waiting` thread, or `None` if no thread has a scheduled wakeup).
+    pub fn next_wake_time_ms(&self) -> Option<u64> {
+        let mut min_delta: Option<u64> = None;
+        for t in &self.threads {
+            match t.state {
+                ThreadState::Ready | ThreadState::Running => return Some(0),
+                ThreadState::Sleeping { wake_time_ms } => {
+                    let d = wake_time_ms.saturating_sub(self.current_time_ms);
+                    min_delta = Some(min_delta.map_or(d, |cur| cur.min(d)));
+                }
+                ThreadState::Waiting {
+                    timeout_wake_ms: Some(wake_ms),
+                    ..
+                } => {
+                    let d = wake_ms.saturating_sub(self.current_time_ms);
+                    min_delta = Some(min_delta.map_or(d, |cur| cur.min(d)));
+                }
+                _ => {}
+            }
+        }
+        min_delta
+    }
+
     pub fn current_thread_mut(&mut self, index: usize) -> Option<&mut GreenThread> {
         self.threads.get_mut(index)
     }
