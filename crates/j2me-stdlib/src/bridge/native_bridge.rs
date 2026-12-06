@@ -10256,6 +10256,40 @@ impl NativeBridge {
             return Ok(Some(JavaValue::Object(Some(m_id))));
         }
 
+        if cls == "com/siemens/mp/media/Manager" {
+            match method_name {
+                "createPlayer" => {
+                    let p_id = heap.alloc_instance("com/siemens/mp/media/Player");
+                    return Ok(Some(JavaValue::Object(Some(p_id))));
+                }
+                "getSupportedContentTypes" | "getSupportedProtocols" => {
+                    let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
+                    return Ok(Some(JavaValue::Object(Some(arr))));
+                }
+                "playTone" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/siemens/mp/media/Player" {
+            match method_name {
+                "realize" | "prefetch" | "start" | "stop" | "deallocate" | "close"
+                | "setLoopCount" | "addPlayerListener" | "removePlayerListener" => {
+                    return Ok(None);
+                }
+                "getState" => return Ok(Some(JavaValue::Int(300))),
+                "getDuration" | "getMediaTime" | "setMediaTime" => {
+                    return Ok(Some(JavaValue::Long(0)));
+                }
+                "getControl" => return Ok(Some(JavaValue::NULL)),
+                "getControls" => {
+                    let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
+                    return Ok(Some(JavaValue::Object(Some(arr))));
+                }
+                _ => {}
+            }
+        }
+
         if cls == "mmpp/media/MediaPlayer" {
             match method_name {
                 "<init>" | "setMediaLocation" | "start" | "stop" | "pause" | "resume"

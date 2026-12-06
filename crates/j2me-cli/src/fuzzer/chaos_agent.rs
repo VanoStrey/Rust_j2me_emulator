@@ -185,7 +185,7 @@ impl ChaosAgent {
         emu: &mut J2meEmulator,
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
-        if tick <= 2 {
+        if tick < 20 || emu.context.paint_calls_count == 0 {
             return;
         }
         // 1. Check pending key releases for Hold patterns
