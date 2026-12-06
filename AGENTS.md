@@ -68,6 +68,8 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 | `emu_clear_audio` | `()` | Clears audio ring buffer and stops active audio synthesis on pause/switch. |
 | `emu_export_rms` / `emu_import_rms` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports binary RecordStore (RMS) data (`localStorage` key `j2me_rms_<slug>`). |
 | `emu_export_savestate` / `emu_import_savestate` | `() -> *const u8` / `(ptr: *const u8, len: usize) -> i32` | Exports/imports deflate-compressed full VM snapshot (`J2SS` magic header). |
+| `emu_set_device_profile` | `(profile_id: u32) -> i32` | Selects hardware `DeviceProfile` (`0`=Generic, `1`=NokiaS40, `2`=NokiaS60, `3`=NokiaN95, `4`=SE JP-8, `5`=MotoV3). |
+| `emu_set_rewind_enabled` / `emu_rewind_ticks` / `emu_rewind_available_ticks` | `(i32)` / `(u32) -> i32` / `() -> u32` | Opt-in 10s `J2SS` keyframe ring buffer; rewinds up to `ticks_back` ticks and returns restored `tick_count`. |
 
 ---
 

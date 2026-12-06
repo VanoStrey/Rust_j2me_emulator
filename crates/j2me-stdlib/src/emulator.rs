@@ -289,6 +289,43 @@ impl J2meEmulator {
             "Ljava/io/PrintStream;",
             JavaValue::Object(Some(out_id)),
         );
+        // Standard CLDC 1.1 / MIDP 2.0 static singleton instances
+        let bool_true = heap.alloc_instance("java/lang/Boolean");
+        heap.set_field(bool_true, "value", JavaValue::Int(1));
+        class_loader.set_static(
+            "java/lang/Boolean",
+            "TRUE",
+            "Ljava/lang/Boolean;",
+            JavaValue::Object(Some(bool_true)),
+        );
+        let bool_false = heap.alloc_instance("java/lang/Boolean");
+        heap.set_field(bool_false, "value", JavaValue::Int(0));
+        class_loader.set_static(
+            "java/lang/Boolean",
+            "FALSE",
+            "Ljava/lang/Boolean;",
+            JavaValue::Object(Some(bool_false)),
+        );
+        for name in ["INFO", "WARNING", "ERROR", "ALARM", "CONFIRMATION"] {
+            let at_id = heap.alloc_instance("javax/microedition/lcdui/AlertType");
+            class_loader.set_static(
+                "javax/microedition/lcdui/AlertType",
+                name,
+                "Ljavax/microedition/lcdui/AlertType;",
+                JavaValue::Object(Some(at_id)),
+            );
+        }
+        let dismiss_cmd = heap.alloc_instance("javax/microedition/lcdui/Command");
+        let dismiss_label = heap.alloc_string("OK");
+        heap.set_field(dismiss_cmd, "label", JavaValue::Object(Some(dismiss_label)));
+        heap.set_field(dismiss_cmd, "commandType", JavaValue::Int(4)); // Command.OK
+        heap.set_field(dismiss_cmd, "priority", JavaValue::Int(0));
+        class_loader.set_static(
+            "javax/microedition/lcdui/Alert",
+            "DISMISS_COMMAND",
+            "Ljavax/microedition/lcdui/Command;",
+            JavaValue::Object(Some(dismiss_cmd)),
+        );
         Self::init_standard_statics(&mut class_loader);
         Self {
             heap,
