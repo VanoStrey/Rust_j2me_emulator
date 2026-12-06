@@ -45,6 +45,8 @@ pub struct Graphics {
     pub clip_h: i32,
     pub current_color: u32, // RGBA8888
     pub font: FontSpec,
+    #[serde(default)]
+    pub stroke_style: i32,
 }
 
 impl Graphics {
@@ -60,6 +62,7 @@ impl Graphics {
             clip_h: height,
             current_color: make_rgba(0, 0, 0, 255), // Default black
             font: FontSpec::default(),
+            stroke_style: 0,
         }
     }
 
@@ -80,6 +83,7 @@ impl Graphics {
         self.clip_w = width;
         self.clip_h = height;
         self.current_color = make_rgba(0, 0, 0, 255);
+        self.stroke_style = 0;
     }
 
     pub fn translate(&mut self, x: i32, y: i32) {
@@ -204,9 +208,12 @@ impl Graphics {
 
         let color = self.current_color;
         let (_, _, _, a) = unpack_rgba(color);
+        let dotted = self.stroke_style == 1;
+        let mut step = 0usize;
 
         loop {
-            if x >= self.clip_x
+            if (!dotted || (step & 1) == 0)
+                && x >= self.clip_x
                 && x < self.clip_x + self.clip_w
                 && y >= self.clip_y
                 && y < self.clip_y + self.clip_h
@@ -220,6 +227,7 @@ impl Graphics {
                     };
                 }
             }
+            step += 1;
             if x == x_end && y == y_end {
                 break;
             }

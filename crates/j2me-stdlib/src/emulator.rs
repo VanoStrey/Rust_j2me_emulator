@@ -86,6 +86,56 @@ pub struct EmulatorSaveState {
     pub m3g_transforms: std::collections::HashMap<ObjectId, crate::m3d::Mat4>,
     pub displayable_commands: std::collections::HashMap<ObjectId, crate::bridge::context::DisplayableCommands>,
     pub rms: crate::midp::rms::record_store::RmsManager,
+    #[serde(default = "default_strict_mode")]
+    pub strict_mode: bool,
+    #[serde(default)]
+    pub erroneous_classes: std::collections::HashSet<String>,
+    #[serde(default)]
+    pub scheduler_total_completed_instructions: u64,
+    #[serde(default)]
+    pub scheduler_total_completed_critical_exceptions_caught: u64,
+    #[serde(default)]
+    pub is_destroyed: bool,
+    #[serde(default)]
+    pub timers: crate::timer::TimerManager,
+}
+
+fn default_strict_mode() -> bool {
+    true
+}
+
+struct WhiteBoxObserver<'a> {
+    tick: u64,
+    wb: &'a mut crate::bridge::whitebox::WhiteBoxState,
+}
+
+impl<'a> j2me_core::vm::interpreter::ExecutionObserver for WhiteBoxObserver<'a> {
+    const ENABLED: bool = true;
+
+    #[inline]
+    fn on_edge(&mut self, method_id: u32, prev_pc: u32, cur_pc: u32) {
+        self.wb.coverage.record_edge(method_id, prev_pc, cur_pc);
+    }
+
+    #[inline]
+    fn on_exception(
+        &mut self,
+        caught: bool,
+        exception_class: &str,
+        message: Option<&str>,
+        throw_location: &str,
+        catch_location: Option<&str>,
+    ) {
+        self.wb
+            .record_exception(crate::bridge::whitebox::ExceptionRecord {
+                tick: self.tick,
+                caught,
+                exception_class: exception_class.to_string(),
+                message: message.map(str::to_string),
+                throw_location: throw_location.to_string(),
+                catch_location: catch_location.map(str::to_string),
+            });
+    }
 }
 
 pub const DEFAULT_GC_BYTE_WATERMARK: usize = 4 * 1024 * 1024;
@@ -473,7 +523,8 @@ impl J2meEmulator {
                 start_method.max_stack,
                 start_method.exception_table.clone(),
                 Arc::clone(&start_method.pc_map),
-            );
+            )
+            .with_method_id(start_method.method_id);
             if start_method.is_synchronized() {
                 start_frame.sync_monitor = Some(midlet_id);
             }
@@ -501,7 +552,8 @@ impl J2meEmulator {
                 init_method.max_stack,
                 init_method.exception_table.clone(),
                 Arc::clone(&init_method.pc_map),
-            );
+            )
+            .with_method_id(init_method.method_id);
             if init_method.is_synchronized() {
                 init_frame.sync_monitor = Some(midlet_id);
             }
@@ -529,6 +581,9 @@ impl J2meEmulator {
             self.scheduler.threads.push(thread);
         }
 
+        self.context.is_destroyed = false;
+        self.context.call_serially_executed_this_tick.clear();
+        self.context.deferred_call_serially.clear();
         self.is_running = true;
         Ok(app_name)
     }
@@ -652,7 +707,8 @@ impl J2meEmulator {
 
     /// Advance emulator by delta_ms
     pub fn tick(&mut self, delta_ms: f64) -> bool {
-        if !self.is_running {
+        if !self.is_running || self.context.is_destroyed {
+            self.is_running = false;
             return false;
         }
         self.context.tick_count = self.context.tick_count.saturating_add(1);
@@ -669,11 +725,23 @@ impl J2meEmulator {
 
         self.context.repaints_this_tick = 0;
         self.context.tick_budget_exhausted = false;
+        self.context.call_serially_executed_this_tick.clear();
+        if !self.context.deferred_call_serially.is_empty() {
+            let deferred = std::mem::take(&mut self.context.deferred_call_serially);
+            for r_id in deferred {
+                self.context.ui_queue.post_call_serially(r_id);
+            }
+        }
 
         // Drain pending input before executing VM instruction slice and render
         if self.last_displayable != self.context.current_displayable {
             if self.last_displayable.is_some() {
                 self.input.canvas_changed();
+                if let Some(wb) = self.context.whitebox.as_mut() {
+                    if wb.staging_frame_texts.is_empty() {
+                        wb.clear_frame_texts();
+                    }
+                }
             }
             self.last_displayable = self.context.current_displayable;
         }
@@ -723,9 +791,25 @@ impl J2meEmulator {
 
             let t_vm = Timer::start();
             let prev_inst = self.scheduler.threads[ready_idx].instructions_executed;
-            let step_result = {
-                let thread = &mut self.scheduler.threads[ready_idx];
-                Interpreter::step_slice(thread, &mut self.class_loader, &mut self.heap, 5000)
+            let step_result = if let Some(wb) = self.context.whitebox.as_mut() {
+                let mut obs = WhiteBoxObserver {
+                    tick: self.context.tick_count,
+                    wb,
+                };
+                Interpreter::step_slice_observed(
+                    &mut self.scheduler.threads[ready_idx],
+                    &mut self.class_loader,
+                    &mut self.heap,
+                    5000,
+                    &mut obs,
+                )
+            } else {
+                Interpreter::step_slice(
+                    &mut self.scheduler.threads[ready_idx],
+                    &mut self.class_loader,
+                    &mut self.heap,
+                    5000,
+                )
             };
             let executed = (self.scheduler.threads[ready_idx]
                 .instructions_executed
@@ -788,12 +872,27 @@ impl J2meEmulator {
                             let exc = self
                                 .heap
                                 .alloc_instance("java/lang/IllegalMonitorStateException");
-                            if let StepResult::UnhandledException(eid) = Interpreter::handle_athrow(
-                                &mut self.scheduler.threads[ready_idx],
-                                &mut self.heap,
-                                &self.class_loader,
-                                exc,
-                            ) {
+                            let athrow_res = if let Some(wb) = self.context.whitebox.as_mut() {
+                                let mut obs = WhiteBoxObserver {
+                                    tick: self.context.tick_count,
+                                    wb,
+                                };
+                                Interpreter::handle_athrow_observed(
+                                    &mut self.scheduler.threads[ready_idx],
+                                    &mut self.heap,
+                                    &mut self.class_loader,
+                                    exc,
+                                    &mut obs,
+                                )
+                            } else {
+                                Interpreter::handle_athrow(
+                                    &mut self.scheduler.threads[ready_idx],
+                                    &mut self.heap,
+                                    &mut self.class_loader,
+                                    exc,
+                                )
+                            };
+                            if let StepResult::UnhandledException(eid) = athrow_res {
                                 self.record_uncaught_exception(ready_idx, eid);
                             }
                         }
@@ -865,6 +964,10 @@ impl J2meEmulator {
                         ));
                     }
 
+                    if self.context.is_destroyed {
+                        self.is_running = false;
+                        break;
+                    }
                     let is_void = descriptor.ends_with(")V");
                     match res {
                         Ok(Some(return_val)) => {
@@ -898,14 +1001,27 @@ impl J2meEmulator {
                                     } else {
                                         self.heap.alloc_instance(exc_cls)
                                     };
-                                    if let StepResult::UnhandledException(eid) =
+                                    let athrow_res = if let Some(wb) = self.context.whitebox.as_mut() {
+                                        let mut obs = WhiteBoxObserver {
+                                            tick: self.context.tick_count,
+                                            wb,
+                                        };
+                                        Interpreter::handle_athrow_observed(
+                                            &mut self.scheduler.threads[ready_idx],
+                                            &mut self.heap,
+                                            &mut self.class_loader,
+                                            exc_id,
+                                            &mut obs,
+                                        )
+                                    } else {
                                         Interpreter::handle_athrow(
                                             &mut self.scheduler.threads[ready_idx],
                                             &mut self.heap,
-                                            &self.class_loader,
+                                            &mut self.class_loader,
                                             exc_id,
                                         )
-                                    {
+                                    };
+                                    if let StepResult::UnhandledException(eid) = athrow_res {
                                         self.record_uncaught_exception(ready_idx, eid);
                                     }
                                     continue;
@@ -913,6 +1029,12 @@ impl J2meEmulator {
                             }
                             self.context.exception_telemetry.native_errors += 1;
                             self.context.unhandled_native_calls += 1;
+                            if let Some(wb) = self.context.whitebox.as_mut() {
+                                wb.record_unhandled_api(
+                                    self.context.tick_count,
+                                    format!("{}.{}{}", class_name, method_name, descriptor),
+                                );
+                            }
                             eprintln!(
                                 "[NATIVE ERROR] {}.{}{} : {}",
                                 class_name, method_name, descriptor, e
@@ -941,7 +1063,15 @@ impl J2meEmulator {
                     self.record_uncaught_exception(ready_idx, exc_id);
                 }
                 StepResult::Error(err) => {
-                    let frame_info = self.scheduler.threads[ready_idx]
+                    let th = &self.scheduler.threads[ready_idx];
+                    let th_name = th.name.clone();
+                    let stack_trace: Vec<String> = th
+                        .call_stack
+                        .iter()
+                        .rev()
+                        .map(|f| format!("{}.{}{} (pc={})", f.class_name, f.method_name, f.descriptor, f.pc))
+                        .collect();
+                    let (cls_name, m_name, desc, err_pc, frame_info) = th
                         .current_frame()
                         .map(|f| {
                             let inst_info = f
@@ -949,16 +1079,54 @@ impl J2meEmulator {
                                 .get(f.pc.saturating_sub(1))
                                 .map(|i| format!("{:?}", i))
                                 .unwrap_or_else(|| "unknown".to_string());
-                            format!(
-                                "{}.{}{} at pc {} (prev instr: {:?})",
-                                f.class_name, f.method_name, f.descriptor, f.pc, inst_info
+                            (
+                                f.class_name.clone(),
+                                f.method_name.clone(),
+                                f.descriptor.clone(),
+                                f.pc,
+                                format!(
+                                    "{}.{}{} at pc {} (prev instr: {:?})",
+                                    f.class_name, f.method_name, f.descriptor, f.pc, inst_info
+                                ),
                             )
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| (String::new(), String::new(), String::new(), 0, String::new()));
+                    let full_err = format!("{} in {}", err, frame_info);
                     eprintln!(
-                        "[VM ERROR] Thread '{}' execution error: {} in {}",
-                        self.scheduler.threads[ready_idx].name, err, frame_info
+                        "[VM ERROR] Thread '{}' execution error: {}",
+                        th_name, full_err
                     );
+                    let rec = crate::bridge::context::GuestExceptionRecord {
+                        exception_class: "VMExecutionError".to_string(),
+                        message: Some(full_err.clone()),
+                        thread_name: th_name.clone(),
+                        class_name: cls_name.clone(),
+                        method_name: m_name.clone(),
+                        descriptor: desc.clone(),
+                        pc: err_pc,
+                        caught: false,
+                        stack_trace,
+                    };
+                    self.context.exception_telemetry.vm_errors_count += 1;
+                    self.context.exception_telemetry.last_vm_error = Some(full_err);
+                    self.context.exception_telemetry.last_uncaught = Some(rec.clone());
+                    self.context
+                        .exception_telemetry
+                        .uncaught_exception_threads
+                        .push(th_name);
+                    if self.context.exception_telemetry.fatal_guest_exception.is_none() {
+                        self.context.exception_telemetry.fatal_guest_exception = Some(rec);
+                    }
+                    if let Some(wb) = self.context.whitebox.as_mut() {
+                        wb.record_exception(crate::bridge::whitebox::ExceptionRecord {
+                            tick: self.context.tick_count,
+                            caught: false,
+                            exception_class: "VMExecutionError".to_string(),
+                            message: Some(err),
+                            throw_location: frame_info,
+                            catch_location: None,
+                        });
+                    }
                     self.scheduler.threads[ready_idx].state = ThreadState::Terminated;
                 }
             }
@@ -966,6 +1134,13 @@ impl J2meEmulator {
             if self.context.tick_budget_exhausted {
                 self.context.tick_budget_exhausted = false;
                 break;
+            }
+        }
+
+        if !self.context.deferred_call_serially.is_empty() && !self.context.is_destroyed {
+            let deferred = std::mem::take(&mut self.context.deferred_call_serially);
+            for r_id in deferred {
+                self.context.ui_queue.post_call_serially(r_id);
             }
         }
 
@@ -1042,7 +1217,8 @@ impl J2meEmulator {
                         run_m.max_stack,
                         run_m.exception_table.clone(),
                         Arc::clone(&run_m.pc_map),
-                    );
+                    )
+                    .with_method_id(run_m.method_id);
                     if run_m.is_synchronized() {
                         task_frame.sync_monitor = Some(task_id);
                     }
@@ -1164,6 +1340,9 @@ impl J2meEmulator {
         self.context.rasterizer_time_us += t_rast.elapsed_micros();
 
         if self.context.screen_dirty {
+            if let Some(wb) = self.context.whitebox.as_mut() {
+                wb.commit_frame_texts();
+            }
             self.context.fb_publishes_count += 1;
             let new_hash = crate::bridge::context::hash_framebuffer(&self.context.framebuffer);
             if new_hash != self.context.last_framebuffer_hash {
@@ -1191,6 +1370,7 @@ impl J2meEmulator {
             roots.push(id);
         }
         self.context.ui_queue.gc_roots(&mut roots);
+        roots.extend(self.context.deferred_call_serially.iter().copied());
         self.context.timers.gc_roots(&mut roots);
 
         for (&p_id, player) in &self.context.players {
@@ -1501,7 +1681,8 @@ impl J2meEmulator {
                         ca_m.max_stack,
                         ca_m.exception_table.clone(),
                         Arc::clone(&ca_m.pc_map),
-                    );
+                    )
+                    .with_method_id(ca_m.method_id);
                     if ca_m.is_synchronized() {
                         ca_frame.sync_monitor = Some(listener_id);
                     }
@@ -2116,9 +2297,14 @@ impl J2meEmulator {
         while let Some(event) = self.context.ui_queue.pop_next() {
             match event {
                 UiEvent::CallSerially(r_id) => {
+                    if self.context.call_serially_executed_this_tick.contains(&r_id) {
+                        self.context.deferred_call_serially.push(r_id);
+                        continue;
+                    }
                     if let Some(ObjectData::Instance(inst)) = self.heap.get(r_id) {
                         let r_cls = inst.class_name.clone();
                         if let Some(run_m) = self.class_loader.find_method(&r_cls, "run", "()V") {
+                            self.context.call_serially_executed_this_tick.insert(r_id);
                             let mut run_frame = Frame::new(
                                 r_cls,
                                 "run".to_string(),
@@ -2128,7 +2314,8 @@ impl J2meEmulator {
                                 run_m.max_stack,
                                 run_m.exception_table.clone(),
                                 Arc::clone(&run_m.pc_map),
-                            );
+                            )
+                            .with_method_id(run_m.method_id);
                             if run_m.is_synchronized() {
                                 run_frame.sync_monitor = Some(r_id);
                             }
@@ -2179,7 +2366,8 @@ impl J2meEmulator {
                                 paint_m.max_stack,
                                 paint_m.exception_table.clone(),
                                 Arc::clone(&paint_m.pc_map),
-                            );
+                            )
+                            .with_method_id(paint_m.method_id);
                             if paint_m.is_synchronized() {
                                 paint_frame.sync_monitor = Some(disp_id);
                             }
@@ -2312,6 +2500,9 @@ impl J2meEmulator {
                                     .flatten()
                                 {
                                     self.context.current_displayable = Some(next_disp);
+                                    if let Some(wb) = self.context.whitebox.as_mut() {
+                                        wb.clear_frame_texts();
+                                    }
                                     self.context
                                         .ui_queue
                                         .canvas_changed(Some(displayable), Some(next_disp));
@@ -2353,7 +2544,8 @@ impl J2meEmulator {
                                     key_m.max_stack,
                                     key_m.exception_table.clone(),
                                     Arc::clone(&key_m.pc_map),
-                                );
+                                )
+                                .with_method_id(key_m.method_id);
                                 if key_m.is_synchronized() {
                                     key_frame.sync_monitor = Some(displayable);
                                 }
@@ -2418,7 +2610,8 @@ impl J2meEmulator {
                                 ptr_m.max_stack,
                                 ptr_m.exception_table.clone(),
                                 Arc::clone(&ptr_m.pc_map),
-                            );
+                            )
+                            .with_method_id(ptr_m.method_id);
                             if ptr_m.is_synchronized() {
                                 ptr_frame.sync_monitor = Some(displayable);
                             }
@@ -2447,7 +2640,8 @@ impl J2meEmulator {
                                 show_m.max_stack,
                                 show_m.exception_table.clone(),
                                 Arc::clone(&show_m.pc_map),
-                            );
+                            )
+                            .with_method_id(show_m.method_id);
                             if show_m.is_synchronized() {
                                 show_frame.sync_monitor = Some(disp_id);
                             }
@@ -2473,7 +2667,8 @@ impl J2meEmulator {
                                 hide_m.max_stack,
                                 hide_m.exception_table.clone(),
                                 Arc::clone(&hide_m.pc_map),
-                            );
+                            )
+                            .with_method_id(hide_m.method_id);
                             if hide_m.is_synchronized() {
                                 hide_frame.sync_monitor = Some(disp_id);
                             }
@@ -2544,6 +2739,20 @@ impl J2meEmulator {
             })
             .collect();
 
+        let erroneous_classes: std::collections::HashSet<String> = self
+            .class_loader
+            .class_init_states
+            .borrow()
+            .iter()
+            .filter_map(|(cls, state)| {
+                if *state == j2me_core::vm::class_loader::ClassInitState::Erroneous {
+                    Some(cls.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         let state = EmulatorSaveState {
             version: 1,
             heap: self.heap.clone(),
@@ -2585,6 +2794,14 @@ impl J2meEmulator {
             m3g_transforms: self.context.m3g_transforms.clone(),
             displayable_commands: self.context.displayable_commands.clone(),
             rms: self.context.rms.clone(),
+            strict_mode: self.context.strict_mode,
+            erroneous_classes,
+            scheduler_total_completed_instructions: self.scheduler.total_completed_instructions,
+            scheduler_total_completed_critical_exceptions_caught: self
+                .scheduler
+                .total_completed_critical_exceptions_caught,
+            is_destroyed: self.context.is_destroyed,
+            timers: self.context.timers.clone(),
         };
 
         let json_bytes = serde_json::to_vec(&state).unwrap_or_default();
@@ -2615,7 +2832,7 @@ impl J2meEmulator {
         for st in state.threads {
             let mut call_stack = Vec::with_capacity(st.call_stack.len());
             for sf in st.call_stack {
-                let (instructions, exception_table, pc_map) = if let Some(m) = self
+                let (instructions, exception_table, pc_map, method_id) = if let Some(m) = self
                     .class_loader
                     .find_method(&sf.class_name, &sf.method_name, &sf.descriptor)
                 {
@@ -2623,12 +2840,14 @@ impl J2meEmulator {
                         Arc::clone(&m.instructions),
                         m.exception_table.clone(),
                         Arc::clone(&m.pc_map),
+                        m.method_id,
                     )
                 } else {
                     (
                         Arc::new(vec![j2me_core::vm::instruction::Instruction::Return]),
                         Vec::new(),
                         Arc::new(std::collections::HashMap::new()),
+                        0,
                     )
                 };
                 call_stack.push(Frame {
@@ -2644,6 +2863,8 @@ impl J2meEmulator {
                     sync_monitor: sf.sync_monitor,
                     last_loop_target: sf.last_loop_target,
                     loop_iteration_count: sf.loop_iteration_count,
+                    method_id,
+                    prev_pc: u32::MAX,
                 });
             }
             restored_threads.push(GreenThread {
@@ -2673,21 +2894,38 @@ impl J2meEmulator {
 
         self.heap = state.heap;
         self.class_loader.static_fields = state.static_fields;
-        self.class_loader.class_init_states.borrow_mut().clear();
-        for cls in &state.initialized_classes {
-            self.class_loader.class_init_states.borrow_mut().insert(
-                cls.clone(),
-                j2me_core::vm::class_loader::ClassInitState::Initialized,
-            );
-        }
         self.class_loader.initialized_classes = state.initialized_classes;
+        for err_cls in &state.erroneous_classes {
+            self.class_loader.initialized_classes.remove(err_cls);
+        }
+        {
+            let mut states = self.class_loader.class_init_states.borrow_mut();
+            states.clear();
+            for cls in &self.class_loader.initialized_classes {
+                states.insert(
+                    cls.clone(),
+                    j2me_core::vm::class_loader::ClassInitState::Initialized,
+                );
+            }
+            for cls in &state.erroneous_classes {
+                states.insert(
+                    cls.clone(),
+                    j2me_core::vm::class_loader::ClassInitState::Erroneous,
+                );
+            }
+        }
         self.class_loader.class_objects = state.class_objects;
         self.scheduler.threads = restored_threads;
         self.scheduler.current_index = state.scheduler_current_index;
         self.scheduler.current_time_ms = state.scheduler_current_time_ms;
         self.scheduler.sub_ms_remainder = state.scheduler_sub_ms_remainder;
         self.scheduler.rational_remainder_numer = state.scheduler_rational_remainder_numer;
+        self.scheduler.total_completed_instructions = state.scheduler_total_completed_instructions;
+        self.scheduler.total_completed_critical_exceptions_caught =
+            state.scheduler_total_completed_critical_exceptions_caught;
         self.scheduler.monitors = state.monitors;
+        self.context.strict_mode = state.strict_mode;
+        self.scheduler.strict_mode = state.strict_mode;
         self.midlet_obj = state.midlet_obj;
         self.is_running = state.is_running;
         self.context.screen_width = state.screen_width;
@@ -2717,10 +2955,14 @@ impl J2meEmulator {
         self.context.m3g_transforms = state.m3g_transforms;
         self.context.displayable_commands = state.displayable_commands;
         self.context.rms = state.rms;
+        self.context.is_destroyed = state.is_destroyed;
+        self.context.timers = state.timers;
         self.context.key_states = 0;
         self.context.latched_key_states = 0;
         self.context.held_keys.clear();
         self.context.ui_queue.clear();
+        self.context.call_serially_executed_this_tick.clear();
+        self.context.deferred_call_serially.clear();
         self.input = KeyInput::new();
         self.context.screen_dirty = true;
         Ok(())
@@ -2762,7 +3004,8 @@ impl J2meEmulator {
                         m.max_stack,
                         m.exception_table.clone(),
                         Arc::clone(&m.pc_map),
-                    );
+                    )
+                    .with_method_id(m.method_id);
                     if m.is_synchronized() {
                         frame.sync_monitor = Some(midlet_id);
                     }
@@ -2798,7 +3041,8 @@ impl J2meEmulator {
                         m.max_stack,
                         m.exception_table.clone(),
                         Arc::clone(&m.pc_map),
-                    );
+                    )
+                    .with_method_id(m.method_id);
                     if m.is_synchronized() {
                         frame.sync_monitor = Some(midlet_id);
                     }
@@ -2823,7 +3067,8 @@ impl J2meEmulator {
                         m.max_stack,
                         m.exception_table.clone(),
                         Arc::clone(&m.pc_map),
-                    );
+                    )
+                    .with_method_id(m.method_id);
                     if m.is_synchronized() {
                         frame.sync_monitor = Some(midlet_id);
                     }

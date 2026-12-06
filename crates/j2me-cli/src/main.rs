@@ -22,10 +22,185 @@ use std::time::Instant;
 mod fuzzer;
 mod gui_server;
 mod market;
+mod mcp;
 mod scenario;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+
+    if matches!(args.get(1).map(|s| s.as_str()), Some("--mcp" | "mcp")) {
+        if let Err(e) = mcp::McpServer::new().run_stdio() {
+            eprintln!("[MCP FATAL] {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // 00. Subcommand Dispatch: explore (Go-Explore Coverage-Guided AI Player & Bug Hunter)
+    if args.len() > 1 && (args[1] == "explore" || args[1] == "--explore") {
+        let mut target_jar: Option<String> = None;
+        let mut budget_ticks: usize = 600;
+        let mut seed: u64 = 42;
+        let mut strategy_raw: Option<String> = None;
+        let mut crashes_dir = "./crashes".to_string();
+
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--jar" => {
+                    if idx + 1 < args.len() {
+                        target_jar = Some(args[idx + 1].clone());
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--ticks" => {
+                    if idx + 1 < args.len() {
+                        budget_ticks = args[idx + 1].parse().unwrap_or(600);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--seed" => {
+                    if idx + 1 < args.len() {
+                        seed = args[idx + 1].parse().unwrap_or(42);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--strategy" => {
+                    if idx + 1 < args.len() {
+                        strategy_raw = Some(args[idx + 1].clone());
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--crashes-dir" => {
+                    if idx + 1 < args.len() {
+                        crashes_dir = args[idx + 1].clone();
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                other => {
+                    if !other.starts_with('-') && target_jar.is_none() {
+                        target_jar = Some(other.to_string());
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        let jar = match target_jar {
+            Some(j) => j,
+            None => {
+                eprintln!("[ERROR] explore requires --jar <path_to_jar> (or positional .jar path)");
+                std::process::exit(1);
+            }
+        };
+
+        let strategy = fuzzer::explorer::ExploreStrategy::from_str_opt(strategy_raw.as_deref());
+        match fuzzer::explorer::run_explorer(&jar, budget_ticks, seed, strategy, &crashes_dir) {
+            Ok(summary) => {
+                println!("============================================================");
+                println!(" [GO-EXPLORE] Coverage-Guided Exploration Summary");
+                println!("============================================================");
+                println!(" Game ID:            {}", summary.game_id);
+                println!(" Strategy:           {:?}", summary.strategy);
+                println!(" Verdict:            {:?}", summary.verdict);
+                println!(" Ticks Executed:     {}", summary.ticks_executed);
+                println!(" Branches Explored:  {}", summary.branches_explored);
+                println!(" Unique Scenes:      {}", summary.unique_scenes);
+                println!(" Unique States:      {}", summary.unique_states);
+                println!(
+                    " Coverage Edges:     {} -> {} (native APIs: {})",
+                    summary.initial_coverage_edges,
+                    summary.final_coverage_edges,
+                    summary.unique_native_calls
+                );
+                println!(
+                    " Causal Reactions:   {} (avoided exits: {}, prioritized starts: {})",
+                    summary.causal_reactions,
+                    summary.avoided_exit_commands,
+                    summary.prioritized_start_commands
+                );
+                if let Some(best_id) = summary.best_checkpoint_id {
+                    if let Some(cp) = summary.checkpoints.iter().find(|c| c.id == best_id) {
+                        println!(
+                            " Best Checkpoint:    #{} (tick={}, score={:.2}, kind={}, texts={:?})",
+                            cp.id, cp.tick, cp.score, cp.displayable_kind, cp.visible_texts
+                        );
+                    }
+                }
+                println!(" Anomalies Found:    {}", summary.detected_anomalies.len());
+                for a in &summary.detected_anomalies {
+                    println!("   - [Tick {}] {:?}: {}", a.tick, a.kind, a.summary);
+                }
+                if let Some(ref p) = summary.saved_replay_path {
+                    println!(" Saved Replay:       {}", p.display());
+                }
+                if let Some(ref p) = summary.saved_precrash_savestate_path {
+                    println!(" Saved Pre-Crash:    {}", p.display());
+                }
+                println!(" Elapsed:            {} ms", summary.elapsed_ms);
+                println!("============================================================");
+                if matches!(
+                    summary.verdict,
+                    fuzzer::anomaly_sentinel::SentinelVerdict::HardAnomaly
+                        | fuzzer::anomaly_sentinel::SentinelVerdict::SilentExceptionFailure
+                ) {
+                    std::process::exit(2);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("[FATAL] Exploration error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 0b. Subcommand Dispatch: scan-apis
+    if args.len() > 1 && args[1] == "scan-apis" {
+        let mut dir = "/Users/foolvan/Desktop/j2me_market/roms/Games".to_string();
+        let mut recursive = false;
+        let mut jobs: usize = 8;
+        let mut out_json: Option<String> = None;
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--recursive" => {
+                    recursive = true;
+                    idx += 1;
+                }
+                "--jobs" | "-j" if idx + 1 < args.len() => {
+                    jobs = args[idx + 1].parse().unwrap_or(8).max(1);
+                    idx += 2;
+                }
+                "--out" if idx + 1 < args.len() => {
+                    out_json = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                other if !other.starts_with('-') => {
+                    dir = other.to_string();
+                    idx += 1;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+        if let Err(e) = fuzzer::api_scanner::run_scan_apis(&dir, recursive, jobs, out_json.as_deref()) {
+            eprintln!("[FATAL] scan-apis error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // 0. Subcommand Dispatch: fuzz or batch-fuzz
     if args.len() > 1 && (args[1] == "fuzz" || args[1] == "--fuzz" || args[1] == "batch-fuzz" || args[1] == "--batch-fuzz") {
@@ -42,10 +217,56 @@ fn main() {
         let mut f_dump_dir = "./dumps/fuzz".to_string();
         let mut crashes_dir = "./crashes".to_string();
         let mut report_path: Option<String> = None;
+        let mut recursive = false;
+        let mut use_explorer = false;
+        let mut stop_on_bugs: Option<usize> = None;
+        let mut stop_on_clusters: Option<usize> = None;
+        let mut offset: usize = 0;
+        let mut jobs: usize = 1;
 
         let mut idx = 2;
         while idx < args.len() {
             match args[idx].as_str() {
+                "--recursive" => {
+                    recursive = true;
+                    idx += 1;
+                }
+                "--explorer" => {
+                    use_explorer = true;
+                    idx += 1;
+                }
+                "--stop-on-bugs" => {
+                    if idx + 1 < args.len() {
+                        stop_on_bugs = args[idx + 1].parse().ok();
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--stop-on-clusters" => {
+                    if idx + 1 < args.len() {
+                        stop_on_clusters = args[idx + 1].parse().ok();
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--jobs" | "-j" => {
+                    if idx + 1 < args.len() {
+                        jobs = args[idx + 1].parse().unwrap_or(1).max(1);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--offset" => {
+                    if idx + 1 < args.len() {
+                        offset = args[idx + 1].parse().unwrap_or(0);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
                 "--jar" => {
                     if idx + 1 < args.len() {
                         target_jar = Some(args[idx + 1].clone());
@@ -126,18 +347,27 @@ fn main() {
 
         // Batch Mode
         if let Some(dir_path) = target_dir {
-            match fuzzer::run_batch_fuzzer(
+            match fuzzer::run_batch_fuzzer_with_options(
                 &dir_path,
                 target_count,
                 target_ticks,
                 seed,
                 &crashes_dir,
                 report_path.as_deref(),
+                fuzzer::BatchOptions {
+                    recursive,
+                    use_explorer,
+                    write_reports: true,
+                    stop_on_bugs,
+                    stop_on_clusters,
+                    offset,
+                    jobs,
+                },
             ) {
                 Ok(summary) => {
                     if summary.panics > 0 {
                         std::process::exit(3);
-                    } else if summary.hard_anomalies > 0 {
+                    } else if summary.hard_anomalies > 0 || summary.silent_exception_failures > 0 {
                         std::process::exit(2);
                     } else {
                         std::process::exit(0);

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct PredecodedMethod {
+    pub method_id: u32,
     pub class_name: String,
     pub name: String,
     pub descriptor: String,
@@ -64,6 +65,7 @@ pub struct ClassLoader {
     pub field_cache_hits: std::cell::Cell<u64>,
     pub field_cache_misses: std::cell::Cell<u64>,
     pub cache_invalidations: std::cell::Cell<u64>,
+    pub next_method_id: u32,
 }
 
 #[inline]
@@ -380,7 +382,12 @@ impl ClassLoader {
             if let Some(code_attr) = m.code() {
                 let (instructions, pc_map) =
                     Predecoder::decode_method_code(&code_attr.code, &class_file.constant_pool);
+                self.next_method_id = self.next_method_id.wrapping_add(1);
+                if self.next_method_id == 0 {
+                    self.next_method_id = 1;
+                }
                 let predec = PredecodedMethod {
+                    method_id: self.next_method_id,
                     class_name: name.clone(),
                     name: m.name.clone(),
                     descriptor: m.descriptor.clone(),
@@ -556,14 +563,15 @@ impl ClassLoader {
     }
 
     pub fn is_initialized(&self, class_name: &str) -> bool {
+        matches!(self.get_init_state(class_name), ClassInitState::Initialized)
+    }
+
+    pub fn has_known_class(&self, class_name: &str) -> bool {
         let normalized = normalize_class_name(class_name);
-        if self.initialized_classes.contains(normalized.as_ref()) {
-            return true;
-        }
-        matches!(
-            self.class_init_states.borrow().get(normalized.as_ref()),
-            Some(ClassInitState::Initialized)
-        )
+        let norm = normalized.as_ref();
+        !norm.is_empty()
+            && (self.classes.contains_key(norm)
+                || self.predecoded_methods.keys().any(|(c, _, _)| c == norm))
     }
 
     pub fn get_init_state(&self, class_name: &str) -> ClassInitState {
@@ -594,8 +602,9 @@ impl ClassLoader {
             .insert(normalized, ClassInitState::Initialized);
     }
 
-    pub fn mark_erroneous(&self, class_name: &str) {
+    pub fn mark_erroneous(&mut self, class_name: &str) {
         let normalized = normalize_class_name(class_name).into_owned();
+        self.initialized_classes.remove(&normalized);
         self.class_init_states
             .borrow_mut()
             .insert(normalized, ClassInitState::Erroneous);
@@ -650,6 +659,7 @@ impl ClassLoader {
             || s.starts_with("com/nokia/mid/ui/")
             || s.starts_with("com/nokia/mid/sound/")
             || s.starts_with("com/mascotcapsule/micro3d/v3/")
+            || s.starts_with("javax/bluetooth/")
     }
 
     pub fn get_class(&self, name: &str) -> Option<Arc<ClassFile>> {

@@ -88,16 +88,23 @@ impl AttributeInfo {
                     let handler_pc = u16::from_be_bytes([attr_bytes[4], attr_bytes[5]]);
                     let catch_type = u16::from_be_bytes([attr_bytes[6], attr_bytes[7]]);
                     attr_bytes = &attr_bytes[8..];
+                    let catch_class = if catch_type == 0 {
+                        None
+                    } else {
+                        let name = cp.get_class_name(catch_type).ok_or_else(|| {
+                            format!(
+                                "VerifyError: invalid exception catch_type constant pool index {}",
+                                catch_type
+                            )
+                        })?;
+                        Some(name.to_string())
+                    };
                     exception_table.push(ExceptionTableEntry {
                         start_pc,
                         end_pc,
                         handler_pc,
                         catch_type,
-                        catch_class: if catch_type == 0 {
-                            None
-                        } else {
-                            cp.get_class_name(catch_type).map(|n| n.to_string())
-                        },
+                        catch_class,
                     });
                 }
 

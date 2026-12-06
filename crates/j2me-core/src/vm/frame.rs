@@ -19,6 +19,8 @@ pub struct Frame {
     pub sync_monitor: Option<ObjectId>,
     pub last_loop_target: usize,
     pub loop_iteration_count: u32,
+    pub method_id: u32,
+    pub prev_pc: u32,
 }
 
 impl Frame {
@@ -46,7 +48,15 @@ impl Frame {
             sync_monitor: None,
             last_loop_target: usize::MAX,
             loop_iteration_count: 0,
+            method_id: 0,
+            prev_pc: u32::MAX,
         }
+    }
+
+    #[inline]
+    pub fn with_method_id(mut self, method_id: u32) -> Self {
+        self.method_id = method_id;
+        self
     }
 
     #[inline]

@@ -53,6 +53,7 @@ pub struct VmContext {
     pub players: HashMap<ObjectId, Player>,
     pub current_displayable: Option<ObjectId>,
     pub is_app_paused: bool,
+    pub is_destroyed: bool,
     pub key_states: i32,
     pub latched_key_states: i32,
     pub held_keys: std::collections::HashSet<i32>,
@@ -77,6 +78,8 @@ pub struct VmContext {
     pub tick_budget_exhausted: bool,
     pub target_fps: u32,
     pub ui_queue: crate::ui::UiEventQueue,
+    pub call_serially_executed_this_tick: std::collections::HashSet<ObjectId>,
+    pub deferred_call_serially: Vec<ObjectId>,
     pub timers: crate::timer::TimerManager,
     pub vibration_active: bool,
     pub lights_level: i32,
@@ -89,6 +92,7 @@ pub struct VmContext {
     pub exceptions_count: u64,
     pub exception_telemetry: ExceptionTelemetry,
     pub unhandled_native_calls: u64,
+    pub stdout_lines_printed: u64,
     pub vm_time_us: u64,
     pub scheduler_time_us: u64,
     pub rasterizer_time_us: u64,
@@ -151,6 +155,10 @@ pub struct ExceptionTelemetry {
     pub host_panics: u64,
     pub native_errors: u64,
     pub last_uncaught: Option<GuestExceptionRecord>,
+    #[serde(default)]
+    pub vm_errors_count: u64,
+    #[serde(default)]
+    pub last_vm_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +410,7 @@ impl VmContext {
             players: HashMap::new(),
             current_displayable: None,
             is_app_paused: false,
+            is_destroyed: false,
             key_states: 0,
             latched_key_states: 0,
             held_keys: std::collections::HashSet::new(),
@@ -426,6 +435,8 @@ impl VmContext {
             tick_budget_exhausted: false,
             target_fps: 30,
             ui_queue: crate::ui::UiEventQueue::new(),
+            call_serially_executed_this_tick: std::collections::HashSet::new(),
+            deferred_call_serially: Vec::new(),
             timers: crate::timer::TimerManager::new(),
             vibration_active: false,
             lights_level: 100,
@@ -438,6 +449,7 @@ impl VmContext {
             exceptions_count: 0,
             exception_telemetry: ExceptionTelemetry::default(),
             unhandled_native_calls: 0,
+            stdout_lines_printed: 0,
             vm_time_us: 0,
             scheduler_time_us: 0,
             rasterizer_time_us: 0,

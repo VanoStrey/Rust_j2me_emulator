@@ -148,6 +148,7 @@ fn test_string_value_of_custom_guest_to_string_and_exception() {
     pc_map.insert(1, 1);
 
     let method = j2me_core::vm::class_loader::PredecodedMethod {
+        method_id: 1,
         class_name: "CustomItem".to_string(),
         name: "toString".to_string(),
         descriptor: "()Ljava/lang/String;".to_string(),

@@ -35,14 +35,69 @@ enum ClinitAction {
     Erroneous,
 }
 
+#[derive(Debug, Clone)]
+pub enum ClinitPrep {
+    Ready,
+    Frames(Vec<Frame>),
+    YieldWait,
+    Erroneous,
+}
+
+/// Zero-overhead execution hook for opt-in White-Box bytecode edge coverage and exception logging.
+pub trait ExecutionObserver {
+    const ENABLED: bool;
+
+    fn on_edge(&mut self, method_id: u32, prev_pc: u32, cur_pc: u32);
+
+    fn on_exception(
+        &mut self,
+        caught: bool,
+        exception_class: &str,
+        message: Option<&str>,
+        throw_location: &str,
+        catch_location: Option<&str>,
+    );
+}
+
+pub struct NoopObserver;
+
+impl ExecutionObserver for NoopObserver {
+    const ENABLED: bool = false;
+
+    #[inline(always)]
+    fn on_edge(&mut self, _method_id: u32, _prev_pc: u32, _cur_pc: u32) {}
+
+    #[inline(always)]
+    fn on_exception(
+        &mut self,
+        _caught: bool,
+        _exception_class: &str,
+        _message: Option<&str>,
+        _throw_location: &str,
+        _catch_location: Option<&str>,
+    ) {}
+}
+
 pub struct Interpreter;
 
 impl Interpreter {
+    #[inline]
     pub fn step_slice(
         thread: &mut GreenThread,
         class_loader: &mut ClassLoader,
         heap: &mut Heap,
         max_instructions: usize,
+    ) -> StepResult {
+        let mut noop = NoopObserver;
+        Self::step_slice_observed(thread, class_loader, heap, max_instructions, &mut noop)
+    }
+
+    pub fn step_slice_observed<O: ExecutionObserver>(
+        thread: &mut GreenThread,
+        class_loader: &mut ClassLoader,
+        heap: &mut Heap,
+        max_instructions: usize,
+        observer: &mut O,
     ) -> StepResult {
         let mut executed = 0;
         macro_rules! pop_val {
@@ -134,7 +189,13 @@ impl Interpreter {
                     }
                     ClinitAction::Erroneous => {
                         let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                 },
                 _ => {}
@@ -145,6 +206,11 @@ impl Interpreter {
                 return StepResult::ThreadFinished;
             };
             let cur_pc = frame.pc.saturating_sub(1);
+            if O::ENABLED {
+                let cur_pc_u32 = cur_pc as u32;
+                observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                frame.prev_pc = cur_pc_u32;
+            }
 
             match *instr {
                 Instruction::Nop => {}
@@ -185,16 +251,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     let val = match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => {
                             if (index as usize) >= arr.len() {
-                                return Self::throw_aiobe(thread, heap, class_loader);
+                                return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                             }
                             match arr {
                                 ArrayData::Int(v) => v.get(index as usize).copied().map(JavaValue::Int),
@@ -217,7 +283,7 @@ impl Interpreter {
                                 _ => None,
                             }
                         }
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     };
                     match val {
                         Some(v) => frame.push(v),
@@ -233,16 +299,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => {
                             if (index as usize) >= arr.len() {
-                                return Self::throw_aiobe(thread, heap, class_loader);
+                                return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                             }
                             if let ArrayData::Long(v) = arr {
                                 frame.push(JavaValue::Long(v[index as usize]));
@@ -250,7 +316,7 @@ impl Interpreter {
                                 frame.push(JavaValue::Long(0));
                             }
                         }
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     }
                 }
                 Instruction::FALoad => {
@@ -260,16 +326,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => {
                             if (index as usize) >= arr.len() {
-                                return Self::throw_aiobe(thread, heap, class_loader);
+                                return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                             }
                             if let ArrayData::Float(v) = arr {
                                 frame.push(JavaValue::Float(v[index as usize]));
@@ -277,7 +343,7 @@ impl Interpreter {
                                 frame.push(JavaValue::Float(0.0));
                             }
                         }
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     }
                 }
                 Instruction::DALoad => {
@@ -287,16 +353,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => {
                             if (index as usize) >= arr.len() {
-                                return Self::throw_aiobe(thread, heap, class_loader);
+                                return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                             }
                             if let ArrayData::Double(v) = arr {
                                 frame.push(JavaValue::Double(v[index as usize]));
@@ -304,7 +370,7 @@ impl Interpreter {
                                 frame.push(JavaValue::Double(0.0));
                             }
                         }
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     }
                 }
                 Instruction::AALoad => {
@@ -314,16 +380,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => {
                             if (index as usize) >= arr.len() {
-                                return Self::throw_aiobe(thread, heap, class_loader);
+                                return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                             }
                             if let ArrayData::Reference(v) = arr {
                                 frame.push(JavaValue::Object(v[index as usize]));
@@ -331,7 +397,7 @@ impl Interpreter {
                                 frame.push(JavaValue::Object(None));
                             }
                         }
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     }
                 }
 
@@ -386,16 +452,16 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     if let Some(crate::heap::object::ObjectData::Array(arr)) = heap.get_mut(arr_ref) {
                         let idx = index as usize;
                         if idx >= arr.len() {
-                            return Self::throw_aiobe(thread, heap, class_loader);
+                            return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                         }
                         match arr {
                             ArrayData::Int(v) => {
@@ -416,7 +482,7 @@ impl Interpreter {
                             _ => {}
                         }
                     } else {
-                        return Self::throw_npe(thread, heap, class_loader);
+                        return Self::throw_npe_observed(thread, heap, class_loader, observer);
                     }
                 }
                 Instruction::LAStore => {
@@ -430,22 +496,22 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     if let Some(crate::heap::object::ObjectData::Array(ArrayData::Long(v))) =
                         heap.get_mut(arr_ref)
                     {
                         let idx = index as usize;
                         if idx >= v.len() {
-                            return Self::throw_aiobe(thread, heap, class_loader);
+                            return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                         }
                         v[idx] = val;
                     } else {
-                        return Self::throw_npe(thread, heap, class_loader);
+                        return Self::throw_npe_observed(thread, heap, class_loader, observer);
                     }
                 }
                 Instruction::FAStore => {
@@ -459,22 +525,22 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     if let Some(crate::heap::object::ObjectData::Array(ArrayData::Float(v))) =
                         heap.get_mut(arr_ref)
                     {
                         let idx = index as usize;
                         if idx >= v.len() {
-                            return Self::throw_aiobe(thread, heap, class_loader);
+                            return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                         }
                         v[idx] = val;
                     } else {
-                        return Self::throw_npe(thread, heap, class_loader);
+                        return Self::throw_npe_observed(thread, heap, class_loader, observer);
                     }
                 }
                 Instruction::DAStore => {
@@ -488,22 +554,22 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     if let Some(crate::heap::object::ObjectData::Array(ArrayData::Double(v))) =
                         heap.get_mut(arr_ref)
                     {
                         let idx = index as usize;
                         if idx >= v.len() {
-                            return Self::throw_aiobe(thread, heap, class_loader);
+                            return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                         }
                         v[idx] = val;
                     } else {
-                        return Self::throw_npe(thread, heap, class_loader);
+                        return Self::throw_npe_observed(thread, heap, class_loader, observer);
                     }
                 }
                 Instruction::AAStore => {
@@ -517,11 +583,11 @@ impl Interpreter {
                     };
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     if index < 0 {
-                        return Self::throw_aiobe(thread, heap, class_loader);
+                        return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                     }
                     if let Some(val_id) = val {
                         if let Some(arr_desc) = heap.get_array_descriptor(arr_ref) {
@@ -538,7 +604,13 @@ impl Interpreter {
                                 ) {
                                     let exc =
                                         heap.alloc_instance("java/lang/ArrayStoreException");
-                                    return Self::handle_athrow(thread, heap, class_loader, exc);
+                                    return Self::handle_athrow_observed(
+                                        thread,
+                                        heap,
+                                        class_loader,
+                                        exc,
+                                        observer,
+                                    );
                                 }
                             }
                         }
@@ -548,11 +620,11 @@ impl Interpreter {
                     {
                         let idx = index as usize;
                         if idx >= v.len() {
-                            return Self::throw_aiobe(thread, heap, class_loader);
+                            return Self::throw_aiobe_observed(thread, heap, class_loader, observer);
                         }
                         v[idx] = val;
                     } else {
-                        return Self::throw_npe(thread, heap, class_loader);
+                        return Self::throw_npe_observed(thread, heap, class_loader, observer);
                     }
                 }
 
@@ -801,7 +873,7 @@ impl Interpreter {
                     let b = pop_val!(frame.pop_int());
                     let a = pop_val!(frame.pop_int());
                     if b == 0 {
-                        return Self::throw_arithmetic(thread, heap, class_loader);
+                        return Self::throw_arithmetic_observed(thread, heap, class_loader, observer);
                     }
                     frame.push(JavaValue::Int(a.wrapping_div(b)));
                 }
@@ -809,7 +881,7 @@ impl Interpreter {
                     let b = pop_val!(frame.pop_long());
                     let a = pop_val!(frame.pop_long());
                     if b == 0 {
-                        return Self::throw_arithmetic(thread, heap, class_loader);
+                        return Self::throw_arithmetic_observed(thread, heap, class_loader, observer);
                     }
                     frame.push(JavaValue::Long(a.wrapping_div(b)));
                 }
@@ -828,7 +900,7 @@ impl Interpreter {
                     let b = pop_val!(frame.pop_int());
                     let a = pop_val!(frame.pop_int());
                     if b == 0 {
-                        return Self::throw_arithmetic(thread, heap, class_loader);
+                        return Self::throw_arithmetic_observed(thread, heap, class_loader, observer);
                     }
                     frame.push(JavaValue::Int(a.wrapping_rem(b)));
                 }
@@ -836,7 +908,7 @@ impl Interpreter {
                     let b = pop_val!(frame.pop_long());
                     let a = pop_val!(frame.pop_long());
                     if b == 0 {
-                        return Self::throw_arithmetic(thread, heap, class_loader);
+                        return Self::throw_arithmetic_observed(thread, heap, class_loader, observer);
                     }
                     frame.push(JavaValue::Long(a.wrapping_rem(b)));
                 }
@@ -1357,7 +1429,10 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
-                    let val = frame.pop().unwrap_or(JavaValue::Int(0));
+                    let val = match frame.pop() {
+                        Ok(v) => v,
+                        Err(e) => return StepResult::Error(e),
+                    };
                     class_loader.set_static(class_name, field_name, descriptor, val);
                 }
                 Instruction::GetField {
@@ -1367,7 +1442,7 @@ impl Interpreter {
                 } => {
                     let obj_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     let val = if let Some(slot) =
@@ -1395,10 +1470,13 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
-                    let val = frame.pop().unwrap_or(JavaValue::Int(0));
+                    let val = match frame.pop() {
+                        Ok(v) => v,
+                        Err(e) => return StepResult::Error(e),
+                    };
                     let obj_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     let stored_in_slot = class_loader
@@ -1420,7 +1498,11 @@ impl Interpreter {
                     let param_count = parse_param_count(descriptor);
                     let mut args = Vec::with_capacity(param_count);
                     for _ in 0..param_count {
-                        args.push(frame.pop().unwrap_or(JavaValue::Int(0)));
+                        let v = match frame.pop() {
+                            Ok(v) => v,
+                            Err(e) => return StepResult::Error(e),
+                        };
+                        args.push(v);
                     }
                     args.reverse();
 
@@ -1447,7 +1529,8 @@ impl Interpreter {
                             method.max_stack,
                             method.exception_table.clone(),
                             Arc::clone(&method.pc_map),
-                        );
+                        )
+                        .with_method_id(method.method_id);
                         let mut local_idx = 0;
                         for arg in args {
                             let takes_two =
@@ -1496,7 +1579,11 @@ impl Interpreter {
                     let param_count = parse_param_count(descriptor);
                     let mut args = Vec::with_capacity(param_count);
                     for _ in 0..param_count {
-                        args.push(frame.pop().unwrap_or(JavaValue::Int(0)));
+                        let v = match frame.pop() {
+                            Ok(v) => v,
+                            Err(e) => return StepResult::Error(e),
+                        };
+                        args.push(v);
                     }
                     args.reverse();
 
@@ -1514,7 +1601,7 @@ impl Interpreter {
                             {
                                 heap.alloc_instance("javax/microedition/lcdui/Image")
                             } else {
-                                return Self::throw_npe(thread, heap, class_loader);
+                                return Self::throw_npe_observed(thread, heap, class_loader, observer);
                             }
                         }
                         Err(e) => return StepResult::Error(e),
@@ -1561,7 +1648,8 @@ impl Interpreter {
                             method.max_stack,
                             method.exception_table.clone(),
                             Arc::clone(&method.pc_map),
-                        );
+                        )
+                        .with_method_id(method.method_id);
                         new_frame.set_local(0, JavaValue::Object(Some(receiver)));
                         let mut local_idx = 1;
                         for arg in args {
@@ -1613,12 +1701,24 @@ impl Interpreter {
                     let count = pop_val!(frame.pop_int());
                     if count < 0 {
                         let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                     let count = count as usize;
                     if count > 16 * 1024 * 1024 {
                         let exc = heap.alloc_instance("java/lang/OutOfMemoryError");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                     let (arr_data, desc) = match atype {
                         4 => (ArrayData::Boolean(vec![false; count]), "[Z"),
@@ -1638,12 +1738,24 @@ impl Interpreter {
                     let count = pop_val!(frame.pop_int());
                     if count < 0 {
                         let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                     let count = count as usize;
                     if count > 16 * 1024 * 1024 {
                         let exc = heap.alloc_instance("java/lang/OutOfMemoryError");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                     let norm_elem = elem_cls.replace('.', "/");
                     let desc = if norm_elem.starts_with('[') {
@@ -1657,22 +1769,28 @@ impl Interpreter {
                 Instruction::ArrayLength => {
                     let arr_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
                     let len = match heap.get(arr_ref) {
                         Some(crate::heap::object::ObjectData::Array(arr)) => arr.len(),
-                        _ => return Self::throw_npe(thread, heap, class_loader),
+                        _ => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                     };
                     frame.push(JavaValue::Int(len as i32));
                 }
                 Instruction::AThrow => {
                     let exc_ref = match frame.pop_ref() {
                         Ok(Some(id)) => id,
-                        Ok(None) => return Self::throw_npe(thread, heap, class_loader),
+                        Ok(None) => return Self::throw_npe_observed(thread, heap, class_loader, observer),
                         Err(e) => return StepResult::Error(e),
                     };
-                    return Self::handle_athrow(thread, heap, class_loader, exc_ref);
+                    return Self::handle_athrow_observed(
+                        thread,
+                        heap,
+                        class_loader,
+                        exc_ref,
+                        observer,
+                    );
                 }
                 Instruction::CheckCast(ref target_class) => {
                     let obj_ref = match frame.pop_ref() {
@@ -1684,7 +1802,13 @@ impl Interpreter {
                             frame.push(JavaValue::Object(Some(id)));
                         } else {
                             let exc = heap.alloc_instance("java/lang/ClassCastException");
-                            return Self::handle_athrow(thread, heap, class_loader, exc);
+                            return Self::handle_athrow_observed(
+                                thread,
+                                heap,
+                                class_loader,
+                                exc,
+                                observer,
+                            );
                         }
                     } else {
                         frame.push(JavaValue::NULL);
@@ -1706,7 +1830,13 @@ impl Interpreter {
                         return StepResult::MonitorEnter(id);
                     } else {
                         let exc = heap.alloc_instance("java/lang/NullPointerException");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                 }
                 Instruction::MonitorExit => {
@@ -1718,7 +1848,13 @@ impl Interpreter {
                         return StepResult::MonitorExit(id);
                     } else {
                         let exc = heap.alloc_instance("java/lang/NullPointerException");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                 }
                 Instruction::MultiANewArray {
@@ -1739,7 +1875,13 @@ impl Interpreter {
                     }
                     if negative {
                         let exc = heap.alloc_instance("java/lang/NegativeArraySizeException");
-                        return Self::handle_athrow(thread, heap, class_loader, exc);
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
                     }
                     counts.reverse();
                     let id = Self::alloc_multi_array(heap, class_name, &counts);
@@ -1772,6 +1914,9 @@ impl Interpreter {
                         "VerifyError: illegal bytecode opcode 0x{:02X}",
                         op
                     ));
+                }
+                Instruction::VerifyError(ref msg) => {
+                    return StepResult::Error(format!("VerifyError: {}", msg));
                 }
             }
         }
@@ -1869,28 +2014,25 @@ impl Interpreter {
         }
     }
 
-    fn check_and_trigger_clinit(
-        thread: &mut GreenThread,
+    /// Two-pass `<clinit>` preparation without mutating any frame PC.
+    ///
+    /// Pass 1 validates the entire superclass hierarchy for `Erroneous` or foreign
+    /// `BeingInitialized` states before Pass 2 mutates any `ClassInitState`.
+    pub fn prepare_clinit_frames(
+        owner_tid: u32,
         class_loader: &mut ClassLoader,
         class_name: &str,
-    ) -> ClinitAction {
+    ) -> ClinitPrep {
         use crate::vm::class_loader::ClassInitState;
 
         let normalized = class_name.replace('.', "/");
         match class_loader.get_init_state(&normalized) {
-            ClassInitState::Initialized => return ClinitAction::Proceed,
-            ClassInitState::Erroneous => return ClinitAction::Erroneous,
-            ClassInitState::BeingInitialized(owner) if owner == thread.id.0 => {
-                return ClinitAction::Proceed;
+            ClassInitState::Initialized => return ClinitPrep::Ready,
+            ClassInitState::Erroneous => return ClinitPrep::Erroneous,
+            ClassInitState::BeingInitialized(owner) if owner == owner_tid => {
+                return ClinitPrep::Ready;
             }
-            ClassInitState::BeingInitialized(_) => {
-                if let Some(current_frame) = thread.call_stack.last_mut() {
-                    if current_frame.pc > 0 {
-                        current_frame.pc -= 1;
-                    }
-                }
-                return ClinitAction::YieldWait;
-            }
+            ClassInitState::BeingInitialized(_) => return ClinitPrep::YieldWait,
             ClassInitState::Uninitialized => {}
         }
 
@@ -1911,68 +2053,92 @@ impl Interpreter {
         }
         hierarchy.reverse();
 
-        let mut clinit_methods = Vec::new();
+        // Pass 1: Read-only hierarchy validation (prevents partial BeingInitialized orphans)
+        let mut pending_init = Vec::new();
         for cls_name in &hierarchy {
             match class_loader.get_init_state(cls_name) {
                 ClassInitState::Initialized => {}
-                ClassInitState::Erroneous => return ClinitAction::Erroneous,
-                ClassInitState::BeingInitialized(owner) if owner == thread.id.0 => {}
-                ClassInitState::BeingInitialized(_) => {
-                    if let Some(current_frame) = thread.call_stack.last_mut() {
-                        if current_frame.pc > 0 {
-                            current_frame.pc -= 1;
-                        }
-                    }
-                    return ClinitAction::YieldWait;
-                }
-                ClassInitState::Uninitialized => {
-                    if let Some(m) = class_loader
-                        .predecoded_methods
-                        .get(&(cls_name.clone(), "<clinit>".to_string(), "()V".to_string()))
-                        .cloned()
-                    {
-                        class_loader.mark_being_initialized(cls_name, thread.id.0);
-                        clinit_methods.push((cls_name.clone(), m));
-                    } else {
-                        class_loader.mark_initialized(cls_name);
-                    }
-                }
+                ClassInitState::Erroneous => return ClinitPrep::Erroneous,
+                ClassInitState::BeingInitialized(owner) if owner == owner_tid => {}
+                ClassInitState::BeingInitialized(_) => return ClinitPrep::YieldWait,
+                ClassInitState::Uninitialized => pending_init.push(cls_name.clone()),
+            }
+        }
+
+        // Pass 2: Atomically transition uninitialized classes and gather <clinit> frames
+        let mut clinit_methods = Vec::new();
+        for cls_name in &pending_init {
+            if let Some(m) = class_loader
+                .predecoded_methods
+                .get(&(cls_name.clone(), "<clinit>".to_string(), "()V".to_string()))
+                .cloned()
+            {
+                class_loader.mark_being_initialized(cls_name, owner_tid);
+                clinit_methods.push((cls_name.clone(), m));
+            } else {
+                class_loader.mark_initialized(cls_name);
             }
         }
 
         if clinit_methods.is_empty() {
-            return ClinitAction::Proceed;
+            return ClinitPrep::Ready;
         }
 
-        // Rewind current frame PC so the triggering instruction re-runs once `<clinit>` completes
-        if let Some(current_frame) = thread.call_stack.last_mut() {
-            if current_frame.pc > 0 {
-                current_frame.pc -= 1;
-            }
-        }
+        let frames = clinit_methods
+            .into_iter()
+            .rev()
+            .map(|(cls_name, method)| {
+                Frame::new(
+                    cls_name,
+                    "<clinit>".to_string(),
+                    "()V".to_string(),
+                    Arc::clone(&method.instructions),
+                    method.max_locals,
+                    method.max_stack,
+                    method.exception_table.clone(),
+                    Arc::clone(&method.pc_map),
+                )
+                .with_method_id(method.method_id)
+            })
+            .collect();
 
-        // Push clinit frames in reverse order so base class clinit executes first
-        for (cls_name, method) in clinit_methods.into_iter().rev() {
-            let clinit_frame = Frame::new(
-                cls_name,
-                "<clinit>".to_string(),
-                "()V".to_string(),
-                Arc::clone(&method.instructions),
-                method.max_locals,
-                method.max_stack,
-                method.exception_table.clone(),
-                Arc::clone(&method.pc_map),
-            );
-            thread.call_stack.push(clinit_frame);
-        }
-
-        ClinitAction::PushedFrames
+        ClinitPrep::Frames(frames)
     }
 
-    fn throw_npe(
+    fn check_and_trigger_clinit(
+        thread: &mut GreenThread,
+        class_loader: &mut ClassLoader,
+        class_name: &str,
+    ) -> ClinitAction {
+        match Self::prepare_clinit_frames(thread.id.0, class_loader, class_name) {
+            ClinitPrep::Ready => ClinitAction::Proceed,
+            ClinitPrep::Erroneous => ClinitAction::Erroneous,
+            ClinitPrep::YieldWait => {
+                if let Some(current_frame) = thread.call_stack.last_mut() {
+                    if current_frame.pc > 0 {
+                        current_frame.pc -= 1;
+                    }
+                }
+                ClinitAction::YieldWait
+            }
+            ClinitPrep::Frames(frames) => {
+                // Rewind current frame PC so the triggering instruction re-runs once `<clinit>` completes
+                if let Some(current_frame) = thread.call_stack.last_mut() {
+                    if current_frame.pc > 0 {
+                        current_frame.pc -= 1;
+                    }
+                }
+                thread.call_stack.extend(frames);
+                ClinitAction::PushedFrames
+            }
+        }
+    }
+
+    fn throw_npe_observed<O: ExecutionObserver>(
         thread: &mut GreenThread,
         heap: &mut Heap,
-        class_loader: &ClassLoader,
+        class_loader: &mut ClassLoader,
+        observer: &mut O,
     ) -> StepResult {
         let (loc, cur_inst) = if let Some(f) = thread.call_stack.last() {
             let cur = f.pc.saturating_sub(1);
@@ -1992,13 +2158,14 @@ impl Interpreter {
         let id = heap.alloc_instance("java/lang/NullPointerException");
         let msg_id = heap.alloc_string(&msg);
         heap.set_field(id, "detailMessage", JavaValue::Object(Some(msg_id)));
-        Self::handle_athrow(thread, heap, class_loader, id)
+        Self::handle_athrow_observed(thread, heap, class_loader, id, observer)
     }
 
-    fn throw_aiobe(
+    fn throw_aiobe_observed<O: ExecutionObserver>(
         thread: &mut GreenThread,
         heap: &mut Heap,
-        class_loader: &ClassLoader,
+        class_loader: &mut ClassLoader,
+        observer: &mut O,
     ) -> StepResult {
         let (loc, cur_inst) = if let Some(f) = thread.call_stack.last() {
             let cur = f.pc.saturating_sub(1);
@@ -2018,13 +2185,14 @@ impl Interpreter {
         let id = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
         let msg_id = heap.alloc_string(&msg);
         heap.set_field(id, "detailMessage", JavaValue::Object(Some(msg_id)));
-        Self::handle_athrow(thread, heap, class_loader, id)
+        Self::handle_athrow_observed(thread, heap, class_loader, id, observer)
     }
 
-    fn throw_arithmetic(
+    fn throw_arithmetic_observed<O: ExecutionObserver>(
         thread: &mut GreenThread,
         heap: &mut Heap,
-        class_loader: &ClassLoader,
+        class_loader: &mut ClassLoader,
+        observer: &mut O,
     ) -> StepResult {
         let (loc, cur_inst) = if let Some(f) = thread.call_stack.last() {
             let cur = f.pc.saturating_sub(1);
@@ -2044,7 +2212,7 @@ impl Interpreter {
         let id = heap.alloc_instance("java/lang/ArithmeticException");
         let msg_id = heap.alloc_string(&msg);
         heap.set_field(id, "detailMessage", JavaValue::Object(Some(msg_id)));
-        Self::handle_athrow(thread, heap, class_loader, id)
+        Self::handle_athrow_observed(thread, heap, class_loader, id, observer)
     }
 
     #[inline]
@@ -2067,11 +2235,23 @@ impl Interpreter {
         None
     }
 
+    #[inline]
     pub fn handle_athrow(
         thread: &mut GreenThread,
         heap: &mut Heap,
-        class_loader: &ClassLoader,
+        class_loader: &mut ClassLoader,
         exc_id: ObjectId,
+    ) -> StepResult {
+        let mut noop = NoopObserver;
+        Self::handle_athrow_observed(thread, heap, class_loader, exc_id, &mut noop)
+    }
+
+    pub fn handle_athrow_observed<O: ExecutionObserver>(
+        thread: &mut GreenThread,
+        heap: &mut Heap,
+        class_loader: &mut ClassLoader,
+        exc_id: ObjectId,
+        observer: &mut O,
     ) -> StepResult {
         let (exc_name, exc_msg) =
             if let Some(crate::heap::object::ObjectData::Instance(i)) = heap.get(exc_id) {
@@ -2141,9 +2321,10 @@ impl Interpreter {
                     continue;
                 }
 
-                let type_matches = match &entry.catch_class {
-                    None => true, // catch_type == 0 catches everything
-                    Some(name) => class_loader.is_instance_of(&exc_name, name),
+                let type_matches = match (&entry.catch_class, entry.catch_type) {
+                    (None, 0) => true, // catch_type == 0 catches everything (finally)
+                    (None, _) => false, // invalid non-zero catch_type never acts as finally
+                    (Some(name), _) => class_loader.is_instance_of(&exc_name, name),
                 };
                 if type_matches {
                     if let Some(&h_idx) = frame.pc_map.get(&entry.handler_pc) {
@@ -2179,13 +2360,38 @@ impl Interpreter {
                     || exc_name == "java/lang/NoSuchMethodError"
                     || exc_name == "java/lang/NoSuchFieldError"
                     || exc_name == "java/lang/ArrayIndexOutOfBoundsException"
+                    || exc_name == "java/lang/IndexOutOfBoundsException"
+                    || exc_name == "java/lang/StringIndexOutOfBoundsException"
                     || exc_name == "java/lang/ArrayStoreException"
-                    || exc_name == "java/lang/IllegalStateException";
+                    || exc_name == "java/lang/ArithmeticException"
+                    || exc_name == "java/lang/ClassCastException"
+                    || exc_name == "java/lang/IllegalStateException"
+                    || exc_name == "java/lang/OutOfMemoryError"
+                    || exc_name == "java/lang/SecurityException"
+                    || exc_name == "java/lang/VerifyError"
+                    || exc_name == "java/lang/LinkageError";
                 if is_critical {
                     thread.critical_exceptions_caught += 1;
                     if std::env::var_os("J2ME_LOG_CRIT_EXC").is_some() {
                         eprintln!("[CRIT_EXC] Caught {} msg={:?} at {}.{}:{} in thread {}", exc_name, exc_msg, throw_class, throw_method, throw_pc, thread.name);
                     }
+                }
+                if O::ENABLED {
+                    let throw_loc = format!(
+                        "{}.{}{} (pc={})",
+                        throw_class, throw_method, throw_desc, throw_pc
+                    );
+                    let catch_loc = format!(
+                        "{}.{}{} (pc={})",
+                        frame.class_name, frame.method_name, frame.descriptor, handler_idx
+                    );
+                    observer.on_exception(
+                        true,
+                        &exc_name,
+                        exc_msg.as_deref(),
+                        &throw_loc,
+                        Some(&catch_loc),
+                    );
                 }
                 thread.last_exception_event = Some(ExceptionEvent {
                     exception_class: exc_name,
@@ -2215,6 +2421,19 @@ impl Interpreter {
             }
         }
         thread.exceptions_uncaught += 1;
+        if O::ENABLED {
+            let throw_loc = format!(
+                "{}.{}{} (pc={})",
+                throw_class, throw_method, throw_desc, throw_pc
+            );
+            observer.on_exception(
+                false,
+                &exc_name,
+                exc_msg.as_deref(),
+                &throw_loc,
+                None,
+            );
+        }
         let signature = format!("{}.{}{} pc={} [{}]", throw_class, throw_method, throw_desc, throw_pc, exc_name);
         thread.last_exception_event = Some(ExceptionEvent {
             exception_class: exc_name.clone(),

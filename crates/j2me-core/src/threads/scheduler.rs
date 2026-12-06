@@ -147,21 +147,36 @@ impl Scheduler {
             }
         }
 
-        // 2. Collect timed-waiting threads whose timeout deadline has elapsed OR exceeded 200k instructions
+        // 2. Collect timed-waiting threads whose timeout deadline has elapsed OR exceeded 200k instructions,
+        //    plus Thread.join() waiters (saved_recursion == 0, no monitor entry) whose target thread has terminated.
         let mut timed_out = Vec::new();
+        let mut join_wakes = Vec::new();
         let total_inst = self.total_instructions();
         for t in &self.threads {
             if let ThreadState::Waiting {
                 monitor: Some(mon),
-                timeout_wake_ms: Some(wake_ms),
+                timeout_wake_ms,
                 saved_recursion,
             } = t.state
             {
-                let is_time_elapsed = self.current_time_ms >= wake_ms;
+                let is_time_elapsed = timeout_wake_ms.is_some_and(|w| self.current_time_ms >= w);
                 let is_inst_elapsed = total_inst.saturating_sub(t.wait_start_instructions) > 200_000;
-                if is_time_elapsed || is_inst_elapsed {
+                if saved_recursion == 0 && !self.monitors.contains_key(&mon) {
+                    let target_alive = self.threads.iter().any(|other| {
+                        other.java_thread_obj == Some(mon) && other.state != ThreadState::Terminated
+                    });
+                    if !target_alive || is_time_elapsed || is_inst_elapsed {
+                        join_wakes.push(t.id);
+                    }
+                } else if timeout_wake_ms.is_some() && (is_time_elapsed || is_inst_elapsed) {
                     timed_out.push((t.id, mon, saved_recursion));
                 }
+            }
+        }
+
+        for tid in join_wakes {
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                t.state = ThreadState::Ready;
             }
         }
 
@@ -188,6 +203,8 @@ impl Scheduler {
                         };
                     }
                 }
+            } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                t.state = ThreadState::Ready;
             }
         }
     }
@@ -889,5 +906,39 @@ mod tests {
             scheduler.threads[0].state,
             ThreadState::Sleeping { .. }
         ));
+    }
+
+    #[test]
+    fn test_thread_join_wakes_on_target_termination_and_timeout() {
+        let mut scheduler = Scheduler::default();
+        let target_obj = ObjectId(777);
+        scheduler.spawn("joiner", make_dummy_frame(), None);
+        scheduler.spawn("worker", make_dummy_frame(), Some(target_obj));
+
+        // Simulate joiner calling worker.join() with 5000ms timeout (no monitor entry created)
+        scheduler.threads[0].state = ThreadState::Waiting {
+            monitor: Some(target_obj),
+            timeout_wake_ms: Some(5000),
+            saved_recursion: 0,
+        };
+
+        // While worker is alive and timeout has not elapsed, joiner stays Waiting
+        scheduler.advance_virtual_time(17);
+        assert!(matches!(scheduler.threads[0].state, ThreadState::Waiting { .. }));
+
+        // Once worker terminates, joiner wakes up immediately on next advance_virtual_time
+        scheduler.threads[1].state = ThreadState::Terminated;
+        scheduler.advance_virtual_time(17);
+        assert_eq!(scheduler.threads[0].state, ThreadState::Ready);
+
+        // Also test timeout wake when worker is still alive
+        scheduler.threads[1].state = ThreadState::Ready;
+        scheduler.threads[0].state = ThreadState::Waiting {
+            monitor: Some(target_obj),
+            timeout_wake_ms: Some(100),
+            saved_recursion: 0,
+        };
+        scheduler.advance_virtual_time(200);
+        assert_eq!(scheduler.threads[0].state, ThreadState::Ready);
     }
 }

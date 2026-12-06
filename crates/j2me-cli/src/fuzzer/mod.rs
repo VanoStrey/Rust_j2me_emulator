@@ -1,13 +1,14 @@
 //! Chaos Monkey Sentinel - Autonomous AI Testing and Fuzzing Framework for J2ME.
 
 pub mod anomaly_sentinel;
+pub mod api_scanner;
 pub mod batch;
 pub mod chaos_agent;
 pub mod explorer;
 pub mod replay_recorder;
 pub mod triage;
 
-pub use batch::run_batch_fuzzer;
+pub use batch::{run_batch_fuzzer_with_options, BatchOptions};
 pub use triage::run_triage_manual;
 
 use anomaly_sentinel::{AnomalyReport, AnomalySentinel};
@@ -53,6 +54,7 @@ pub fn run_fuzzer(
         .to_string();
 
     let mut emu = J2meEmulator::new(240, 320, 44100);
+    emu.set_whitebox_enabled(true);
 
     // Check for optional .jad descriptor alongside .jar
     let jad_candidate = Path::new(jar_path).with_extension("jad");
@@ -75,6 +77,7 @@ pub fn run_fuzzer(
     let mut detected_anomaly: Option<AnomalyReport> = None;
     let mut audio_buf = vec![0.0f32; 2048];
     let mut saved_replay_path: Option<PathBuf> = None;
+    let mut executed_ticks = 0usize;
 
     let dump_path = Path::new(dump_dir);
     if !dump_path.exists() {
@@ -82,6 +85,7 @@ pub fn run_fuzzer(
     }
 
     for tick in 1..=ticks {
+        executed_ticks = tick;
         agent.step_with_sentinel(tick, &mut emu, &mut recorder, &mut sentinel);
 
         emu.tick(16.66667);
@@ -129,15 +133,16 @@ pub fn run_fuzzer(
     println!("------------------------------------------------------------");
     println!(" [CHAOS MONKEY SUMMARY]");
     println!(" Game: {}", game_id);
-    println!(" Elapsed Time: {:.2}s ({:.1} ticks/s)", elapsed, ticks as f64 / elapsed.max(0.001));
+    println!(" Elapsed Time: {:.2}s ({:.1} ticks/s)", elapsed, executed_ticks as f64 / elapsed.max(0.001));
     println!(" Total Injected Events: {}", agent.total_events_sent);
     println!(" Chaos Patterns Triggered: {}", agent.patterns_triggered);
     println!(" Total Instructions Executed: {}", emu.scheduler.total_instructions());
-    let (verdict, flags) = sentinel.evaluate_verdict(&emu, ticks, &detected_anomaly);
+    let (verdict, flags) = sentinel.evaluate_verdict(&emu, executed_ticks, &detected_anomaly);
     println!(" Sentinel 2.0 Verdict: {} (Flags: {:?})", verdict, flags);
     println!(" Unique Visual Scenes: {}", sentinel.unique_scene_hashes.len());
     println!(" Causal Input Reactions: {}/{}", sentinel.causal_input_reactions, sentinel.causal_probes_sent);
     println!(" Swallowed Critical Exceptions: {}", sentinel.critical_swallowed_exceptions);
+    println!(" Bytecode Coverage Edges: {} (VM errors: {})", emu.coverage_edge_count(), emu.context.exception_telemetry.vm_errors_count);
     if let Some(ref anom) = detected_anomaly {
         println!(" Verdict: ANOMALY_FOUND ({:?})", anom.kind);
         if let Some(ref p) = saved_replay_path {
@@ -151,7 +156,7 @@ pub fn run_fuzzer(
     Ok(FuzzSummary {
         game_id,
         seed,
-        ticks_executed: ticks,
+        ticks_executed: executed_ticks,
         events_injected: agent.total_events_sent,
         patterns_triggered: agent.patterns_triggered,
         instructions_total: emu.scheduler.total_instructions(),

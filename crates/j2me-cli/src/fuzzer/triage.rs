@@ -4,7 +4,7 @@
 //! that require manual human review, eliminating obvious passes and instant crashes.
 
 use super::anomaly_sentinel::SentinelVerdict;
-use super::batch::{run_batch_fuzzer, BatchGameRecord};
+use super::batch::{run_batch_fuzzer_with_options, BatchGameRecord, BatchOptions};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -105,14 +105,20 @@ pub fn run_triage_manual(
     println!(" Output Report: {}", output_path);
     println!("============================================================");
 
-    // 1. Run batch fuzzer over the requested batch size
-    let summary = run_batch_fuzzer(
+    // 1. Run batch fuzzer over the requested batch size without writing default batch reports
+    let summary = run_batch_fuzzer_with_options(
         roms_dir,
         batch_size,
         ticks,
         seed,
         crashes_dir,
-        None, // Do not write default batch md
+        None,
+        BatchOptions {
+            recursive: false,
+            use_explorer: false,
+            write_reports: false,
+            ..BatchOptions::default()
+        },
     )?;
 
     println!("\n [TRIAGE] Evaluating Uncertainty Model over {} records...", summary.records.len());

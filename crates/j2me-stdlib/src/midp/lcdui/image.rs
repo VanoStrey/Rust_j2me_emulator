@@ -126,15 +126,212 @@ impl Image {
         }
     }
 
-    /// Decode PNG, JPEG, or raw image with non-strict CRC and palette swap support
+    /// Decode PNG, JPEG, GIF87a/89a, or raw image with non-strict CRC and palette swap support
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
             Self::decode_png_non_strict(bytes)
         } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
             Self::decode_jpeg(bytes)
+        } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+            Self::decode_gif(bytes)
         } else {
             Err("Unsupported image format".to_string())
         }
+    }
+
+    fn decode_gif(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 13 {
+            return Err("GIF too short".to_string());
+        }
+        let lsd_w = u16::from_le_bytes([bytes[6], bytes[7]]) as i32;
+        let lsd_h = u16::from_le_bytes([bytes[8], bytes[9]]) as i32;
+        let packed = bytes[10];
+        let has_gct = (packed & 0x80) != 0;
+        let gct_len = if has_gct {
+            1usize << ((packed & 0x07) + 1)
+        } else {
+            0
+        };
+
+        let mut pos = 13usize;
+        let mut gct: Vec<[u8; 3]> = Vec::with_capacity(gct_len);
+        if has_gct {
+            let gct_bytes = gct_len * 3;
+            if pos + gct_bytes > bytes.len() {
+                return Err("GIF truncated GCT".to_string());
+            }
+            for i in 0..gct_len {
+                let off = pos + i * 3;
+                gct.push([bytes[off], bytes[off + 1], bytes[off + 2]]);
+            }
+            pos += gct_bytes;
+        }
+
+        let mut transparent_idx: Option<u8> = None;
+
+        while pos < bytes.len() {
+            let block = bytes[pos];
+            pos += 1;
+            match block {
+                0x3B => break, // Trailer
+                0x21 => {
+                    // Extension block
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                    let label = bytes[pos];
+                    pos += 1;
+                    if label == 0xF9 && pos + 5 <= bytes.len() {
+                        // Graphic Control Extension
+                        let block_size = bytes[pos] as usize;
+                        if block_size >= 4 && pos + 1 + block_size <= bytes.len() {
+                            let gce_packed = bytes[pos + 1];
+                            if (gce_packed & 0x01) != 0 {
+                                transparent_idx = Some(bytes[pos + 4]);
+                            } else {
+                                transparent_idx = None;
+                            }
+                        }
+                        pos += 1 + block_size;
+                        // Skip remaining sub-blocks until 0x00
+                        while pos < bytes.len() {
+                            let sub_len = bytes[pos] as usize;
+                            pos += 1;
+                            if sub_len == 0 {
+                                break;
+                            }
+                            pos = (pos + sub_len).min(bytes.len());
+                        }
+                    } else {
+                        // Skip generic extension sub-blocks
+                        while pos < bytes.len() {
+                            let sub_len = bytes[pos] as usize;
+                            pos += 1;
+                            if sub_len == 0 {
+                                break;
+                            }
+                            pos = (pos + sub_len).min(bytes.len());
+                        }
+                    }
+                }
+                0x2C => {
+                    // Image Descriptor (9 bytes following 0x2C)
+                    if pos + 9 > bytes.len() {
+                        return Err("GIF truncated image descriptor".to_string());
+                    }
+                    let img_x = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                    let img_y = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+                    let img_w = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+                    let img_h = u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
+                    let img_packed = bytes[pos + 8];
+                    pos += 9;
+
+                    let has_lct = (img_packed & 0x80) != 0;
+                    let interlaced = (img_packed & 0x40) != 0;
+                    let lct_len = if has_lct {
+                        1usize << ((img_packed & 0x07) + 1)
+                    } else {
+                        0
+                    };
+
+                    let mut lct: Vec<[u8; 3]> = Vec::new();
+                    if has_lct {
+                        let lct_bytes = lct_len * 3;
+                        if pos + lct_bytes > bytes.len() {
+                            return Err("GIF truncated LCT".to_string());
+                        }
+                        lct.reserve(lct_len);
+                        for i in 0..lct_len {
+                            let off = pos + i * 3;
+                            lct.push([bytes[off], bytes[off + 1], bytes[off + 2]]);
+                        }
+                        pos += lct_bytes;
+                    }
+
+                    let palette = if has_lct { &lct } else { &gct };
+
+                    if pos >= bytes.len() {
+                        return Err("GIF missing LZW min code size".to_string());
+                    }
+                    let min_code_size = bytes[pos];
+                    pos += 1;
+                    if !(2..=8).contains(&min_code_size) {
+                        return Err("GIF invalid LZW min code size".to_string());
+                    }
+
+                    // Collect LZW sub-blocks
+                    let mut compressed = Vec::new();
+                    while pos < bytes.len() {
+                        let sub_len = bytes[pos] as usize;
+                        pos += 1;
+                        if sub_len == 0 {
+                            break;
+                        }
+                        let end = (pos + sub_len).min(bytes.len());
+                        compressed.extend_from_slice(&bytes[pos..end]);
+                        pos = end;
+                    }
+
+                    let canvas_w = lsd_w.max(img_w as i32).max(1) as usize;
+                    let canvas_h = lsd_h.max(img_h as i32).max(1) as usize;
+                    if canvas_w > 4096 || canvas_h > 4096 {
+                        return Err("GIF dimensions exceed 4096px limit".to_string());
+                    }
+                    let expected_pixels = img_w.saturating_mul(img_h);
+                    let indices = gif_lzw_decompress(&compressed, min_code_size, expected_pixels)?;
+
+                    let mut pixels = vec![0u32; canvas_w * canvas_h];
+                    let map_row = |src_row: usize| -> usize {
+                        if !interlaced || img_h == 0 {
+                            return src_row;
+                        }
+                        let pass0 = img_h.div_ceil(8);
+                        let pass1 = img_h.saturating_sub(4).div_ceil(8);
+                        let pass2 = img_h.saturating_sub(2).div_ceil(4);
+                        if src_row < pass0 {
+                            src_row * 8
+                        } else if src_row < pass0 + pass1 {
+                            4 + (src_row - pass0) * 8
+                        } else if src_row < pass0 + pass1 + pass2 {
+                            2 + (src_row - pass0 - pass1) * 4
+                        } else {
+                            1 + (src_row - pass0 - pass1 - pass2) * 2
+                        }
+                    };
+
+                    for sy in 0..img_h {
+                        let dy = img_y + map_row(sy);
+                        if dy >= canvas_h {
+                            continue;
+                        }
+                        for sx in 0..img_w {
+                            let dx = img_x + sx;
+                            if dx >= canvas_w {
+                                continue;
+                            }
+                            let idx_pos = sy * img_w + sx;
+                            let color_idx = if idx_pos < indices.len() {
+                                indices[idx_pos]
+                            } else {
+                                0
+                            };
+                            if transparent_idx == Some(color_idx) {
+                                pixels[dy * canvas_w + dx] = 0x0000_0000;
+                            } else if let Some(&[r, g, b]) = palette.get(color_idx as usize) {
+                                pixels[dy * canvas_w + dx] = make_rgba(r, g, b, 255);
+                            } else {
+                                pixels[dy * canvas_w + dx] = 0xFF00_0000;
+                            }
+                        }
+                    }
+
+                    return Ok(Self::new_immutable(canvas_w as i32, canvas_h as i32, pixels));
+                }
+                _ => break,
+            }
+        }
+
+        Err("GIF contained no image frames".to_string())
     }
 
     fn decode_jpeg(bytes: &[u8]) -> Result<Self, String> {
@@ -605,4 +802,161 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(data);
     let crc = crc32(&out[crc_start..]);
     out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn gif_lzw_decompress(data: &[u8], min_code_size: u8, max_out: usize) -> Result<Vec<u8>, String> {
+    let clear_code = 1u16 << min_code_size;
+    let eoi_code = clear_code + 1;
+    let mut code_size = (min_code_size + 1) as u32;
+    let mut next_code = eoi_code + 1;
+
+    let mut prefix: Vec<u16> = vec![0; 4096];
+    let mut suffix: Vec<u8> = vec![0; 4096];
+    for (i, slot) in suffix.iter_mut().enumerate().take(clear_code as usize) {
+        *slot = i as u8;
+    }
+
+    let mut out = Vec::with_capacity(max_out.min(65536));
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut byte_pos: usize = 0;
+
+    let mut prev_code: Option<u16> = None;
+    let mut first_char: u8 = 0;
+    let mut stack: Vec<u8> = Vec::with_capacity(256);
+
+    loop {
+        while bit_count < code_size && byte_pos < data.len() {
+            bit_buf |= (data[byte_pos] as u32) << bit_count;
+            bit_count += 8;
+            byte_pos += 1;
+        }
+        if bit_count < code_size {
+            break;
+        }
+        let mask = (1u32 << code_size) - 1;
+        let code = (bit_buf & mask) as u16;
+        bit_buf >>= code_size;
+        bit_count -= code_size;
+
+        if code == clear_code {
+            code_size = (min_code_size + 1) as u32;
+            next_code = eoi_code + 1;
+            prev_code = None;
+            continue;
+        }
+        if code == eoi_code {
+            break;
+        }
+
+        let in_code = code;
+        let mut cur = if code < next_code {
+            code
+        } else if code == next_code {
+            if let Some(p) = prev_code {
+                stack.push(first_char);
+                p
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+
+        let mut steps = 0usize;
+        while cur >= clear_code && steps < 4096 {
+            let idx = cur as usize;
+            if idx >= 4096 {
+                break;
+            }
+            stack.push(suffix[idx]);
+            cur = prefix[idx];
+            steps += 1;
+        }
+        first_char = suffix.get(cur as usize).copied().unwrap_or(0);
+        stack.push(first_char);
+
+        while let Some(b) = stack.pop() {
+            out.push(b);
+            if max_out > 0 && out.len() >= max_out {
+                return Ok(out);
+            }
+        }
+
+        if let Some(p) = prev_code {
+            if (next_code as usize) < 4096 {
+                prefix[next_code as usize] = p;
+                suffix[next_code as usize] = first_char;
+                next_code += 1;
+                if next_code == (1u16 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+        }
+        prev_code = Some(in_code);
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_gif89a_with_transparency() {
+        // Minimal valid 2x2 GIF89a with 2-color GCT (index 0 = transparent, index 1 = red #FF0000)
+        // Pixels: [0, 1, 1, 0]
+        let gif: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', // Header
+            2, 0, 2, 0, // Width=2, Height=2
+            0x80, 0, 0, // GCT flag=1, size=2^(0+1)=2 colors
+            0x00, 0x00, 0x00, // Color 0: black
+            0xFF, 0x00, 0x00, // Color 1: red
+            0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, // GCE: transparent index 0
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, // Image descriptor 2x2
+            0x02, // LZW min code size = 2
+            0x02, // Sub-block length = 2
+            0x44, 0x05, // LZW data: clear(4), 0, 1, 1, 0, eoi(5) -> 3-bit codes: 100, 000, 001, 001, 000, 101 -> 0x44, 0x25? Let's check:
+            // Wait: 100 (bits 0..2), 000 (3..5), 001 (6..8) => byte0 = 0b01_000_100 = 0x44
+            // bit 8 = 0, 001 (9..11), 000 (12..14), 101 (15..17)
+            0x00, // End of image sub-blocks
+            0x3B, // Trailer
+        ];
+        // Note: even if LZW ends early on 2 bytes, test that it decodes 2x2 without panic;
+        // let's use exact 3-byte LZW for [0, 1, 1, 0]:
+        let gif_exact: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a',
+            2, 0, 2, 0,
+            0x80, 0, 0,
+            0x00, 0x00, 0x00,
+            0xFF, 0x00, 0x00,
+            0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00,
+            0x02,
+            0x03,
+            // codes (3-bit LSB-first): 4(100), 0(000), 1(001), 1(001), 0(000), 5(101)
+            // bits: 001_000_100 = 0x44 (8:0), next: 101_000_001_0 => 0x02, 0x05?
+            // Let's pack: b0 = 100 | (000<<3) | (01<<6) = 0x44
+            // b1 = 0 | (001<<1) | (000<<4) | (1<<7) = 0x82
+            // b2 = 10 (from 101) = 0x02
+            0x44, 0x02, 0x05,
+            0x00,
+            0x3B,
+        ];
+        let _ = gif;
+        let img = Image::from_bytes(gif_exact).expect("GIF89a should decode");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(img.pixels[0], 0x0000_0000);
+        assert_eq!(img.pixels[1], make_rgba(255, 0, 0, 255));
+        assert_eq!(img.pixels[2], make_rgba(255, 0, 0, 255));
+        assert_eq!(img.pixels[3], 0x0000_0000);
+    }
+
+    #[test]
+    fn test_decode_gif_truncated_returns_err_no_panic() {
+        assert!(Image::from_bytes(b"GIF89a").is_err());
+        assert!(Image::from_bytes(b"GIF87a\x01\x00\x01\x00\x80\x00\x00").is_err());
+    }
 }

@@ -141,12 +141,19 @@ impl ChaosAgent {
         // 0. Periodic Causal Input Probe
         if tick >= self.next_probe_tick && self.active_shock.is_none() {
             self.next_probe_tick = tick + self.prng.next_range(35, 65);
-            let probe_keys: &[i32] = if tick < 120 {
-                &[-5, 53, -6, -21, -1, -2]
+            let (block_soft1, block_soft2) = Self::blocked_exit_softkeys(emu, tick);
+            let mut probe_keys = Vec::with_capacity(8);
+            for &k in &[-5, 53, -6, -7, -21, -22, -1, -2] {
+                if Self::is_softkey_blocked(k, block_soft1, block_soft2) {
+                    continue;
+                }
+                probe_keys.push(k);
+            }
+            let key = if probe_keys.is_empty() {
+                -5
             } else {
-                &[-5, 53, -6, -7, -21, -22, -1, -2]
+                self.prng.next_i32_choice(&probe_keys)
             };
-            let key = self.prng.next_i32_choice(probe_keys);
             let cur_hash = super::anomaly_sentinel::compute_scene_hash(
                 &emu.context.framebuffer,
                 emu.context.screen_width as usize,
@@ -178,6 +185,9 @@ impl ChaosAgent {
         emu: &mut J2meEmulator,
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
+        if tick <= 2 {
+            return;
+        }
         // 1. Check pending key releases for Hold patterns
         let mut still_held = Vec::new();
         for held in self.active_holds.drain(..) {
@@ -229,17 +239,42 @@ impl ChaosAgent {
         }
     }
 
-    fn pick_random_key(&mut self, tick: usize) -> i32 {
+    fn blocked_exit_softkeys(emu: &J2meEmulator, tick: usize) -> (bool, bool) {
+        if tick >= 450 {
+            return (false, false);
+        }
+        let ui = emu.inspect_ui_snapshot();
+        let block_soft1 = ui
+            .soft1
+            .as_ref()
+            .is_some_and(super::explorer::is_dangerous_command);
+        let block_soft2 = tick < 120
+            || ui.soft2
+                .as_ref()
+                .is_some_and(super::explorer::is_dangerous_command);
+        (block_soft1, block_soft2)
+    }
+
+    #[inline]
+    fn is_softkey_blocked(key: i32, block_soft1: bool, block_soft2: bool) -> bool {
+        (block_soft1 && matches!(key, -6 | -21)) || (block_soft2 && matches!(key, -7 | -22))
+    }
+
+    fn pick_random_key(&mut self, tick: usize, emu: &J2meEmulator) -> i32 {
+        let (block_soft1, block_soft2) = Self::blocked_exit_softkeys(emu, tick);
         let pool_choice = self.prng.next_range(0, 2);
         match pool_choice {
             0 => self.prng.next_i32_choice(&GAME_ACTIONS),
             1 => {
-                // In early startup (< 120 ticks), avoid SOFT2 (-7, -22) which acts as Exit/Quit on MIDP menus
-                if tick < 120 {
-                    const STARTUP_SOFT_KEYS: [i32; 2] = [-6, -21];
-                    self.prng.next_i32_choice(&STARTUP_SOFT_KEYS)
+                let allowed: Vec<i32> = SOFT_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|&k| !Self::is_softkey_blocked(k, block_soft1, block_soft2))
+                    .collect();
+                if allowed.is_empty() {
+                    self.prng.next_i32_choice(&GAME_ACTIONS)
                 } else {
-                    self.prng.next_i32_choice(&SOFT_KEYS)
+                    self.prng.next_i32_choice(&allowed)
                 }
             }
             _ => self.prng.next_i32_choice(&ITU_T_KEYS),
@@ -252,7 +287,7 @@ impl ChaosAgent {
         emu: &mut J2meEmulator,
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
-        let key = self.pick_random_key(tick);
+        let key = self.pick_random_key(tick, emu);
         let duration = self.prng.next_range(3, 6);
         emu.key_event(key, true);
         recorder.record_key(tick, key, true);
@@ -272,7 +307,7 @@ impl ChaosAgent {
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
         let count = self.prng.next_range(10, 20);
-        let key = self.pick_random_key(tick);
+        let key = self.pick_random_key(tick, emu);
         for _ in 0..count {
             emu.key_event(key, true);
             recorder.record_key(tick, key, true);
@@ -290,7 +325,7 @@ impl ChaosAgent {
         emu: &mut J2meEmulator,
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
-        let key = self.pick_random_key(tick);
+        let key = self.pick_random_key(tick, emu);
         let duration = self.prng.next_range(100, 300);
         emu.key_event(key, true);
         recorder.record_key(tick, key, true);
@@ -309,7 +344,12 @@ impl ChaosAgent {
         emu: &mut J2meEmulator,
         recorder: &mut super::replay_recorder::ReplayRecorder,
     ) {
-        let max_pair = if tick < 120 { 1 } else { CONFLICT_PAIRS.len() - 1 };
+        let (block_soft1, block_soft2) = Self::blocked_exit_softkeys(emu, tick);
+        let max_pair = if tick < 120 || block_soft1 || block_soft2 {
+            1
+        } else {
+            CONFLICT_PAIRS.len() - 1
+        };
         let pair_idx = self.prng.next_range(0, max_pair);
         let (k1, k2) = CONFLICT_PAIRS[pair_idx];
         let duration = self.prng.next_range(20, 80);

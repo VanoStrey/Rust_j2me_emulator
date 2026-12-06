@@ -52,12 +52,22 @@ impl std::fmt::Display for SentinelVerdict {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashDebugContext {
+    pub call_stacks: Vec<String>,
+    pub unhandled_apis: Vec<String>,
+    pub current_displayable: Option<String>,
+    pub heap_objects: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnomalyReport {
     pub tick: usize,
     pub kind: AnomalyKind,
     pub total_instructions: u64,
     pub active_threads: usize,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_context: Option<CrashDebugContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +81,8 @@ pub struct AnomalySentinel {
     pub heap_history: Vec<usize>,
     pub audio_consecutive_clipped_samples: usize,
     pub consecutive_deadlock_ticks: usize,
+    pub consecutive_cpu_spin_ticks: usize,
+    pub consecutive_loading_stall_ticks: usize,
     pub input_delivered_since_freeze_check: bool,
 
     // Sentinel 2.0 Objective Metrics
@@ -96,6 +108,8 @@ impl AnomalySentinel {
             heap_history: Vec::new(),
             audio_consecutive_clipped_samples: 0,
             consecutive_deadlock_ticks: 0,
+            consecutive_cpu_spin_ticks: 0,
+            consecutive_loading_stall_ticks: 0,
             input_delivered_since_freeze_check: false,
 
             unique_scene_hashes: std::collections::HashSet::new(),
@@ -130,6 +144,55 @@ impl AnomalySentinel {
         emu: &mut J2meEmulator,
         audio_chunk: &[f32],
     ) -> Option<AnomalyReport> {
+        let mut report = self.check_tick_inner(tick, emu, audio_chunk)?;
+        report.debug_context = Some(Self::capture_debug_context(emu));
+        Some(report)
+    }
+
+    fn capture_debug_context(emu: &J2meEmulator) -> CrashDebugContext {
+        let mut call_stacks = Vec::new();
+        for t in &emu.scheduler.threads {
+            if t.call_stack.is_empty() {
+                continue;
+            }
+            let frames: Vec<String> = t
+                .call_stack
+                .iter()
+                .rev()
+                .take(10)
+                .map(|f| format!("{}.{}{}(pc={})", f.class_name, f.method_name, f.descriptor, f.pc))
+                .collect();
+            call_stacks.push(format!("{} [{:?}]: {}", t.name, t.state, frames.join(" <- ")));
+        }
+        let unhandled_apis: Vec<String> = emu
+            .context
+            .unhandled_natives
+            .iter()
+            .take(20)
+            .cloned()
+            .collect();
+        let current_displayable = emu.context.current_displayable.and_then(|id| {
+            emu.heap.get(id).and_then(|o| match o {
+                j2me_core::heap::object::ObjectData::Instance(inst) => {
+                    Some(inst.class_name.clone())
+                }
+                _ => None,
+            })
+        });
+        CrashDebugContext {
+            call_stacks,
+            unhandled_apis,
+            current_displayable,
+            heap_objects: emu.heap.total_allocations as usize,
+        }
+    }
+
+    fn check_tick_inner(
+        &mut self,
+        tick: usize,
+        emu: &mut J2meEmulator,
+        audio_chunk: &[f32],
+    ) -> Option<AnomalyReport> {
         let current_instructions = emu.scheduler.total_instructions();
         let instructions_delta = current_instructions.saturating_sub(self.prev_instructions);
         self.prev_instructions = current_instructions;
@@ -144,6 +207,7 @@ impl AnomalySentinel {
                 total_instructions: current_instructions,
                 active_threads: emu.scheduler.active_thread_count(),
                 summary: "Host crash / panic".to_string(),
+                debug_context: None,
             });
         }
 
@@ -157,27 +221,79 @@ impl AnomalySentinel {
                 total_instructions: current_instructions,
                 active_threads: emu.scheduler.active_thread_count(),
                 summary: format!("Fatal uncaught guest exception: {}", exc.exception_class),
+                debug_context: None,
+            });
+        }
+
+        if let Some(ref vm_err) = emu.context.exception_telemetry.last_vm_error {
+            return Some(AnomalyReport {
+                tick,
+                kind: AnomalyKind::FatalGuestException {
+                    exception_class: "VMExecutionError".to_string(),
+                    message: vm_err.clone(),
+                },
+                total_instructions: current_instructions,
+                active_threads: emu.scheduler.active_thread_count(),
+                summary: format!("Fatal VM execution error: {}", vm_err),
+                debug_context: None,
+            });
+        }
+
+        let uncaught_lifecycle = emu
+            .context
+            .exception_telemetry
+            .uncaught_exception_threads
+            .iter()
+            .any(|t| t == "Lifecycle-startApp");
+        if uncaught_lifecycle || emu.context.exception_telemetry.guest_exceptions_uncaught >= 3 {
+            let (exc_cls, exc_msg) = emu
+                .context
+                .exception_telemetry
+                .last_uncaught
+                .as_ref()
+                .map(|r| (r.exception_class.clone(), r.message.clone().unwrap_or_default()))
+                .unwrap_or_else(|| ("UncaughtThreadException".to_string(), String::new()));
+            return Some(AnomalyReport {
+                tick,
+                kind: AnomalyKind::FatalGuestException {
+                    exception_class: exc_cls.clone(),
+                    message: exc_msg,
+                },
+                total_instructions: current_instructions,
+                active_threads: emu.scheduler.active_thread_count(),
+                summary: format!(
+                    "Uncaught critical/repeated guest thread exception ({} uncaught): {}",
+                    emu.context.exception_telemetry.guest_exceptions_uncaught, exc_cls
+                ),
+                debug_context: None,
             });
         }
 
         // 2. Deadlock / Infinite Loop Check
-        // Condition A: Thread burned > 5,000,000 instructions in a single tick without sleep/repaint
-        if instructions_delta >= 5_000_000 && emu.context.repaints_this_tick == 0 {
-            return Some(AnomalyReport {
-                tick,
-                kind: AnomalyKind::DeadlockOrInfiniteLoop {
-                    details: format!(
-                        "Single tick executed {} instructions without repainting or sleeping",
-                        instructions_delta
-                    ),
-                },
-                total_instructions: current_instructions,
-                active_threads: emu.scheduler.active_thread_count(),
-                summary: "Infinite loop detected: excessive instruction consumption".to_string(),
-            });
+        // Condition A: Sustained 100% CPU burn without repaints across consecutive ticks
+        // (`J2meEmulator::tick` caps single-tick work at ~500k instructions).
+        if instructions_delta >= 400_000 && emu.context.repaints_this_tick == 0 {
+            self.consecutive_cpu_spin_ticks += 1;
+            if self.consecutive_cpu_spin_ticks >= 180 || instructions_delta >= 5_000_000 {
+                return Some(AnomalyReport {
+                    tick,
+                    kind: AnomalyKind::DeadlockOrInfiniteLoop {
+                        details: format!(
+                            "Sustained CPU spin: >= {} instr/tick without repainting for {} ticks (last tick: {})",
+                            400_000, self.consecutive_cpu_spin_ticks, instructions_delta
+                        ),
+                    },
+                    total_instructions: current_instructions,
+                    active_threads: emu.scheduler.active_thread_count(),
+                    summary: "Infinite loop detected: excessive instruction consumption without repainting".to_string(),
+                debug_context: None,
+                });
+            }
+        } else {
+            self.consecutive_cpu_spin_ticks = 0;
         }
 
-        // Condition B: All active threads are permanently blocked on monitors in a lock contention deadlock
+        // Condition B: All active threads are permanently blocked or indefinitely waiting without timers/UI
         let active_threads = emu.scheduler.active_thread_count();
         if active_threads > 0 && !emu.context.is_app_paused {
             let has_blocked = emu.scheduler.threads.iter().filter(|t| t.is_alive()).any(|t| {
@@ -193,17 +309,19 @@ impl AnomalySentinel {
                         }
                 )
             });
-            if has_blocked && all_stuck && emu.context.ui_queue.is_empty() {
+            let all_waiting_forever = !has_blocked && all_stuck && emu.context.timers.active_tasks_count() == 0;
+            if (has_blocked || all_waiting_forever) && all_stuck && emu.context.ui_queue.is_empty() {
                 self.consecutive_deadlock_ticks += 1;
                 if self.consecutive_deadlock_ticks >= 180 {
                     return Some(AnomalyReport {
                         tick,
                         kind: AnomalyKind::DeadlockOrInfiniteLoop {
-                            details: format!("All {} active threads are deadlocked on monitors across {} ticks", active_threads, self.consecutive_deadlock_ticks),
+                            details: format!("All {} active threads are deadlocked (blocked/indefinite wait) across {} ticks", active_threads, self.consecutive_deadlock_ticks),
                         },
                         total_instructions: current_instructions,
                         active_threads,
-                        summary: "Deadlock detected: all threads blocked without timeout".to_string(),
+                        summary: "Deadlock detected: all threads blocked/waiting without timeout".to_string(),
+                debug_context: None,
                     });
                 }
             } else {
@@ -225,6 +343,7 @@ impl AnomalySentinel {
                     total_instructions: current_instructions,
                     active_threads,
                     summary: "Audio anomaly: non-finite sample (NaN or Inf)".to_string(),
+                debug_context: None,
                 });
             }
             if s.abs() >= 0.999 {
@@ -241,6 +360,7 @@ impl AnomalySentinel {
                         total_instructions: current_instructions,
                         active_threads,
                         summary: "Audio anomaly: continuous hard clipping / distortion".to_string(),
+                debug_context: None,
                     });
                 }
             } else {
@@ -287,6 +407,7 @@ impl AnomalySentinel {
                     "Silent exception loop: {} critical exceptions swallowed in try-catch ({:?})",
                     crit_swallowed, self.caught_exception_classes
                 ),
+                debug_context: None,
             });
         }
 
@@ -306,6 +427,7 @@ impl AnomalySentinel {
                         "Black screen anomaly: 0% colored pixels for {} ticks",
                         self.consecutive_black_screen_ticks
                     ),
+                    debug_context: None,
                 });
             }
         } else {
@@ -337,30 +459,40 @@ impl AnomalySentinel {
             if current_hash == self.last_frame_hash {
                 if !is_actively_loading {
                     self.consecutive_identical_frame_ticks += 1;
+                    self.consecutive_loading_stall_ticks = 0;
+                } else {
+                    self.consecutive_loading_stall_ticks += 1;
                 }
 
                 if tick > 600
-                    && self.consecutive_identical_frame_ticks > 600
-                    && self.input_delivered_since_freeze_check
-                    && active_threads > 0
+                    && ((self.consecutive_identical_frame_ticks > 600
+                        && self.input_delivered_since_freeze_check
+                        && active_threads > 0)
+                        || (self.consecutive_loading_stall_ticks > 450
+                            && self.input_delivered_since_freeze_check))
                 {
+                    let frozen_ticks = self
+                        .consecutive_identical_frame_ticks
+                        .max(self.consecutive_loading_stall_ticks);
                     let ssim = compute_ssim(&self.last_frame_luma, &current_luma);
                     return Some(AnomalyReport {
                         tick,
                         kind: AnomalyKind::VisualFreeze {
                             ssim,
-                            frozen_ticks: self.consecutive_identical_frame_ticks,
+                            frozen_ticks,
                         },
                         total_instructions: current_instructions,
                         active_threads,
                         summary: format!(
                             "Visual freeze: SSIM {:.4} across {} ticks with active input",
-                            ssim, self.consecutive_identical_frame_ticks
+                            ssim, frozen_ticks
                         ),
+                        debug_context: None,
                     });
                 }
             } else {
                 self.consecutive_identical_frame_ticks = 0;
+                self.consecutive_loading_stall_ticks = 0;
                 self.input_delivered_since_freeze_check = false;
             }
         }
@@ -390,6 +522,7 @@ impl AnomalySentinel {
                                 "Heap leak: live objects grew by {} slots, GC freed 0",
                                 total_growth
                             ),
+                            debug_context: None,
                         });
                     }
                 }

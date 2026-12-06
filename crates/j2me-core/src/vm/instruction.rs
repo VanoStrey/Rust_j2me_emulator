@@ -224,6 +224,7 @@ pub enum Instruction {
     IfNull(usize),
     IfNonNull(usize),
     InvalidOpcode(u8),
+    VerifyError(String),
 }
 
 #[derive(Debug, Clone)]
@@ -255,30 +256,30 @@ impl Predecoder {
         cp: &ConstantPool,
     ) -> (Vec<Instruction>, HashMap<u16, usize>) {
         #[inline]
-        fn read_u8(code: &[u8], pc: &mut usize) -> u8 {
-            let b = code.get(*pc).copied().unwrap_or(0);
-            *pc = (*pc + 1).min(code.len());
-            b
+        fn try_read_u8(code: &[u8], pc: &mut usize) -> Option<u8> {
+            let b = code.get(*pc).copied()?;
+            *pc += 1;
+            Some(b)
         }
         #[inline]
-        fn read_u16(code: &[u8], pc: &mut usize) -> u16 {
-            let b0 = code.get(*pc).copied().unwrap_or(0);
-            let b1 = code.get(*pc + 1).copied().unwrap_or(0);
-            *pc = (*pc + 2).min(code.len());
-            u16::from_be_bytes([b0, b1])
+        fn try_read_u16(code: &[u8], pc: &mut usize) -> Option<u16> {
+            let b0 = code.get(*pc).copied()?;
+            let b1 = code.get(*pc + 1).copied()?;
+            *pc += 2;
+            Some(u16::from_be_bytes([b0, b1]))
         }
         #[inline]
-        fn read_i16(code: &[u8], pc: &mut usize) -> i16 {
-            read_u16(code, pc) as i16
+        fn try_read_i16(code: &[u8], pc: &mut usize) -> Option<i16> {
+            try_read_u16(code, pc).map(|v| v as i16)
         }
         #[inline]
-        fn read_i32(code: &[u8], pc: &mut usize) -> i32 {
-            let b0 = code.get(*pc).copied().unwrap_or(0);
-            let b1 = code.get(*pc + 1).copied().unwrap_or(0);
-            let b2 = code.get(*pc + 2).copied().unwrap_or(0);
-            let b3 = code.get(*pc + 3).copied().unwrap_or(0);
-            *pc = (*pc + 4).min(code.len());
-            i32::from_be_bytes([b0, b1, b2, b3])
+        fn try_read_i32(code: &[u8], pc: &mut usize) -> Option<i32> {
+            let b0 = code.get(*pc).copied()?;
+            let b1 = code.get(*pc + 1).copied()?;
+            let b2 = code.get(*pc + 2).copied()?;
+            let b3 = code.get(*pc + 3).copied()?;
+            *pc += 4;
+            Some(i32::from_be_bytes([b0, b1, b2, b3]))
         }
 
         let mut pc = 0;
@@ -290,7 +291,27 @@ impl Predecoder {
             let instr_idx = intermediate.len();
             pc_to_instr.insert(cur_pc, instr_idx);
 
-            let opcode = read_u8(code, &mut pc);
+            let Some(opcode) = try_read_u8(code, &mut pc) else {
+                break;
+            };
+
+            macro_rules! need {
+                ($expr:expr) => {
+                    match $expr {
+                        Some(v) => v,
+                        None => {
+                            intermediate.push(IntermediateInstr::Resolved(
+                                Instruction::VerifyError(format!(
+                                    "truncated bytecode for opcode 0x{:02X} at pc {}",
+                                    opcode, cur_pc
+                                )),
+                            ));
+                            pc = code.len();
+                            continue;
+                        }
+                    }
+                };
+            }
 
             match opcode {
                 0x00 => intermediate.push(IntermediateInstr::Resolved(Instruction::Nop)),
@@ -310,43 +331,43 @@ impl Predecoder {
                 0x0E => intermediate.push(IntermediateInstr::Resolved(Instruction::DConst(0.0))),
                 0x0F => intermediate.push(IntermediateInstr::Resolved(Instruction::DConst(1.0))),
                 0x10 => {
-                    let b = read_u8(code, &mut pc) as i8;
+                    let b = need!(try_read_u8(code, &mut pc)) as i8;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::BiPush(b)));
                 }
                 0x11 => {
-                    let s = read_i16(code, &mut pc);
+                    let s = need!(try_read_i16(code, &mut pc));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::SiPush(s)));
                 }
                 0x12 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc(idx, cp)));
                 }
                 0x13 => {
-                    let idx = read_u16(code, &mut pc);
+                    let idx = need!(try_read_u16(code, &mut pc));
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc(idx, cp)));
                 }
                 0x14 => {
-                    let idx = read_u16(code, &mut pc);
+                    let idx = need!(try_read_u16(code, &mut pc));
                     intermediate.push(IntermediateInstr::Resolved(Self::resolve_ldc2(idx, cp)));
                 }
                 0x15 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(idx)));
                 }
                 0x16 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::LLoad(idx)));
                 }
                 0x17 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::FLoad(idx)));
                 }
                 0x18 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::DLoad(idx)));
                 }
                 0x19 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::ALoad(idx)));
                 }
                 0x1A..=0x1D => intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(
@@ -373,23 +394,23 @@ impl Predecoder {
                 0x34 => intermediate.push(IntermediateInstr::Resolved(Instruction::CALoad)),
                 0x35 => intermediate.push(IntermediateInstr::Resolved(Instruction::SALoad)),
                 0x36 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::IStore(idx)));
                 }
                 0x37 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::LStore(idx)));
                 }
                 0x38 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::FStore(idx)));
                 }
                 0x39 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::DStore(idx)));
                 }
                 0x3A => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::AStore(idx)));
                 }
                 0x3B..=0x3E => intermediate.push(IntermediateInstr::Resolved(Instruction::IStore(
@@ -461,8 +482,8 @@ impl Predecoder {
                 0x82 => intermediate.push(IntermediateInstr::Resolved(Instruction::IXor)),
                 0x83 => intermediate.push(IntermediateInstr::Resolved(Instruction::LXor)),
                 0x84 => {
-                    let idx = read_u8(code, &mut pc) as u16;
-                    let c = read_u8(code, &mut pc) as i8 as i32;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
+                    let c = need!(try_read_u8(code, &mut pc)) as i8 as i32;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::IInc {
                         index: idx,
                         const_val: c,
@@ -491,31 +512,57 @@ impl Predecoder {
 
                 // Conditional and unconditional jumps (branch offset relative to opcode position)
                 0x99..=0xA8 | 0xC6..=0xC7 => {
-                    let offset = read_i16(code, &mut pc) as i32;
+                    let offset = need!(try_read_i16(code, &mut pc)) as i32;
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
                         RawTarget::Offset(cur_pc as i32 + offset),
                     ));
                 }
                 0xA9 => {
-                    let idx = read_u8(code, &mut pc) as u16;
+                    let idx = need!(try_read_u8(code, &mut pc)) as u16;
                     intermediate.push(IntermediateInstr::Resolved(Instruction::Ret(idx)));
                 }
                 0xAA => {
                     // TableSwitch: 0-3 bytes padding for 4-byte alignment relative to method start
                     let pad = (4 - (pc % 4)) % 4;
-                    pc = (pc + pad).min(code.len());
-                    let default_offset = read_i32(code, &mut pc);
-                    let low = read_i32(code, &mut pc);
-                    let high = read_i32(code, &mut pc);
-                    let count = if high >= low {
-                        ((high as i64 - low as i64 + 1).max(0) as usize).min((code.len() - pc) / 4)
-                    } else {
-                        0
+                    if pc + pad > code.len() {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("truncated tableswitch padding at pc {}", cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
+                    pc += pad;
+                    let default_offset = need!(try_read_i32(code, &mut pc));
+                    let low = need!(try_read_i32(code, &mut pc));
+                    let high = need!(try_read_i32(code, &mut pc));
+                    if high < low {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("invalid tableswitch bounds {}..{} at pc {}", low, high, cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
+                    let Some(count) = usize::try_from(high as i64 - low as i64 + 1).ok() else {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("tableswitch range overflow at pc {}", cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
                     };
+                    if count
+                        .checked_mul(4)
+                        .is_none_or(|bytes| bytes > code.len().saturating_sub(pc))
+                    {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("truncated tableswitch jump table at pc {}", cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
                     let mut offsets = Vec::with_capacity(count);
                     for _ in 0..count {
-                        let off = read_i32(code, &mut pc);
+                        let off = need!(try_read_i32(code, &mut pc));
                         offsets.push(cur_pc as i32 + off);
                     }
                     intermediate.push(IntermediateInstr::Branch(
@@ -531,14 +578,41 @@ impl Predecoder {
                 0xAB => {
                     // LookupSwitch
                     let pad = (4 - (pc % 4)) % 4;
-                    pc = (pc + pad).min(code.len());
-                    let default_offset = read_i32(code, &mut pc);
-                    let raw_npairs = read_i32(code, &mut pc);
-                    let npairs = (raw_npairs.max(0) as usize).min((code.len() - pc) / 8);
+                    if pc + pad > code.len() {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("truncated lookupswitch padding at pc {}", cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
+                    pc += pad;
+                    let default_offset = need!(try_read_i32(code, &mut pc));
+                    let raw_npairs = need!(try_read_i32(code, &mut pc));
+                    if raw_npairs < 0 {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!(
+                                "negative lookupswitch npairs {} at pc {}",
+                                raw_npairs, cur_pc
+                            ),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
+                    let npairs = raw_npairs as usize;
+                    if npairs
+                        .checked_mul(8)
+                        .is_none_or(|bytes| bytes > code.len().saturating_sub(pc))
+                    {
+                        intermediate.push(IntermediateInstr::Resolved(Instruction::VerifyError(
+                            format!("truncated lookupswitch pairs at pc {}", cur_pc),
+                        )));
+                        pc = code.len();
+                        continue;
+                    }
                     let mut pairs = Vec::with_capacity(npairs);
                     for _ in 0..npairs {
-                        let match_val = read_i32(code, &mut pc);
-                        let off = read_i32(code, &mut pc);
+                        let match_val = need!(try_read_i32(code, &mut pc));
+                        let off = need!(try_read_i32(code, &mut pc));
                         pairs.push((match_val, cur_pc as i32 + off));
                     }
                     intermediate.push(IntermediateInstr::Branch(
@@ -558,120 +632,184 @@ impl Predecoder {
                 0xB1 => intermediate.push(IntermediateInstr::Resolved(Instruction::Return)),
 
                 0xB2 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::GetStatic {
-                        class_name: cls.to_string(),
-                        field_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_field_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::GetStatic {
+                            class_name: cls.to_string(),
+                            field_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid FieldRef CP index {} for getstatic at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB3 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::PutStatic {
-                        class_name: cls.to_string(),
-                        field_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_field_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::PutStatic {
+                            class_name: cls.to_string(),
+                            field_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid FieldRef CP index {} for putstatic at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB4 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::GetField {
-                        class_name: cls.to_string(),
-                        field_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_field_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::GetField {
+                            class_name: cls.to_string(),
+                            field_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid FieldRef CP index {} for getfield at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB5 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_field_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::PutField {
-                        class_name: cls.to_string(),
-                        field_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_field_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::PutField {
+                            class_name: cls.to_string(),
+                            field_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid FieldRef CP index {} for putfield at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB6 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeVirtual {
-                        class_name: cls.to_string(),
-                        method_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_method_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::InvokeVirtual {
+                            class_name: cls.to_string(),
+                            method_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid MethodRef CP index {} for invokevirtual at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB7 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeSpecial {
-                        class_name: cls.to_string(),
-                        method_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_method_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::InvokeSpecial {
+                            class_name: cls.to_string(),
+                            method_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid MethodRef CP index {} for invokespecial at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB8 => {
-                    let idx = read_u16(code, &mut pc);
-                    let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeStatic {
-                        class_name: cls.to_string(),
-                        method_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_method_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::InvokeStatic {
+                            class_name: cls.to_string(),
+                            method_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid MethodRef CP index {} for invokestatic at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xB9 => {
-                    let idx = read_u16(code, &mut pc);
-                    let count = read_u8(code, &mut pc);
-                    let _ = read_u8(code, &mut pc); // 1 zero byte
-                    let (cls, name, desc) = cp.get_method_ref(idx).unwrap_or(("", "", ""));
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::InvokeInterface {
-                        class_name: cls.to_string(),
-                        method_name: name.to_string(),
-                        descriptor: desc.to_string(),
-                        count,
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let count = need!(try_read_u8(code, &mut pc));
+                    let _zero = need!(try_read_u8(code, &mut pc)); // 1 zero byte
+                    let instr = match cp.get_method_ref(idx) {
+                        Some((cls, name, desc)) => Instruction::InvokeInterface {
+                            class_name: cls.to_string(),
+                            method_name: name.to_string(),
+                            descriptor: desc.to_string(),
+                            count,
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid MethodRef CP index {} for invokeinterface at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xBB => {
-                    let idx = read_u16(code, &mut pc);
-                    let cls = cp.get_class_name(idx).unwrap_or("");
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::New(
-                        cls.to_string(),
-                    )));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_class_name(idx) {
+                        Some(cls) => Instruction::New(cls.to_string()),
+                        None => Instruction::VerifyError(format!(
+                            "invalid Class CP index {} for new at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xBC => {
-                    let atype = read_u8(code, &mut pc);
+                    let atype = need!(try_read_u8(code, &mut pc));
                     intermediate.push(IntermediateInstr::Resolved(Instruction::NewArray(atype)));
                 }
                 0xBD => {
-                    let idx = read_u16(code, &mut pc);
-                    let cls = cp.get_class_name(idx).unwrap_or("");
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::ANewArray(
-                        cls.to_string(),
-                    )));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_class_name(idx) {
+                        Some(cls) => Instruction::ANewArray(cls.to_string()),
+                        None => Instruction::VerifyError(format!(
+                            "invalid Class CP index {} for anewarray at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xBE => intermediate.push(IntermediateInstr::Resolved(Instruction::ArrayLength)),
                 0xBF => intermediate.push(IntermediateInstr::Resolved(Instruction::AThrow)),
                 0xC0 => {
-                    let idx = read_u16(code, &mut pc);
-                    let cls = cp.get_class_name(idx).unwrap_or("");
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::CheckCast(
-                        cls.to_string(),
-                    )));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_class_name(idx) {
+                        Some(cls) => Instruction::CheckCast(cls.to_string()),
+                        None => Instruction::VerifyError(format!(
+                            "invalid Class CP index {} for checkcast at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xC1 => {
-                    let idx = read_u16(code, &mut pc);
-                    let cls = cp.get_class_name(idx).unwrap_or("");
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::InstanceOf(
-                        cls.to_string(),
-                    )));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let instr = match cp.get_class_name(idx) {
+                        Some(cls) => Instruction::InstanceOf(cls.to_string()),
+                        None => Instruction::VerifyError(format!(
+                            "invalid Class CP index {} for instanceof at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xC2 => intermediate.push(IntermediateInstr::Resolved(Instruction::MonitorEnter)),
                 0xC3 => intermediate.push(IntermediateInstr::Resolved(Instruction::MonitorExit)),
                 0xC4 => {
                     // Wide instruction
-                    let sub_op = read_u8(code, &mut pc);
-                    let idx = read_u16(code, &mut pc);
+                    let sub_op = need!(try_read_u8(code, &mut pc));
+                    let idx = need!(try_read_u16(code, &mut pc));
                     match sub_op {
                         0x15 => {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::ILoad(idx)))
@@ -704,7 +842,7 @@ impl Predecoder {
                             intermediate.push(IntermediateInstr::Resolved(Instruction::AStore(idx)))
                         }
                         0x84 => {
-                            let const_val = read_i16(code, &mut pc) as i32;
+                            let const_val = need!(try_read_i16(code, &mut pc)) as i32;
                             intermediate.push(IntermediateInstr::Resolved(Instruction::IInc {
                                 index: idx,
                                 const_val,
@@ -718,17 +856,23 @@ impl Predecoder {
                     }
                 }
                 0xC5 => {
-                    let idx = read_u16(code, &mut pc);
-                    let dimensions = read_u8(code, &mut pc);
-                    let cls = cp.get_class_name(idx).unwrap_or("");
-                    intermediate.push(IntermediateInstr::Resolved(Instruction::MultiANewArray {
-                        class_name: cls.to_string(),
-                        dimensions,
-                    }));
+                    let idx = need!(try_read_u16(code, &mut pc));
+                    let dimensions = need!(try_read_u8(code, &mut pc));
+                    let instr = match cp.get_class_name(idx) {
+                        Some(cls) => Instruction::MultiANewArray {
+                            class_name: cls.to_string(),
+                            dimensions,
+                        },
+                        None => Instruction::VerifyError(format!(
+                            "invalid Class CP index {} for multianewarray at pc {}",
+                            idx, cur_pc
+                        )),
+                    };
+                    intermediate.push(IntermediateInstr::Resolved(instr));
                 }
                 0xC8 | 0xC9 => {
                     // Goto_w or Jsr_w
-                    let offset = read_i32(code, &mut pc);
+                    let offset = need!(try_read_i32(code, &mut pc));
                     intermediate.push(IntermediateInstr::Branch(
                         opcode,
                         RawTarget::Offset(cur_pc as i32 + offset),
@@ -825,14 +969,22 @@ impl Predecoder {
             Some(ConstantPoolEntry::Integer(v)) => Instruction::LdcInt(*v),
             Some(ConstantPoolEntry::Float(v)) => Instruction::LdcFloat(*v),
             Some(ConstantPoolEntry::StringRef { string_index }) => {
-                let s = cp.get_utf8(*string_index).unwrap_or("");
-                Instruction::LdcString(s.to_string())
+                match cp.get_utf8(*string_index) {
+                    Some(s) => Instruction::LdcString(s.to_string()),
+                    None => Instruction::VerifyError(format!(
+                        "invalid StringRef utf8 index {} in ldc #{}",
+                        string_index, idx
+                    )),
+                }
             }
-            Some(ConstantPoolEntry::Class { name_index }) => {
-                let s = cp.get_utf8(*name_index).unwrap_or("");
-                Instruction::LdcClass(s.to_string())
-            }
-            _ => Instruction::InvalidOpcode(0x12),
+            Some(ConstantPoolEntry::Class { name_index }) => match cp.get_utf8(*name_index) {
+                Some(s) => Instruction::LdcClass(s.to_string()),
+                None => Instruction::VerifyError(format!(
+                    "invalid Class utf8 index {} in ldc #{}",
+                    name_index, idx
+                )),
+            },
+            _ => Instruction::VerifyError(format!("invalid ldc constant pool index #{}", idx)),
         }
     }
 
@@ -840,7 +992,7 @@ impl Predecoder {
         match cp.entries.get(idx as usize) {
             Some(ConstantPoolEntry::Long(v)) => Instruction::LdcLong(*v),
             Some(ConstantPoolEntry::Double(v)) => Instruction::LdcDouble(*v),
-            _ => Instruction::InvalidOpcode(0x14),
+            _ => Instruction::VerifyError(format!("invalid ldc2_w constant pool index #{}", idx)),
         }
     }
 }

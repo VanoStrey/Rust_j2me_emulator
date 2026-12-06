@@ -1,14 +1,15 @@
 use j2me_core::heap::object::ObjectId;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskScheduleType {
     OneShot,
     FixedDelay,
     FixedRate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskState {
     Virgin,
     Scheduled,
@@ -16,7 +17,7 @@ pub enum TaskState {
     Cancelled,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimerTaskEntry {
     pub task_id: ObjectId,
     pub next_execution_time: u64,
@@ -26,14 +27,14 @@ pub struct TimerTaskEntry {
     pub last_scheduled_time: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimerEntry {
     pub timer_id: ObjectId,
     pub tasks: Vec<TimerTaskEntry>,
     pub cancelled: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TimerManager {
     timers: HashMap<ObjectId, TimerEntry>,
     task_to_timer: HashMap<ObjectId, ObjectId>,

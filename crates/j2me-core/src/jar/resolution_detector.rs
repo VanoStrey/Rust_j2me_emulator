@@ -338,11 +338,6 @@ impl ResolutionDetector {
             }
         }
 
-        // 3. If prioritized has at least one plausible resolution, use the most frequent or maximum
-        if let Some(&(w, h)) = prioritized_dims.iter().max_by_key(|(w, h)| w * h) {
-            return Some((w, h));
-        }
-
         None
     }
 

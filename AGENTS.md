@@ -11,13 +11,14 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 
 | User Feature / Area | Markup / UI | Styles / Shaders | Logic / Crate Implementation | Contracts / Types |
 |---|---|---|---|---|
-| **JVM Bytecode Interpreter (CLDC 1.1)** | — | — | `crates/j2me-core/src/vm/interpreter.rs` | `crates/j2me-core/src/vm/instruction.rs`, `frame.rs` |
-| **ClassFile Parser & Modified UTF-8** | — | — | `crates/j2me-core/src/classfile/reader.rs`, `constant_pool.rs` | `crates/j2me-core/src/classfile/types.rs` |
-| **ClassLoader & Hierarchy (`BUILTIN_SUPERS`)** | — | — | `crates/j2me-core/src/vm/class_loader.rs` | `crates/j2me-core/src/classfile/types.rs` |
+| **JVM Bytecode Interpreter (CLDC 1.1)** | — | — | `crates/j2me-core/src/vm/interpreter.rs` (`ExecutionObserver`, `NoopObserver`) | `crates/j2me-core/src/vm/instruction.rs`, `frame.rs` (`method_id`, `prev_pc`) |
+| **ClassFile Parser & Modified UTF-8** | — | — | `crates/j2me-core/src/classfile/reader.rs`, `constant_pool.rs`, `attributes.rs` | `crates/j2me-core/src/classfile/types.rs` |
+| **ClassLoader & Hierarchy (`BUILTIN_SUPERS`)** | — | — | `crates/j2me-core/src/vm/class_loader.rs` (`PredecodedMethod::method_id`, `has_known_class`) | `crates/j2me-core/src/classfile/types.rs` |
 | **Cooperative Green Threads & Monitors** | — | — | `crates/j2me-core/src/threads/scheduler.rs`, `green_thread.rs` | `ThreadId`, `ThreadState`, `MonitorState` |
 | **Mark-and-Sweep GC & Heap Object Pool** | — | — | `crates/j2me-core/src/gc/mod.rs`, `crates/j2me-core/src/heap/object.rs` | `crates/j2me-core/src/heap/value.rs` (`ObjectId`, `JavaValue`) |
 | **JAR/ZIP & Manifest/JAD Resolution Detector** | — | — | `crates/j2me-core/src/jar/jar_loader.rs`, `manifest.rs`, `resolution_detector.rs` | `JarArchive`, `Manifest`, `ResolutionProfile` |
 | **MIDP 2.0 / Nokia / M3G Native Bridge** | — | — | `crates/j2me-stdlib/src/bridge/native_bridge.rs` | `crates/j2me-stdlib/src/bridge/context.rs` (`VmContext`) |
+| **White-Box Perception & Edge Coverage** | — | — | `crates/j2me-stdlib/src/bridge/whitebox.rs`, `emulator.rs` | `WhiteBoxState`, `WhiteBoxSnapshot`, `UiSnapshot`, `EdgeCoverageBitmap` |
 | **Emulator Lifecycle, Tick & Save-States** | — | — | `crates/j2me-stdlib/src/emulator.rs` | `J2meEmulator`, `EmulatorSaveState` (`J2SS`) |
 | **2D Graphics, Sprites, Fonts & JPEG/PNG** | — | — | `crates/j2me-stdlib/src/midp/lcdui/graphics.rs`, `image.rs`, `font.rs`, `nokia/direct_graphics.rs` | `Graphics`, `Image`, `PixelBuffer`, `DirectGraphics` |
 | **3D Software Engine (JSR-184 M3G & Mascot v3)** | — | — | `crates/j2me-stdlib/src/m3d/mod.rs` | `SoftwareRenderer3D`, `Mat4`, `Vertex3D`, `MascotUtil3D` |
@@ -25,7 +26,8 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 | **RecordStore (RMS) Persistence** | — | — | `crates/j2me-stdlib/src/midp/rms/record_store.rs` | `RmsManager`, `RecordStore` |
 | **WASM C-ABI Exports & Memory Safety** | `web/index.html`, `market_ui/wasm/j2me_wasm.js` | — | `crates/j2me-wasm/src/lib.rs` | `WasmState` (`thread_local! RefCell`), `#[no_mangle] extern "C"` |
 | **Portal Integration Bridge (`j2me_market`)** | `/Users/foolvan/Desktop/j2me_market/market_ui/index.html` | — | `/Users/foolvan/Desktop/j2me_market/market_ui/js/emulator/WasmBridge.js`, `wasm/j2me_wasm.js` | `WasmEmulatorProvider`, `window.J2MEWasm` |
-| **CLI Harness, Batch Audit & Fuzzing** | — | — | `crates/j2me-cli/src/main.rs`, `market.rs`, `gui_server.rs`, `fuzzer/anomaly_sentinel.rs` | `AnomalySentinel`, `RuntimeObservabilityReport` |
+| **CLI Harness, Go-Explore & Fuzzing** | — | — | `crates/j2me-cli/src/main.rs` (`explore`, `fuzz`), `market.rs`, `gui_server.rs`, `fuzzer/{explorer.rs,anomaly_sentinel.rs}` | `ExploreSummary`, `FrontierCell`, `AnomalySentinel`, `RuntimeObservabilityReport` |
+| **Native Stdio MCP Server (`--mcp`)** | `docs/mcp_config_snippet.json` | — | `crates/j2me-cli/src/mcp/{mod.rs,protocol.rs,tools.rs}` | `McpServer`, `McpSession`, 9 MCP tools (`emu_*`) |
 | **Omega Specs & Compliance Matrix** | `docs/00..04_*.md` | — | `scripts/generate_spec_matrix.py`, `scripts/agent_check.sh` | `OMEGA-1..5`, `G-01..G-08`, `STG1..5` |
 
 ---

@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[test]
 fn test_auto_healing_recorded_and_prevents_false_pass() {
     let mut heap = Heap::new();
-    let cl = ClassLoader::new();
+    let mut cl = ClassLoader::new();
 
     // Setup caller and callee frames
     let parent_frame = Frame::new(
@@ -42,7 +42,7 @@ fn test_auto_healing_recorded_and_prevents_false_pass() {
     thread.call_stack.push(child_frame);
 
     let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &cl, exc_id);
+    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &mut cl, exc_id);
 
     // Auto-healing continues execution
     assert!(matches!(step_res, StepResult::Continue));
@@ -176,7 +176,7 @@ fn test_input_delivered_vs_input_affected_game_state_distinction() {
 #[test]
 fn test_guest_exception_preserves_full_stack_trace_and_bytecode_pc() {
     let mut heap = Heap::new();
-    let cl = ClassLoader::new();
+    let mut cl = ClassLoader::new();
 
     let root_frame = Frame::new(
         "com/game/App".to_string(),
@@ -191,7 +191,7 @@ fn test_guest_exception_preserves_full_stack_trace_and_bytecode_pc() {
     let mut thread = GreenThread::new(ThreadId(1), "main".to_string(), root_frame, None);
 
     let exc_id = heap.alloc_instance("java/lang/IllegalArgumentException");
-    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &cl, exc_id);
+    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &mut cl, exc_id);
 
     // When stack depth == 1, uncaught athrow returns UnhandledException
     assert!(matches!(step_res, StepResult::UnhandledException(_)));
@@ -241,7 +241,7 @@ fn test_sprite_set_transform_preserves_reference_pixel_position() {
 #[test]
 fn test_strict_mode_prevents_auto_healing_and_returns_unhandled_exception() {
     let mut heap = Heap::new();
-    let cl = ClassLoader::new();
+    let mut cl = ClassLoader::new();
 
     let parent_frame = Frame::new(
         "com/game/Engine".to_string(),
@@ -270,7 +270,7 @@ fn test_strict_mode_prevents_auto_healing_and_returns_unhandled_exception() {
     thread.call_stack.push(child_frame);
 
     let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &cl, exc_id);
+    let step_res = Interpreter::handle_athrow(&mut thread, &mut heap, &mut cl, exc_id);
 
     // In strict mode, Auto-Healing MUST NOT intervene: it must return UnhandledException
     assert!(

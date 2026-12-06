@@ -801,6 +801,7 @@ fn test_phase48_acc_synchronized_method_monitors_contract() {
         // Predecode synchronized method TestSync.syncMethod:()V
         // Bytecode: aload_0; ldc2_w 10L; invokevirtual wait(J)V; aload_0; invokevirtual notifyAll()V; return
         let sync_method = PredecodedMethod {
+            method_id: 1,
             class_name: "TestSync".to_string(),
             name: "syncMethod".to_string(),
             descriptor: "()V".to_string(),
@@ -888,6 +889,7 @@ fn test_phase48_acc_synchronized_method_monitors_contract() {
 
         // Predecode unsynchronized method TestSync.unsyncMethod:()V
         let unsync_method = PredecodedMethod {
+            method_id: 2,
             class_name: "TestSync".to_string(),
             name: "unsyncMethod".to_string(),
             descriptor: "()V".to_string(),
@@ -970,6 +972,7 @@ fn test_phase48_acc_synchronized_method_monitors_contract() {
         emu.is_running = true;
 
         let static_sync_method = PredecodedMethod {
+            method_id: 3,
             class_name: "TestSync".to_string(),
             name: "staticSync".to_string(),
             descriptor: "()V".to_string(),
@@ -1028,6 +1031,7 @@ fn test_phase48_acc_synchronized_method_monitors_contract() {
         emu.is_running = true;
 
         let sync_throw_method = PredecodedMethod {
+            method_id: 4,
             class_name: "TestSync".to_string(),
             name: "syncThrow".to_string(),
             descriptor: "()V".to_string(),
@@ -3685,6 +3689,7 @@ fn test_lifecycle_shownotify_called_before_first_paint() {
     // Define custom canvas class: MyCanvas extends javax/microedition/lcdui/Canvas
     // showNotify sets a static field flag to 42
     let show_method = PredecodedMethod {
+        method_id: 5,
         class_name: "MyCanvas".to_string(),
         name: "showNotify".to_string(),
         descriptor: "()V".to_string(),
@@ -3706,6 +3711,7 @@ fn test_lifecycle_shownotify_called_before_first_paint() {
 
     // paint divides by MyCanvas.shown: if shown == 0, throws ArithmeticException!
     let paint_method = PredecodedMethod {
+        method_id: 6,
         class_name: "MyCanvas".to_string(),
         name: "paint".to_string(),
         descriptor: "(Ljavax/microedition/lcdui/Graphics;)V".to_string(),
@@ -3807,6 +3813,7 @@ fn test_class_new_instance_invokes_default_constructor() {
 
     // Define DynamicTarget.<init>()V that sets field "initialized" to 999
     let init_method = PredecodedMethod {
+        method_id: 7,
         class_name: "DynamicTarget".to_string(),
         name: "<init>".to_string(),
         descriptor: "()V".to_string(),
@@ -4237,6 +4244,7 @@ fn test_phase57_universal_stub_fallback_vendor_apis() {
     let mut cl = ClassLoader::new();
     let mut scheduler = Scheduler::new(1000);
     let mut context = VmContext::new(240, 320, 44100);
+    context.strict_mode = false; // Explicitly exercise legacy non-strict vendor stub fallback
 
     // 1. Siemens vibrator (void method)
     let res_void = NativeBridge::dispatch(
@@ -4493,7 +4501,7 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
     use j2me_core::vm::interpreter::{Interpreter, StepResult};
 
     let mut heap = Heap::new();
-    let cl = ClassLoader::new();
+    let mut cl = ClassLoader::new();
 
     // 1. Verify Uncaught Athrow Auto-Healing across nested frames
     // Parent frame: descriptor "()I", caller pc 0
@@ -4524,7 +4532,7 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
     thread.call_stack.push(child_frame);
 
     let exc_id = heap.alloc_instance("java/lang/RuntimeException");
-    let res = Interpreter::handle_athrow(&mut thread, &mut heap, &cl, exc_id);
+    let res = Interpreter::handle_athrow(&mut thread, &mut heap, &mut cl, exc_id);
 
     // Verify it auto-heals: pops child frame, deposits default int (0) in parent frame, continues!
     assert!(matches!(res, StepResult::Continue));
@@ -4711,6 +4719,7 @@ fn test_phase511_frame_pacing_one_repaint_per_tick() {
 
     // Define Dummy Canvas with paint method
     let paint_method = PredecodedMethod {
+        method_id: 8,
         class_name: "PacedCanvas".to_string(),
         name: "paint".to_string(),
         descriptor: "(Ljavax/microedition/lcdui/Graphics;)V".to_string(),
@@ -4815,6 +4824,1742 @@ fn test_phase511_frame_pacing_one_repaint_per_tick() {
         "Exactly 7 paints must execute across 7 ticks (1 paint per tick)"
     );
 }
+
+#[test]
+fn test_cycle1_printstream_getclass_falls_through_to_object() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let ps_id = heap.alloc_instance("java/io/PrintStream");
+    let res = NativeBridge::dispatch(
+        "java/io/PrintStream",
+        "getClass",
+        "()Ljava/lang/Class;",
+        Some(ps_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .expect("PrintStream.getClass must not error");
+
+    let cls_obj = res
+        .expect("PrintStream.getClass must return Class object, not void")
+        .as_object()
+        .unwrap()
+        .expect("Class object must be non-null");
+    let cls_name = heap.get_string_utf8(
+        heap.get_field(cls_obj, "name")
+            .as_object()
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(cls_name.as_deref(), Some("java.io.PrintStream"));
+}
+
+#[test]
+fn test_cycle2_item_does_not_shadow_choicegroup_or_textfield() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    // ChoiceGroup must not be shadowed by StringItem/Item
+    let cg_id = heap.alloc_instance("javax/microedition/lcdui/ChoiceGroup");
+    let cg_label = heap.alloc_string("Difficulty");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "<init>",
+        "(Ljava/lang/String;I)V",
+        Some(cg_id),
+        &[JavaValue::Object(Some(cg_label)), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let opt0 = heap.alloc_string("Easy");
+    let opt1 = heap.alloc_string("Hard");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "append",
+        "(Ljava/lang/String;Ljavax/microedition/lcdui/Image;)I",
+        Some(cg_id),
+        &[JavaValue::Object(Some(opt0)), JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "append",
+        "(Ljava/lang/String;Ljavax/microedition/lcdui/Image;)I",
+        Some(cg_id),
+        &[JavaValue::Object(Some(opt1)), JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "setSelectedIndex",
+        "(IZ)V",
+        Some(cg_id),
+        &[JavaValue::Int(1), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let sel = NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "getSelectedIndex",
+        "()I",
+        Some(cg_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .expect("ChoiceGroup.getSelectedIndex must return I")
+    .as_int()
+    .unwrap();
+    assert_eq!(sel, 1);
+
+    // TextField must not be shadowed by StringItem/Item
+    let tf_id = heap.alloc_instance("javax/microedition/lcdui/TextField");
+    let tf_label = heap.alloc_string("Name");
+    let tf_init = heap.alloc_string("Player1");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/TextField",
+        "<init>",
+        "(Ljava/lang/String;Ljava/lang/String;II)V",
+        Some(tf_id),
+        &[
+            JavaValue::Object(Some(tf_label)),
+            JavaValue::Object(Some(tf_init)),
+            JavaValue::Int(32),
+            JavaValue::Int(0),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let got_str_id = NativeBridge::dispatch(
+        "javax/microedition/lcdui/TextField",
+        "getString",
+        "()Ljava/lang/String;",
+        Some(tf_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .expect("TextField.getString must return String")
+    .as_object()
+    .unwrap()
+    .unwrap();
+    assert_eq!(heap.get_string_utf8(got_str_id).as_deref(), Some("Player1"));
+    assert!(
+        !context.string_items.contains_key(&cg_id) && !context.string_items.contains_key(&tf_id),
+        "ChoiceGroup/TextField must not register spurious StringItemState entries"
+    );
+}
+
+#[test]
+fn test_cycle2_random_subclass_and_integer_byte_short() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    cl.define_class(j2me_core::classfile::class_file::ClassFile {
+        magic: 0xCAFEBABE,
+        minor_version: 0,
+        major_version: 47,
+        constant_pool: j2me_core::classfile::constant_pool::ConstantPool {
+            entries: vec![j2me_core::classfile::constant_pool::ConstantPoolEntry::Empty],
+        },
+        access_flags: 0x0001,
+        this_class: "com/test/FastRandom".to_string(),
+        super_class: Some("java/util/Random".to_string()),
+        interfaces: vec![],
+        fields: vec![],
+        methods: vec![],
+        attributes: vec![],
+    });
+
+    let rng = heap.alloc_instance("com/test/FastRandom");
+    NativeBridge::dispatch(
+        "com/test/FastRandom",
+        "<init>",
+        "(J)V",
+        Some(rng),
+        &[JavaValue::Long(12345)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let v_int = NativeBridge::dispatch(
+        "com/test/FastRandom",
+        "nextInt",
+        "(I)I",
+        Some(rng),
+        &[JavaValue::Int(100)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .expect("Random subclass nextInt(I)I must return int")
+    .as_int()
+    .unwrap();
+    assert!((0..100).contains(&v_int));
+
+    let v_long = NativeBridge::dispatch(
+        "com/test/FastRandom",
+        "nextLong",
+        "()J",
+        Some(rng),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .expect("Random subclass nextLong()J must return long")
+    .as_long()
+    .unwrap();
+    let _ = v_long;
+    assert_eq!(context.unhandled_native_calls, 0);
+
+    // Integer.byteValue / shortValue
+    let int_obj = heap.alloc_instance("java/lang/Integer");
+    heap.set_field(int_obj, "value", JavaValue::Int(300));
+    let bv = NativeBridge::dispatch(
+        "java/lang/Integer",
+        "byteValue",
+        "()B",
+        Some(int_obj),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(bv, 44);
+    let sv = NativeBridge::dispatch(
+        "java/lang/Integer",
+        "shortValue",
+        "()S",
+        Some(int_obj),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(sv, 300);
+}
+
+#[test]
+fn test_cycle2_graphics_stroke_grayscale_and_nokia_triangle() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let g_id = heap.alloc_instance("javax/microedition/lcdui/Graphics");
+    context.get_or_create_graphics(g_id, GraphicsTarget::Display);
+
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "setStrokeStyle",
+        "(I)V",
+        Some(g_id),
+        &[JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let style = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getStrokeStyle",
+        "()I",
+        Some(g_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(style, 1);
+
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "setGrayScale",
+        "(I)V",
+        Some(g_id),
+        &[JavaValue::Int(0x80)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let gray = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getGrayScale",
+        "()I",
+        Some(g_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(gray, 0x80);
+
+    // DirectGraphics fillTriangle
+    let img_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+    context
+        .images
+        .insert(img_id, Image::new_mutable_with_color(32, 32, 0));
+    let img_g = heap.alloc_instance("javax/microedition/lcdui/Graphics");
+    context.get_or_create_graphics(img_g, GraphicsTarget::Image(img_id));
+    let dg_id = NativeBridge::dispatch(
+        "com/nokia/mid/ui/DirectUtils",
+        "getDirectGraphics",
+        "(Ljavax/microedition/lcdui/Graphics;)Lcom/nokia/mid/ui/DirectGraphics;",
+        None,
+        &[JavaValue::Object(Some(img_g))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    NativeBridge::dispatch(
+        "com/nokia/mid/ui/DirectGraphics",
+        "fillTriangle",
+        "(IIIIIII)V",
+        Some(dg_id),
+        &[
+            JavaValue::Int(2),
+            JavaValue::Int(2),
+            JavaValue::Int(28),
+            JavaValue::Int(2),
+            JavaValue::Int(15),
+            JavaValue::Int(28),
+            JavaValue::Int(0xFFFF0000u32 as i32),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let non_zero = context.images[&img_id]
+        .pixels
+        .iter()
+        .filter(|&&p| p != 0)
+        .count();
+    assert!(non_zero > 50, "DirectGraphics.fillTriangle must rasterize pixels");
+}
+
+#[test]
+fn test_cycle2_m3g_mesh_submesh_arrays_and_graphics3d_properties() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let props = NativeBridge::dispatch(
+        "javax/microedition/m3g/Graphics3D",
+        "getProperties",
+        "()Ljava/util/Hashtable;",
+        None,
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .expect("Graphics3D.getProperties must return Hashtable");
+    let props_id = props.as_object().unwrap().expect("Hashtable non-null");
+    let key_lights = heap.alloc_string("maxLights");
+    let lights_val = NativeBridge::dispatch(
+        "java/util/Hashtable",
+        "get",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        Some(props_id),
+        &[JavaValue::Object(Some(key_lights))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .expect("maxLights entry must exist");
+    assert_eq!(heap.get_field(lights_val, "value").as_int().unwrap(), 8);
+
+    // Multi-submesh Mesh with IndexBuffer[] and Appearance[]
+    let vb = heap.alloc_instance("javax/microedition/m3g/VertexBuffer");
+    let ib0 = heap.alloc_instance("javax/microedition/m3g/TriangleStripArray");
+    let ib1 = heap.alloc_instance("javax/microedition/m3g/TriangleStripArray");
+    let ap0 = heap.alloc_instance("javax/microedition/m3g/Appearance");
+    let ap1 = heap.alloc_instance("javax/microedition/m3g/Appearance");
+    let ap2 = heap.alloc_instance("javax/microedition/m3g/Appearance");
+    let ib_arr = heap.alloc_array(ArrayData::Reference(vec![Some(ib0), Some(ib1)]));
+    let ap_arr = heap.alloc_array(ArrayData::Reference(vec![Some(ap0), Some(ap1)]));
+
+    let mesh = heap.alloc_instance("javax/microedition/m3g/Mesh");
+    NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "<init>",
+        "(Ljavax/microedition/m3g/VertexBuffer;[Ljavax/microedition/m3g/IndexBuffer;[Ljavax/microedition/m3g/Appearance;)V",
+        Some(mesh),
+        &[
+            JavaValue::Object(Some(vb)),
+            JavaValue::Object(Some(ib_arr)),
+            JavaValue::Object(Some(ap_arr)),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+
+    let submeshes = NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "getSubmeshCount",
+        "()I",
+        Some(mesh),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(submeshes, 2);
+
+    let got_ap0 = NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "getAppearance",
+        "(I)Ljavax/microedition/m3g/Appearance;",
+        Some(mesh),
+        &[JavaValue::Int(0)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    assert_eq!(got_ap0, ap0, "getAppearance(0) must return element 0, not Appearance[]");
+
+    NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "setAppearance",
+        "(ILjavax/microedition/m3g/Appearance;)V",
+        Some(mesh),
+        &[JavaValue::Int(1), JavaValue::Object(Some(ap2))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let got_ap1 = NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "getAppearance",
+        "(I)Ljavax/microedition/m3g/Appearance;",
+        Some(mesh),
+        &[JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    assert_eq!(got_ap1, ap2);
+}
+
+#[test]
+fn test_cycle2_samsung_audioclip_and_nokia_sound_listener() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let clip = heap.alloc_instance("com/samsung/util/AudioClip");
+    let midi_hdr = heap.alloc_array(ArrayData::Byte(vec![
+        b'M' as i8, b'T' as i8, b'h' as i8, b'd' as i8, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
+    ]));
+    NativeBridge::dispatch(
+        "com/samsung/util/AudioClip",
+        "<init>",
+        "(I[BII)V",
+        Some(clip),
+        &[
+            JavaValue::Int(3),
+            JavaValue::Object(Some(midi_hdr)),
+            JavaValue::Int(0),
+            JavaValue::Int(14),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "com/samsung/util/AudioClip",
+        "play",
+        "(II)V",
+        Some(clip),
+        &[JavaValue::Int(1), JavaValue::Int(5)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert!(context.audio_api_invoked);
+    assert!(context.players.contains_key(&clip));
+
+    let lcd = NativeBridge::dispatch(
+        "com/samsung/util/LCDLight",
+        "isSupported",
+        "()Z",
+        None,
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(lcd, 1);
+
+    let nokia_snd = heap.alloc_instance("com/nokia/mid/sound/Sound");
+    NativeBridge::dispatch(
+        "com/nokia/mid/sound/Sound",
+        "setSoundListener",
+        "(Lcom/nokia/mid/sound/SoundListener;)V",
+        Some(nokia_snd),
+        &[JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_cycle2_step_result_error_updates_vm_exception_telemetry() {
+    use j2me_core::vm::instruction::Instruction;
+
+    let mut emu = j2me_stdlib::emulator::J2meEmulator::new(240, 320, 44100);
+    emu.is_running = true;
+    emu.set_whitebox_enabled(true);
+
+    // PutField on an empty operand stack triggers StepResult::Error("Operand stack underflow")
+    let broken_frame = Frame::new(
+        "BrokenGame".to_string(),
+        "run".to_string(),
+        "()V".to_string(),
+        Arc::new(vec![
+            Instruction::PutField {
+                class_name: "BrokenGame".to_string(),
+                field_name: "score".to_string(),
+                descriptor: "I".to_string(),
+            },
+            Instruction::Return,
+        ]),
+        1,
+        2,
+        Vec::new(),
+        Arc::new(HashMap::new()),
+    );
+    emu.scheduler.spawn("BrokenThread", broken_frame, None);
+    emu.tick(33.3);
+
+    assert!(
+        emu.context.exception_telemetry.vm_errors_count >= 1,
+        "VM StepResult::Error must increment vm_errors_count"
+    );
+    assert!(
+        emu.context.exception_telemetry.last_vm_error.is_some(),
+        "VM StepResult::Error must populate last_vm_error"
+    );
+    assert!(
+        emu.context.exception_telemetry.last_uncaught.is_some(),
+        "VM StepResult::Error must populate last_uncaught telemetry"
+    );
+    let wb = emu.whitebox_snapshot();
+    assert!(
+        wb.recent_exceptions
+            .iter()
+            .any(|e| e.exception_class == "VMExecutionError"),
+        "White-box snapshot must record VMExecutionError"
+    );
+}
+
+#[test]
+fn test_cycle3_midlet_notify_destroyed_halts_emulator_and_clears_ui_queue() {
+    use j2me_core::vm::instruction::Instruction;
+
+    let mut emu = j2me_stdlib::emulator::J2meEmulator::new(240, 320, 44100);
+    emu.is_running = true;
+
+    let midlet = emu.heap.alloc_instance("javax/microedition/midlet/MIDlet");
+    let canvas = emu.heap.alloc_instance("javax/microedition/lcdui/Canvas");
+    emu.midlet_obj = Some(midlet);
+    emu.context.current_displayable = Some(canvas);
+    emu.context.ui_queue.post_call_serially(canvas);
+
+    // Call MIDlet.notifyDestroyed(), followed by a PutField with empty stack that would error if execution continued.
+    let frame = Frame::new(
+        "TestMidlet".to_string(),
+        "quit".to_string(),
+        "()V".to_string(),
+        Arc::new(vec![
+            Instruction::ALoad(0),
+            Instruction::InvokeVirtual {
+                class_name: "javax/microedition/midlet/MIDlet".to_string(),
+                method_name: "notifyDestroyed".to_string(),
+                descriptor: "()V".to_string(),
+            },
+            Instruction::PutField {
+                class_name: "TestMidlet".to_string(),
+                field_name: "canvas".to_string(),
+                descriptor: "Ljava/lang/Object;".to_string(),
+            },
+            Instruction::Return,
+        ]),
+        1,
+        2,
+        Vec::new(),
+        Arc::new(HashMap::new()),
+    );
+    let tid = emu.scheduler.spawn("TestMidlet-quit", frame, None);
+    let _ = tid;
+    emu.scheduler.threads[0].call_stack[0].set_local(0, JavaValue::Object(Some(midlet)));
+
+    emu.tick(16.67);
+
+    assert!(!emu.is_running, "notifyDestroyed must halt emulator");
+    assert!(emu.context.is_destroyed, "is_destroyed must be set");
+    assert!(
+        emu.context.ui_queue.is_empty(),
+        "notifyDestroyed must clear pending UI queue"
+    );
+    assert_eq!(
+        emu.context.exception_telemetry.vm_errors_count, 0,
+        "No instructions must execute in the tick after notifyDestroyed"
+    );
+
+    let saved = emu.export_savestate();
+    let mut restored = j2me_stdlib::emulator::J2meEmulator::new(240, 320, 44100);
+    restored.import_savestate(&saved).unwrap();
+    assert!(restored.context.is_destroyed);
+    assert!(!restored.tick(16.67));
+}
+
+#[test]
+fn test_cycle3_call_serially_self_reschedule_paces_once_per_tick() {
+    use j2me_core::classfile::class_file::ACC_PUBLIC;
+    use j2me_core::vm::class_loader::PredecodedMethod;
+    use j2me_core::vm::instruction::Instruction;
+
+    let mut emu = j2me_stdlib::emulator::J2meEmulator::new(240, 320, 44100);
+    emu.is_running = true;
+
+    // run(): count += 1; Display.getDisplay(null).callSerially(this); return;
+    let run_method = PredecodedMethod {
+        method_id: 42,
+        class_name: "SeriallyLoop".to_string(),
+        name: "run".to_string(),
+        descriptor: "()V".to_string(),
+        access_flags: ACC_PUBLIC,
+        max_locals: 1,
+        max_stack: 4,
+        instructions: Arc::new(vec![
+            Instruction::GetStatic {
+                class_name: "SeriallyLoop".to_string(),
+                field_name: "ticks".to_string(),
+                descriptor: "I".to_string(),
+            },
+            Instruction::IConst(1),
+            Instruction::IAdd,
+            Instruction::PutStatic {
+                class_name: "SeriallyLoop".to_string(),
+                field_name: "ticks".to_string(),
+                descriptor: "I".to_string(),
+            },
+            Instruction::AConstNull,
+            Instruction::InvokeStatic {
+                class_name: "javax/microedition/lcdui/Display".to_string(),
+                method_name: "getDisplay".to_string(),
+                descriptor: "(Ljavax/microedition/midlet/MIDlet;)Ljavax/microedition/lcdui/Display;".to_string(),
+            },
+            Instruction::ALoad(0),
+            Instruction::InvokeVirtual {
+                class_name: "javax/microedition/lcdui/Display".to_string(),
+                method_name: "callSerially".to_string(),
+                descriptor: "(Ljava/lang/Runnable;)V".to_string(),
+            },
+            Instruction::Return,
+        ]),
+        pc_map: Arc::new(HashMap::new()),
+        exception_table: Vec::new(),
+    };
+    emu.class_loader.predecoded_methods.insert(
+        ("SeriallyLoop".to_string(), "run".to_string(), "()V".to_string()),
+        Arc::new(run_method),
+    );
+    emu.class_loader
+        .set_static("SeriallyLoop", "ticks", "I", JavaValue::Int(0));
+
+    let runner = emu.heap.alloc_instance("SeriallyLoop");
+    emu.context.ui_queue.post_call_serially(runner);
+
+    for expected in 1..=5 {
+        emu.tick(16.67);
+        let val = emu
+            .class_loader
+            .get_static("SeriallyLoop", "ticks", "I")
+            .as_int()
+            .unwrap_or(-1);
+        assert_eq!(
+            val, expected,
+            "callSerially self-rescheduling runnable must execute once per display tick"
+        );
+    }
+}
+
+#[test]
+fn test_cycle3_class_for_name_array_of_jar_class_and_platform_stubs() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    cl.define_class(j2me_core::classfile::class_file::ClassFile {
+        magic: 0xCAFEBABE,
+        minor_version: 0,
+        major_version: 47,
+        constant_pool: j2me_core::classfile::constant_pool::ConstantPool {
+            entries: vec![j2me_core::classfile::constant_pool::ConstantPoolEntry::Empty],
+        },
+        access_flags: 0x0001,
+        this_class: "TreeNode".to_string(),
+        super_class: Some("java/lang/Object".to_string()),
+        interfaces: vec![],
+        fields: vec![],
+        methods: vec![],
+        attributes: vec![],
+    });
+
+    let arr_str = heap.alloc_string("[LTreeNode;");
+    let cls_arr_obj = NativeBridge::dispatch(
+        "java/lang/Class",
+        "forName",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        None,
+        &[JavaValue::Object(Some(arr_str))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .expect("Class.forName('[LTreeNode;') must resolve known app class array")
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    let got_name = NativeBridge::dispatch(
+        "java/lang/Class",
+        "getName",
+        "()Ljava/lang/String;",
+        Some(cls_arr_obj),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    assert_eq!(heap.get_string_utf8(got_name).as_deref(), Some("[LTreeNode;"));
+
+    let bt_str = heap.alloc_string("javax.bluetooth.DiscoveryAgent");
+    let bt_cls = NativeBridge::dispatch(
+        "java/lang/Class",
+        "forName",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        None,
+        &[JavaValue::Object(Some(bt_str))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .expect("Class.forName('javax.bluetooth.DiscoveryAgent') must succeed");
+    assert!(matches!(bt_cls, Some(JavaValue::Object(Some(_)))));
+
+    let missing_arr = heap.alloc_string("[LNonExistentCustomClass;");
+    let missing_res = NativeBridge::dispatch(
+        "java/lang/Class",
+        "forName",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        None,
+        &[JavaValue::Object(Some(missing_arr))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    );
+    assert!(missing_res.is_err());
+    assert!(missing_res
+        .unwrap_err()
+        .contains("ClassNotFoundException"));
+}
+
+#[test]
+fn test_cycle3_datefield_handles_set_get_date() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let df = heap.alloc_instance("javax/microedition/lcdui/DateField");
+    let lbl = heap.alloc_string("Reminder");
+    let dt = heap.alloc_instance("java/util/Date");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/DateField",
+        "<init>",
+        "(Ljava/lang/String;I)V",
+        Some(df),
+        &[JavaValue::Object(Some(lbl)), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/DateField",
+        "setDate",
+        "(Ljava/util/Date;)V",
+        Some(df),
+        &[JavaValue::Object(Some(dt))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let got_dt = NativeBridge::dispatch(
+        "javax/microedition/lcdui/DateField",
+        "getDate",
+        "()Ljava/util/Date;",
+        Some(df),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap();
+    assert_eq!(got_dt, Some(dt));
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_cycle4_j2ss_savestate_preserves_timers_and_prevents_reschedule_collision() {
+    let mut emu = j2me_stdlib::J2meEmulator::new(240, 320, 44100);
+    let timer_id = emu.heap.alloc_instance("java/util/Timer");
+
+    // Export savestate before allocating and scheduling the task (like a Go-Explore frontier cell).
+    let snap = emu.export_savestate();
+
+    // Branch A allocates a TimerTask and schedules it.
+    let task_id_before = emu.heap.alloc_instance("java/util/TimerTask");
+    emu.context
+        .timers
+        .schedule(timer_id, task_id_before, 100, Some(50), false, 0)
+        .expect("initial schedule must succeed");
+    assert_eq!(emu.context.timers.active_tasks_count(), 1);
+
+    // Roll back to the pre-schedule frontier cell.
+    emu.import_savestate(&snap).expect("import_savestate must succeed");
+    assert_eq!(
+        emu.context.timers.active_tasks_count(),
+        0,
+        "Restoring J2SS must roll back TimerManager state so future branches don't collide on ObjectId"
+    );
+
+    // Branch B allocates the same ObjectId for a new TimerTask and schedules it.
+    let task_id_branch_b = emu.heap.alloc_instance("java/util/TimerTask");
+    assert_eq!(task_id_branch_b, task_id_before);
+    emu.context
+        .timers
+        .schedule(timer_id, task_id_branch_b, 100, Some(50), false, 0)
+        .expect("re-scheduling after J2SS rollback must not throw IllegalStateException");
+    assert_eq!(emu.context.timers.active_tasks_count(), 1);
+
+    // Also verify active timers are preserved across save/restore when saved *after* scheduling.
+    let snap_with_timer = emu.export_savestate();
+    emu.context.timers.cancel_timer(timer_id);
+    assert_eq!(emu.context.timers.active_tasks_count(), 0);
+    emu.import_savestate(&snap_with_timer)
+        .expect("import_savestate with active timer must succeed");
+    assert_eq!(emu.context.timers.active_tasks_count(), 1);
+}
+
+#[test]
+fn test_cycle4_graphics_color_component_and_display_color_getters() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let img_id = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Image",
+        "createImage",
+        "(II)Ljavax/microedition/lcdui/Image;",
+        None,
+        &[JavaValue::Int(16), JavaValue::Int(16)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    let g_id = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Image",
+        "getGraphics",
+        "()Ljavax/microedition/lcdui/Graphics;",
+        Some(img_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "setColor",
+        "(III)V",
+        Some(g_id),
+        &[JavaValue::Int(0x12), JavaValue::Int(0xAB), JavaValue::Int(0xEF)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+
+    let r = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getRedComponent",
+        "()I",
+        Some(g_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    let g = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getGreenComponent",
+        "()I",
+        Some(g_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    let b = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getBlueComponent",
+        "()I",
+        Some(g_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    let disp = NativeBridge::dispatch(
+        "javax/microedition/lcdui/Graphics",
+        "getDisplayColor",
+        "(I)I",
+        Some(g_id),
+        &[JavaValue::Int(0xFF12_ABEF_u32 as i32)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+
+    assert_eq!(r, 0x12);
+    assert_eq!(g, 0xAB);
+    assert_eq!(b, 0xEF);
+    assert_eq!(disp, 0x0012_ABEF);
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_wave2_hashtable_subclass_m3g_references_and_timezone() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    // 1. Hashtable subclass dispatch
+    cl.define_class(j2me_core::classfile::class_file::ClassFile {
+        magic: 0xCAFEBABE,
+        minor_version: 0,
+        major_version: 47,
+        constant_pool: j2me_core::classfile::constant_pool::ConstantPool {
+            entries: vec![j2me_core::classfile::constant_pool::ConstantPoolEntry::Empty],
+        },
+        access_flags: 0x0001,
+        this_class: "pkg/MyHashtable".to_string(),
+        super_class: Some("java/util/Hashtable".to_string()),
+        interfaces: vec![],
+        fields: vec![],
+        methods: vec![],
+        attributes: vec![],
+    });
+    let ht = heap.alloc_instance("pkg/MyHashtable");
+    NativeBridge::dispatch(
+        "pkg/MyHashtable",
+        "<init>",
+        "()V",
+        Some(ht),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let k = heap.alloc_string("k1");
+    let v = heap.alloc_string("v1");
+    NativeBridge::dispatch(
+        "pkg/MyHashtable",
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        Some(ht),
+        &[JavaValue::Object(Some(k)), JavaValue::Object(Some(v))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let got = NativeBridge::dispatch(
+        "pkg/MyHashtable",
+        "get",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        Some(ht),
+        &[JavaValue::Object(Some(k))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap();
+    assert_eq!(got, Some(v));
+
+    // 2. TimeZone.getTimeZone
+    let tz_name = heap.alloc_string("GMT");
+    let tz = NativeBridge::dispatch(
+        "java/util/TimeZone",
+        "getTimeZone",
+        "(Ljava/lang/String;)Ljava/util/TimeZone;",
+        None,
+        &[JavaValue::Object(Some(tz_name))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    let tz_id = NativeBridge::dispatch(
+        "java/util/TimeZone",
+        "getID",
+        "()Ljava/lang/String;",
+        Some(tz),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+    assert_eq!(heap.get_string_utf8(tz_id).as_deref(), Some("GMT"));
+
+    // 3. M3G World.getReferences & duplicate
+    let world = heap.alloc_instance("javax/microedition/m3g/World");
+    let mesh = heap.alloc_instance("javax/microedition/m3g/Mesh");
+    context.m3g_children.insert(world, vec![mesh]);
+    let refs_arr = heap.alloc_array(ArrayData::Reference(vec![None; 4]));
+    let ref_cnt = NativeBridge::dispatch(
+        "javax/microedition/m3g/World",
+        "getReferences",
+        "([Ljavax/microedition/m3g/Object3D;)I",
+        Some(world),
+        &[JavaValue::Object(Some(refs_arr))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(ref_cnt, 1);
+    let dup = NativeBridge::dispatch(
+        "javax/microedition/m3g/World",
+        "duplicate",
+        "()Ljavax/microedition/m3g/Object3D;",
+        Some(world),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap();
+    assert!(dup.is_some());
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_wave3_character_digit_midlet_resumerequest_and_gamecanvas_paint() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    // 1. Character.digit / isLowerCase / isUpperCase / forDigit
+    let d_hex = NativeBridge::dispatch(
+        "java/lang/Character",
+        "digit",
+        "(CI)I",
+        None,
+        &[JavaValue::Int('f' as i32), JavaValue::Int(16)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(d_hex, 15);
+
+    let is_low = NativeBridge::dispatch(
+        "java/lang/Character",
+        "isLowerCase",
+        "(C)Z",
+        None,
+        &[JavaValue::Int('a' as i32)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(is_low, 1);
+
+    // 2. MIDlet.resumeRequest
+    cl.define_class(j2me_core::classfile::class_file::ClassFile {
+        magic: 0xCAFEBABE,
+        minor_version: 0,
+        major_version: 47,
+        constant_pool: j2me_core::classfile::constant_pool::ConstantPool {
+            entries: vec![j2me_core::classfile::constant_pool::ConstantPoolEntry::Empty],
+        },
+        access_flags: 0x0001,
+        this_class: "gfa/MainMIDlet".to_string(),
+        super_class: Some("javax/microedition/midlet/MIDlet".to_string()),
+        interfaces: vec![],
+        fields: vec![],
+        methods: vec![],
+        attributes: vec![],
+    });
+    let mid = heap.alloc_instance("gfa/MainMIDlet");
+    NativeBridge::dispatch(
+        "gfa/MainMIDlet",
+        "resumeRequest",
+        "()V",
+        Some(mid),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+
+    // 3. GameCanvas.paint(Graphics)
+    let gc_obj = heap.alloc_instance("javax/microedition/lcdui/game/GameCanvas");
+    context
+        .game_canvas_buffers
+        .insert(gc_obj, vec![0xFF11_2233; 240 * 320]);
+    let g_id = heap.alloc_instance("javax/microedition/lcdui/Graphics");
+    context.graphics_contexts.insert(
+        g_id,
+        j2me_stdlib::bridge::context::GraphicsContext {
+            graphics: j2me_stdlib::midp::lcdui::graphics::Graphics::new(240, 320),
+            target: j2me_stdlib::bridge::context::GraphicsTarget::Display,
+        },
+    );
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/game/GameCanvas",
+        "paint",
+        "(Ljavax/microedition/lcdui/Graphics;)V",
+        Some(gc_obj),
+        &[JavaValue::Object(Some(g_id))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert_eq!(context.framebuffer[0], 0xFF11_2233);
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_wave8_thread_getname_choicegroup_flags_background_crop_and_stubs() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    // 1. Thread.getName
+    let th_id = heap.alloc_instance("java/lang/Thread");
+    let res = NativeBridge::dispatch(
+        "java/lang/Thread",
+        "getName",
+        "()Ljava/lang/String;",
+        Some(th_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let name_id = res.unwrap().as_object().unwrap().unwrap();
+    assert_eq!(heap.get_string_utf8(name_id).as_deref(), Some("Thread"));
+
+    // 2. ChoiceGroup.getSelectedFlags
+    let cg_id = heap.alloc_instance("javax/microedition/lcdui/ChoiceGroup");
+    let s1 = heap.alloc_string("A");
+    let s2 = heap.alloc_string("B");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "<init>",
+        "(Ljava/lang/String;I)V",
+        Some(cg_id),
+        &[JavaValue::Object(Some(s1)), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "append",
+        "(Ljava/lang/String;Ljavax/microedition/lcdui/Image;)I",
+        Some(cg_id),
+        &[JavaValue::Object(Some(s1)), JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "append",
+        "(Ljava/lang/String;Ljavax/microedition/lcdui/Image;)I",
+        Some(cg_id),
+        &[JavaValue::Object(Some(s2)), JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "setSelectedIndex",
+        "(IZ)V",
+        Some(cg_id),
+        &[JavaValue::Int(1), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let flags_arr = heap.alloc_array(j2me_core::heap::object::ArrayData::Byte(vec![0, 0]));
+    let cnt = NativeBridge::dispatch(
+        "javax/microedition/lcdui/ChoiceGroup",
+        "getSelectedFlags",
+        "([Z)I",
+        Some(cg_id),
+        &[JavaValue::Object(Some(flags_arr))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert_eq!(cnt, Some(JavaValue::Int(1)));
+
+    // 3. Background.setCrop + getCropX/Y/Width/Height
+    let bg_id = heap.alloc_instance("javax/microedition/m3g/Background");
+    NativeBridge::dispatch(
+        "javax/microedition/m3g/Background",
+        "setCrop",
+        "(IIII)V",
+        Some(bg_id),
+        &[
+            JavaValue::Int(10),
+            JavaValue::Int(20),
+            JavaValue::Int(100),
+            JavaValue::Int(200),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        NativeBridge::dispatch(
+            "javax/microedition/m3g/Background",
+            "getCropWidth",
+            "()I",
+            Some(bg_id),
+            &[],
+            &mut heap,
+            &mut cl,
+            &mut scheduler,
+            &mut context,
+            0,
+        )
+        .unwrap(),
+        Some(JavaValue::Int(100))
+    );
+
+    // 4. Display.setCurrentItem, MessageConnection.setMessageListener, Orientation, AudioClip, Muglet
+    let disp_id = heap.alloc_instance("javax/microedition/lcdui/Display");
+    let item_id = heap.alloc_instance("javax/microedition/lcdui/StringItem");
+    NativeBridge::dispatch(
+        "javax/microedition/lcdui/Display",
+        "setCurrentItem",
+        "(Ljavax/microedition/lcdui/Item;)V",
+        Some(disp_id),
+        &[JavaValue::Object(Some(item_id))],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let mc_id = heap.alloc_instance("javax/wireless/messaging/MessageConnection");
+    NativeBridge::dispatch(
+        "javax/wireless/messaging/MessageConnection",
+        "setMessageListener",
+        "(Ljavax/wireless/messaging/MessageListener;)V",
+        Some(mc_id),
+        &[JavaValue::NULL],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    NativeBridge::dispatch(
+        "com/nokia/mid/ui/orientation/Orientation",
+        "setAppOrientation",
+        "(I)V",
+        None,
+        &[JavaValue::Int(0)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        NativeBridge::dispatch(
+            "com/samsung/util/AudioClip",
+            "isSupported",
+            "()Z",
+            None,
+            &[],
+            &mut heap,
+            &mut cl,
+            &mut scheduler,
+            &mut context,
+            0,
+        )
+        .unwrap(),
+        Some(JavaValue::Int(1))
+    );
+    assert!(NativeBridge::dispatch(
+        "com/sprintpcs/util/Muglet",
+        "getMuglet",
+        "()Lcom/sprintpcs/util/Muglet;",
+        None,
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .is_some());
+    assert_eq!(context.unhandled_native_calls, 0);
+}
+
+#[test]
+fn test_m3g_loader_parses_sections_and_find_returns_typed_objects() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    // Build a minimal valid M3G file with Header (0) + Light(12, userID=2) + Mesh(14, userID=18)
+    let mut payload = Vec::new();
+    // Object 0: Header (type=0, len=4, payload=[1, 0, 0, 0])
+    payload.push(0);
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(&[1, 0, 0, 0]);
+    // Object 1: Light (type=12, len=4, userID=2)
+    payload.push(12);
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(&2i32.to_le_bytes());
+    // Object 2: Mesh (type=14, len=4, userID=18)
+    payload.push(14);
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(&18i32.to_le_bytes());
+
+    let total_len = (13 + payload.len()) as u32;
+    let uncomp_len = payload.len() as u32;
+    let mut m3g = b"\xabJSR184\xbb\r\n\x1a\n".to_vec();
+    m3g.push(0); // compression = 0 (uncompressed)
+    m3g.extend_from_slice(&total_len.to_le_bytes());
+    m3g.extend_from_slice(&uncomp_len.to_le_bytes());
+    m3g.extend_from_slice(&payload);
+    m3g.extend_from_slice(&0u32.to_le_bytes()); // checksum
+
+    let byte_arr = heap.alloc_array(j2me_core::heap::object::ArrayData::Byte(
+        m3g.into_iter().map(|b| b as i8).collect(),
+    ));
+    let res = NativeBridge::dispatch(
+        "javax/microedition/m3g/Loader",
+        "load",
+        "([BI)[Ljavax/microedition/m3g/Object3D;",
+        None,
+        &[JavaValue::Object(Some(byte_arr)), JavaValue::Int(0)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    let world_id = match heap.get(res) {
+        Some(j2me_core::heap::object::ObjectData::Array(
+            j2me_core::heap::object::ArrayData::Reference(v),
+        )) => v[0].unwrap(),
+        _ => panic!("Expected Object3D[]"),
+    };
+
+    let light_id = NativeBridge::dispatch(
+        "javax/microedition/m3g/World",
+        "find",
+        "(I)Ljavax/microedition/m3g/Object3D;",
+        Some(world_id),
+        &[JavaValue::Int(2)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    match heap.get(light_id) {
+        Some(j2me_core::heap::object::ObjectData::Instance(inst)) => {
+            assert_eq!(inst.class_name, "javax/microedition/m3g/Light");
+        }
+        other => panic!("Expected Light instance, got {:?}", other),
+    }
+
+    let mesh_id = NativeBridge::dispatch(
+        "javax/microedition/m3g/World",
+        "find",
+        "(I)Ljavax/microedition/m3g/Object3D;",
+        Some(world_id),
+        &[JavaValue::Int(18)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    let ap_id = NativeBridge::dispatch(
+        "javax/microedition/m3g/Mesh",
+        "getAppearance",
+        "(I)Ljavax/microedition/m3g/Appearance;",
+        Some(mesh_id),
+        &[JavaValue::Int(0)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    let mat_val = NativeBridge::dispatch(
+        "javax/microedition/m3g/Appearance",
+        "getMaterial",
+        "()Ljavax/microedition/m3g/Material;",
+        Some(ap_id),
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(mat_val, JavaValue::Object(Some(_))));
+}
+
+
+
+
+
 
 
 

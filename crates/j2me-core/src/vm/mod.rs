@@ -7,5 +7,5 @@ pub mod symbol;
 pub use class_loader::{parse_param_count, ClassLoader, PredecodedMethod};
 pub use frame::Frame;
 pub use instruction::{Instruction, Predecoder};
-pub use interpreter::{Interpreter, StepResult};
+pub use interpreter::{ClinitPrep, ExecutionObserver, Interpreter, NoopObserver, StepResult};
 pub use symbol::{FieldSlot, InstanceLayout, SymbolId, SymbolTable};

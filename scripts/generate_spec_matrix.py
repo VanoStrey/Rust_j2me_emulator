@@ -439,11 +439,14 @@ def evaluate_class_status(
     # Explicit PARTIAL detections from source code patterns
     if cls == "java/lang/Class":
         has_cnfe = "ClassNotFoundException" in combined_direct_body
+        has_inst_exc = "InstantiationException" in combined_direct_body
         hardcoded_isinstance = 'return Ok(Some(JavaValue::Int(1)));' in combined_direct_body
-        if not has_cnfe or hardcoded_isinstance:
+        if not has_cnfe or not has_inst_exc or hardcoded_isinstance:
             issues = []
             if not has_cnfe:
                 issues.append("`forName` never throws `ClassNotFoundException`")
+            if not has_inst_exc:
+                issues.append("`newInstance` missing `InstantiationException`")
             if hardcoded_isinstance:
                 issues.append("`isInstance` hardcoded to `1`")
             return ("PARTIAL", line_refs, cov_n, tot_n, "; ".join(issues))
@@ -452,6 +455,17 @@ def evaluate_class_status(
         sched_rs = (ROOT / "crates" / "j2me-core" / "src" / "threads" / "scheduler.rs").read_text(encoding="utf-8")
         if "honor_priority" not in sched_rs:
             return ("PARTIAL", line_refs, cov_n, tot_n, "Green threads work; priority scheduling ignored in Scheduler")
+        init_match = re.search(r'"<init>"\s*=>\s*\{(.*?)\n\s{16}\}', combined_direct_body, re.DOTALL)
+        start_match = re.search(r'"start"\s*=>\s*\{(.*?)\n\s{16}\}', combined_direct_body, re.DOTALL)
+        has_init_prio = bool(init_match and '"priority"' in init_match.group(1))
+        has_start_prio = bool(start_match and '"priority"' in start_match.group(1))
+        if not has_init_prio or not has_start_prio:
+            missing = []
+            if not has_init_prio:
+                missing.append("`<init>` does not inherit `priority`")
+            if not has_start_prio:
+                missing.append("`start` does not read `priority` field")
+            return ("PARTIAL", line_refs, cov_n, tot_n, "; ".join(missing))
 
     if cls == "javax/microedition/lcdui/Font":
         font_rs = (ROOT / "crates" / "j2me-stdlib" / "src" / "midp" / "lcdui" / "font.rs").read_text(encoding="utf-8")

@@ -21,6 +21,46 @@ pub enum ArrayCopyError {
 }
 
 #[inline]
+fn graphics_target_name(target: GraphicsTarget) -> &'static str {
+    match target {
+        GraphicsTarget::Display => "Display",
+        GraphicsTarget::GameCanvas(_) => "GameCanvas",
+        GraphicsTarget::Image(_) => "Image",
+    }
+}
+
+#[inline]
+fn is_builtin_interface(cls: &str) -> bool {
+    matches!(
+        cls,
+        "java/lang/Runnable"
+            | "java/util/Enumeration"
+            | "java/io/DataInput"
+            | "java/io/DataOutput"
+            | "javax/microedition/lcdui/CommandListener"
+            | "javax/microedition/lcdui/ItemStateListener"
+            | "javax/microedition/lcdui/ItemCommandListener"
+            | "com/nokia/mid/ui/DirectGraphics"
+            | "javax/microedition/media/Player"
+            | "javax/microedition/media/Control"
+            | "javax/microedition/media/PlayerListener"
+            | "javax/microedition/media/control/VolumeControl"
+            | "javax/microedition/media/control/ToneControl"
+            | "javax/microedition/rms/RecordEnumeration"
+            | "javax/microedition/rms/RecordFilter"
+            | "javax/microedition/rms/RecordComparator"
+            | "javax/microedition/rms/RecordListener"
+            | "javax/microedition/io/Connection"
+            | "javax/microedition/io/InputConnection"
+            | "javax/microedition/io/OutputConnection"
+            | "javax/microedition/io/StreamConnection"
+            | "javax/microedition/io/ContentConnection"
+            | "javax/microedition/io/HttpConnection"
+            | "javax/microedition/io/SocketConnection"
+    )
+}
+
+#[inline]
 pub(crate) fn with_graphics_target_mut<F>(context: &mut VmContext, target: GraphicsTarget, f: F)
 where
     F: FnOnce(&mut [u32]),
@@ -344,24 +384,34 @@ impl NativeBridge {
         if cls == "java/io/PrintStream" {
             match method_name {
                 "println" | "print" => {
-                    if let Some(arg) = args.first() {
-                        let text = match arg {
-                            JavaValue::Object(Some(id)) => heap
-                                .get_string_utf8(*id)
-                                .unwrap_or_else(|| format!("Object({:?})", id)),
-                            JavaValue::Object(None) => "null".to_string(),
-                            JavaValue::Int(v) => v.to_string(),
-                            JavaValue::Long(v) => v.to_string(),
-                            JavaValue::Float(v) => v.to_string(),
-                            JavaValue::Double(v) => v.to_string(),
-                        };
-                        println!("[STDOUT] {}", text);
-                    } else {
-                        println!("[STDOUT]");
+                    const MAX_STDOUT_LINES: u64 = 256;
+                    if context.stdout_lines_printed < MAX_STDOUT_LINES {
+                        context.stdout_lines_printed += 1;
+                        if let Some(arg) = args.first() {
+                            let text = match arg {
+                                JavaValue::Object(Some(id)) => heap
+                                    .get_string_utf8(*id)
+                                    .unwrap_or_else(|| format!("Object({:?})", id)),
+                                JavaValue::Object(None) => "null".to_string(),
+                                JavaValue::Int(v) => v.to_string(),
+                                JavaValue::Long(v) => v.to_string(),
+                                JavaValue::Float(v) => v.to_string(),
+                                JavaValue::Double(v) => v.to_string(),
+                            };
+                            println!("[STDOUT] {}", text);
+                        } else {
+                            println!("[STDOUT]");
+                        }
+                    } else if context.stdout_lines_printed == MAX_STDOUT_LINES {
+                        context.stdout_lines_printed += 1;
+                        println!("[STDOUT] ... (further guest stdout suppressed)");
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                "flush" | "close" | "write" => return Ok(None),
+                "checkError" => return Ok(Some(JavaValue::Int(0))),
+                // Fall through so Object methods (getClass, hashCode, equals, toString, wait/notify) dispatch normally.
+                _ => {}
             }
         }
 
@@ -648,26 +698,38 @@ impl NativeBridge {
                     };
                     let cls_name = heap.get_string_utf8(str_id).unwrap_or_default();
                     let norm = cls_name.replace('.', "/");
+                    let array_elem = if norm.starts_with('[') {
+                        let elem = norm.trim_start_matches('[');
+                        if elem.starts_with('L') && elem.ends_with(';') && elem.len() > 2 {
+                            Some(&elem[1..elem.len() - 1])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let mut exists = !norm.is_empty()
-                        && (class_loader.get_class(&norm).is_some()
-                            || class_loader
-                                .predecoded_methods
-                                .keys()
-                                .any(|(c, _, _)| c == &norm)
+                        && (class_loader.has_known_class(&norm)
+                            || array_elem
+                                .is_some_and(|e| class_loader.has_known_class(e))
                             || ClassLoader::is_supported_platform_class(&norm));
 
-                    if !exists && !norm.is_empty() && !norm.starts_with('[') {
-                        let entry_path = format!("{}.class", norm);
-                        let raw_bytes = context
-                            .jar
-                            .as_ref()
-                            .and_then(|jar| jar.get_entry(&entry_path).map(|b| b.to_vec()));
-                        if let Some(bytes) = raw_bytes {
-                            if let Ok(cf) =
-                                j2me_core::classfile::class_file::ClassFile::parse(&bytes)
-                            {
-                                class_loader.define_class(cf);
-                                exists = true;
+                    if !exists && !norm.is_empty() {
+                        if let Some(load_name) =
+                            array_elem.or((!norm.starts_with('[')).then_some(norm.as_str()))
+                        {
+                            let entry_path = format!("{}.class", load_name);
+                            let raw_bytes = context
+                                .jar
+                                .as_ref()
+                                .and_then(|jar| jar.get_entry(&entry_path).map(|b| b.to_vec()));
+                            if let Some(bytes) = raw_bytes {
+                                if let Ok(cf) =
+                                    j2me_core::classfile::class_file::ClassFile::parse(&bytes)
+                                {
+                                    class_loader.define_class(cf);
+                                    exists = true;
+                                }
                             }
                         }
                     }
@@ -679,37 +741,138 @@ impl NativeBridge {
                         return Err(format!("EXC:java/lang/ClassNotFoundException:{}", exc.0));
                     }
 
-                    let cls_obj = class_loader.get_or_create_class_object(heap, &norm);
-                    return Ok(Some(JavaValue::Object(Some(cls_obj))));
+                    if norm.starts_with('[') {
+                        let cls_obj = class_loader.get_or_create_class_object(heap, &norm);
+                        return Ok(Some(JavaValue::Object(Some(cls_obj))));
+                    }
+
+                    let owner_tid = scheduler
+                        .threads
+                        .get(thread_idx)
+                        .map(|t| t.id.0)
+                        .unwrap_or(0);
+                    match j2me_core::vm::interpreter::Interpreter::prepare_clinit_frames(
+                        owner_tid,
+                        class_loader,
+                        &norm,
+                    ) {
+                        j2me_core::vm::interpreter::ClinitPrep::Erroneous => {
+                            let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
+                            let msg_id = heap.alloc_string(&cls_name);
+                            heap.set_field(exc, "detailMessage", JavaValue::Object(Some(msg_id)));
+                            return Err(format!("EXC:java/lang/NoClassDefFoundError:{}", exc.0));
+                        }
+                        j2me_core::vm::interpreter::ClinitPrep::YieldWait => {
+                            if let Some(t) = scheduler.threads.get_mut(thread_idx) {
+                                if let Some(caller) = t.current_frame_mut() {
+                                    caller.push(JavaValue::Object(Some(str_id)));
+                                    if caller.pc > 0 {
+                                        caller.pc -= 1;
+                                    }
+                                }
+                                t.on_yield();
+                                t.state = ThreadState::Ready;
+                            }
+                            return Ok(None);
+                        }
+                        j2me_core::vm::interpreter::ClinitPrep::Frames(frames) => {
+                            let cls_obj = class_loader.get_or_create_class_object(heap, &norm);
+                            if let Some(t) = scheduler.threads.get_mut(thread_idx) {
+                                if let Some(caller) = t.current_frame_mut() {
+                                    caller.push(JavaValue::Object(Some(cls_obj)));
+                                }
+                                t.call_stack.extend(frames);
+                                return Ok(None);
+                            }
+                            return Ok(Some(JavaValue::Object(Some(cls_obj))));
+                        }
+                        j2me_core::vm::interpreter::ClinitPrep::Ready => {
+                            let cls_obj = class_loader.get_or_create_class_object(heap, &norm);
+                            return Ok(Some(JavaValue::Object(Some(cls_obj))));
+                        }
+                    }
                 }
                 "newInstance" => {
-                    let target_class = receiver
-                        .and_then(|id| {
-                            heap.get_field(id, "target_class")
+                    let Some(rec_id) = receiver else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                    };
+                    let target_class = heap
+                        .get_field(rec_id, "target_class")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .or_else(|| {
+                            heap.get_field(rec_id, "name")
                                 .as_object()
                                 .ok()
                                 .flatten()
-                        })
-                        .and_then(|id| heap.get_string_utf8(id))
-                        .or_else(|| {
-                            receiver
-                                .and_then(|id| {
-                                    heap.get_field(id, "name").as_object().ok().flatten()
-                                })
                                 .and_then(|id| heap.get_string_utf8(id))
                                 .map(|s| s.replace('.', "/"))
                         })
                         .unwrap_or_else(|| "java/lang/Object".to_string());
-                    let new_id = heap.alloc_instance(&target_class);
-                    let has_init = if let Some(init_method) =
-                        class_loader.find_method(&target_class, "<init>", "()V")
-                    {
-                        if !init_method.is_native() {
-                            if let Some(caller_frame) =
-                                scheduler.threads[thread_idx].current_frame_mut()
-                            {
-                                caller_frame.push(JavaValue::Object(Some(new_id)));
+
+                    let is_iface_or_abs = target_class.starts_with('[')
+                        || is_builtin_interface(&target_class)
+                        || class_loader.get_class(&target_class).is_some_and(|cf| {
+                            cf.access_flags
+                                & (j2me_core::classfile::class_file::ACC_INTERFACE
+                                    | j2me_core::classfile::class_file::ACC_ABSTRACT)
+                                != 0
+                        });
+                    if is_iface_or_abs {
+                        let exc = heap.alloc_instance("java/lang/InstantiationException");
+                        let msg_id = heap.alloc_string(&target_class);
+                        heap.set_field(exc, "detailMessage", JavaValue::Object(Some(msg_id)));
+                        return Err(format!("EXC:java/lang/InstantiationException:{}", exc.0));
+                    }
+
+                    let owner_tid = scheduler
+                        .threads
+                        .get(thread_idx)
+                        .map(|t| t.id.0)
+                        .unwrap_or(0);
+                    let clinit_frames =
+                        match j2me_core::vm::interpreter::Interpreter::prepare_clinit_frames(
+                            owner_tid,
+                            class_loader,
+                            &target_class,
+                        ) {
+                            j2me_core::vm::interpreter::ClinitPrep::Erroneous => {
+                                let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
+                                let msg_id = heap.alloc_string(&target_class);
+                                heap.set_field(exc, "detailMessage", JavaValue::Object(Some(msg_id)));
+                                return Err(format!("EXC:java/lang/NoClassDefFoundError:{}", exc.0));
                             }
+                            j2me_core::vm::interpreter::ClinitPrep::YieldWait => {
+                                if let Some(t) = scheduler.threads.get_mut(thread_idx) {
+                                    if let Some(caller) = t.current_frame_mut() {
+                                        caller.push(JavaValue::Object(Some(rec_id)));
+                                        if caller.pc > 0 {
+                                            caller.pc -= 1;
+                                        }
+                                    }
+                                    t.on_yield();
+                                    t.state = ThreadState::Ready;
+                                }
+                                return Ok(None);
+                            }
+                            j2me_core::vm::interpreter::ClinitPrep::Ready => Vec::new(),
+                            j2me_core::vm::interpreter::ClinitPrep::Frames(frames) => frames,
+                        };
+
+                    let layout = class_loader.get_instance_layout(&target_class);
+                    let new_id = if layout.is_empty() {
+                        heap.alloc_instance(&target_class)
+                    } else {
+                        heap.alloc_instance_with_layout(&target_class, &layout)
+                    };
+
+                    let init_frame_opt = class_loader
+                        .find_method(&target_class, "<init>", "()V")
+                        .filter(|m| !m.is_native())
+                        .map(|init_method| {
                             let mut new_frame = Frame::new(
                                 target_class.clone(),
                                 "<init>".to_string(),
@@ -719,21 +882,26 @@ impl NativeBridge {
                                 init_method.max_stack,
                                 init_method.exception_table.clone(),
                                 Arc::clone(&init_method.pc_map),
-                            );
+                            )
+                            .with_method_id(init_method.method_id);
                             new_frame.set_local(0, JavaValue::Object(Some(new_id)));
                             if init_method.is_synchronized() {
                                 new_frame.sync_monitor = Some(new_id);
                             }
-                            scheduler.threads[thread_idx].call_stack.push(new_frame);
-                            true
-                        } else {
-                            false
+                            new_frame
+                        });
+
+                    if init_frame_opt.is_some() || !clinit_frames.is_empty() {
+                        if let Some(t) = scheduler.threads.get_mut(thread_idx) {
+                            if let Some(caller_frame) = t.current_frame_mut() {
+                                caller_frame.push(JavaValue::Object(Some(new_id)));
+                            }
+                            if let Some(init_frame) = init_frame_opt {
+                                t.call_stack.push(init_frame);
+                            }
+                            t.call_stack.extend(clinit_frames);
+                            return Ok(None);
                         }
-                    } else {
-                        false
-                    };
-                    if has_init {
-                        return Ok(None);
                     }
                     return Ok(Some(JavaValue::Object(Some(new_id))));
                 }
@@ -816,35 +984,7 @@ impl NativeBridge {
                         .map(|cf| {
                             cf.access_flags & j2me_core::classfile::class_file::ACC_INTERFACE != 0
                         })
-                        .unwrap_or_else(|| {
-                            matches!(
-                                self_cls.as_str(),
-                                "java/lang/Runnable"
-                                    | "java/util/Enumeration"
-                                    | "java/io/DataInput"
-                                    | "java/io/DataOutput"
-                                    | "javax/microedition/lcdui/CommandListener"
-                                    | "javax/microedition/lcdui/ItemStateListener"
-                                    | "javax/microedition/lcdui/ItemCommandListener"
-                                    | "com/nokia/mid/ui/DirectGraphics"
-                                    | "javax/microedition/media/Player"
-                                    | "javax/microedition/media/Control"
-                                    | "javax/microedition/media/PlayerListener"
-                                    | "javax/microedition/media/control/VolumeControl"
-                                    | "javax/microedition/media/control/ToneControl"
-                                    | "javax/microedition/rms/RecordEnumeration"
-                                    | "javax/microedition/rms/RecordFilter"
-                                    | "javax/microedition/rms/RecordComparator"
-                                    | "javax/microedition/rms/RecordListener"
-                                    | "javax/microedition/io/Connection"
-                                    | "javax/microedition/io/InputConnection"
-                                    | "javax/microedition/io/OutputConnection"
-                                    | "javax/microedition/io/StreamConnection"
-                                    | "javax/microedition/io/ContentConnection"
-                                    | "javax/microedition/io/HttpConnection"
-                                    | "javax/microedition/io/SocketConnection"
-                            )
-                        });
+                        .unwrap_or_else(|| is_builtin_interface(&self_cls));
                     return Ok(Some(JavaValue::Int(if is_iface { 1 } else { 0 })));
                 }
                 "isArray" => {
@@ -917,6 +1057,16 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if let Some(r_id) = receiver {
+                        let existing_prio = heap.get_field(r_id, "priority").as_int().unwrap_or(0);
+                        if !(1..=10).contains(&existing_prio) {
+                            let inherited_prio = scheduler
+                                .threads
+                                .get(thread_idx)
+                                .map(|t| t.priority)
+                                .unwrap_or(5)
+                                .clamp(1, 10);
+                            heap.set_field(r_id, "priority", JavaValue::Int(inherited_prio));
+                        }
                         if let Some(target) = args.first() {
                             if let Ok(Some(obj_id)) = target.as_object() {
                                 let is_string = heap
@@ -961,16 +1111,33 @@ impl NativeBridge {
                                 run_m.max_stack,
                                 run_m.exception_table.clone(),
                                 Arc::clone(&run_m.pc_map),
-                            );
+                            )
+                            .with_method_id(run_m.method_id);
                             run_frame.set_local(0, JavaValue::Object(Some(target_obj)));
                             if run_m.is_synchronized() {
                                 run_frame.sync_monitor = Some(target_obj);
                             }
-                            let _new_tid = scheduler.spawn(
+                            let new_tid = scheduler.spawn(
                                 &format!("{}-run", target_cls),
                                 run_frame,
                                 Some(r_id),
                             );
+                            let heap_prio = heap.get_field(r_id, "priority").as_int().unwrap_or(0);
+                            let effective_prio = if (1..=10).contains(&heap_prio) {
+                                heap_prio
+                            } else {
+                                scheduler
+                                    .threads
+                                    .get(thread_idx)
+                                    .map(|t| t.priority)
+                                    .unwrap_or(5)
+                                    .clamp(1, 10)
+                            };
+                            if let Some(spawned) =
+                                scheduler.threads.iter_mut().find(|t| t.id == new_tid)
+                            {
+                                spawned.priority = effective_prio;
+                            }
                         }
                     }
                     return Ok(None);
@@ -1029,6 +1196,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "run" => return Ok(None),
                 "isAlive" => {
                     let alive = receiver
                         .map(|rid| {
@@ -1108,6 +1276,54 @@ impl NativeBridge {
                         .map(|t| t.priority)
                         .unwrap_or(5);
                     return Ok(Some(JavaValue::Int(fallback)));
+                }
+                "getName" => {
+                    let name = if let Some(rid) = receiver {
+                        if let Some(t) = scheduler
+                            .threads
+                            .iter()
+                            .find(|t| t.java_thread_obj == Some(rid))
+                        {
+                            t.name.clone()
+                        } else if let Some(s) = heap
+                            .get_field(rid, "name")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|sid| heap.get_string_utf8(sid))
+                        {
+                            s
+                        } else {
+                            "Thread".to_string()
+                        }
+                    } else {
+                        scheduler
+                            .threads
+                            .get(thread_idx)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| "Thread".to_string())
+                    };
+                    let s_id = heap.alloc_string(&name);
+                    return Ok(Some(JavaValue::Object(Some(s_id))));
+                }
+                "setName" => {
+                    if let Some(new_name) = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|sid| heap.get_string_utf8(sid))
+                    {
+                        if let Some(rid) = receiver {
+                            let s_id = heap.alloc_string(&new_name);
+                            heap.set_field(rid, "name", JavaValue::Object(Some(s_id)));
+                            for t in &mut scheduler.threads {
+                                if t.java_thread_obj == Some(rid) {
+                                    t.name = new_name.clone();
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
                 }
                 "activeCount" => {
                     let active = scheduler
@@ -1656,6 +1872,20 @@ impl NativeBridge {
                 "writeChar" => {
                     let c = args[0].as_int().unwrap_or(0) as u16;
                     Self::output_stream_write_bytes(heap, receiver, &[(c >> 8) as i8, c as i8]);
+                    return Ok(None);
+                }
+                "writeChars" => {
+                    let str_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let Some(s) = str_id.and_then(|id| heap.get_string_utf8(id)) else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Err(format!("EXC:java/lang/NullPointerException:{}", exc.0));
+                    };
+                    let mut out = Vec::with_capacity(s.len() * 2);
+                    for u in s.encode_utf16() {
+                        out.push((u >> 8) as i8);
+                        out.push(u as i8);
+                    }
+                    Self::output_stream_write_bytes(heap, receiver, &out);
                     return Ok(None);
                 }
                 "writeInt" => {
@@ -2486,7 +2716,8 @@ impl NativeBridge {
                                                         m.max_stack,
                                                         m.exception_table.clone(),
                                                         Arc::clone(&m.pc_map),
-                                                    );
+                                                    )
+                                                    .with_method_id(m.method_id);
                                                     to_string_frame.set_local(
                                                         0,
                                                         JavaValue::Object(Some(*oid)),
@@ -3029,6 +3260,36 @@ impl NativeBridge {
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(v)));
                 }
+                "byteValue" => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int((v as i8) as i32)));
+                }
+                "shortValue" => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int((v as i16) as i32)));
+                }
+                "longValue" => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Long(v as i64)));
+                }
+                "floatValue" => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Float(v as f32)));
+                }
+                "doubleValue" => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Double(v as f64)));
+                }
                 "valueOf" => {
                     let v = match args.first() {
                         Some(JavaValue::Int(i)) => *i,
@@ -3246,6 +3507,45 @@ impl NativeBridge {
                         .map(|ch| ch.is_ascii_digit())
                         .unwrap_or(false);
                     return Ok(Some(JavaValue::Int(if d { 1 } else { 0 })));
+                }
+                "isLowerCase" => {
+                    let c = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as u32;
+                    let low = std::char::from_u32(c)
+                        .map(|ch| ch.is_lowercase())
+                        .unwrap_or(false);
+                    return Ok(Some(JavaValue::Int(if low { 1 } else { 0 })));
+                }
+                "isUpperCase" => {
+                    let c = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as u32;
+                    let up = std::char::from_u32(c)
+                        .map(|ch| ch.is_uppercase())
+                        .unwrap_or(false);
+                    return Ok(Some(JavaValue::Int(if up { 1 } else { 0 })));
+                }
+                "digit" => {
+                    let c = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as u32;
+                    let radix = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(10);
+                    let res = if (2..=36).contains(&radix) {
+                        std::char::from_u32(c)
+                            .and_then(|ch| ch.to_digit(radix as u32))
+                            .map(|d| d as i32)
+                            .unwrap_or(-1)
+                    } else {
+                        -1
+                    };
+                    return Ok(Some(JavaValue::Int(res)));
+                }
+                "forDigit" => {
+                    let digit = args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                    let radix = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(10);
+                    let res = if (2..=36).contains(&radix) && (0..radix).contains(&digit) {
+                        std::char::from_digit(digit as u32, radix as u32)
+                            .map(|ch| ch as i32)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    return Ok(Some(JavaValue::Int(res)));
                 }
                 "parseShort" => {
                     let str_id = args.first().and_then(|v| v.as_object().ok()).flatten();
@@ -3623,7 +3923,7 @@ impl NativeBridge {
                     };
                     return Ok(Some(JavaValue::Int(val)));
                 }
-                "setTime" | "setTimeZone" => {
+                "setTime" | "setTimeZone" | "set" | "setTimeInMillis" => {
                     return Ok(None);
                 }
                 "getTime" => {
@@ -3639,6 +3939,43 @@ impl NativeBridge {
                 }
                 "getTimeInMillis" => {
                     return Ok(Some(JavaValue::Long(1792940000000i64)));
+                }
+                _ => {}
+            }
+        }
+
+        // 12b2. java/util/TimeZone
+        if cls == "java/util/TimeZone" || class_loader.is_instance_of(&cls, "java/util/TimeZone") {
+            match method_name {
+                "<init>" => return Ok(None),
+                "getDefault" | "getTimeZone" => {
+                    let tz_id = heap.alloc_instance("java/util/TimeZone");
+                    let id_str = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|id| heap.get_string_utf8(id))
+                        .unwrap_or_else(|| "UTC".to_string());
+                    let s_obj = heap.alloc_string(&id_str);
+                    heap.set_field(tz_id, "ID", JavaValue::Object(Some(s_obj)));
+                    return Ok(Some(JavaValue::Object(Some(tz_id))));
+                }
+                "getID" => {
+                    if let Some(r_id) = receiver {
+                        let id_val = heap.get_field(r_id, "ID");
+                        if matches!(id_val, JavaValue::Object(Some(_))) {
+                            return Ok(Some(id_val));
+                        }
+                    }
+                    let s_obj = heap.alloc_string("UTC");
+                    return Ok(Some(JavaValue::Object(Some(s_obj))));
+                }
+                "getRawOffset" | "getOffset" => return Ok(Some(JavaValue::Int(0))),
+                "useDaylightTime" => return Ok(Some(JavaValue::Int(0))),
+                "getAvailableIDs" => {
+                    let utc = heap.alloc_string("UTC");
+                    let arr = heap.alloc_array(ArrayData::Reference(vec![Some(utc)]));
+                    return Ok(Some(JavaValue::Object(Some(arr))));
                 }
                 _ => {}
             }
@@ -3681,7 +4018,7 @@ impl NativeBridge {
                     context.dates.insert(r_id, time);
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -3831,7 +4168,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -4258,7 +4595,7 @@ impl NativeBridge {
         }
 
         // 14. java/util/Hashtable
-        if cls == "java/util/Hashtable" {
+        if cls == "java/util/Hashtable" || class_loader.is_instance_of(&cls, "java/util/Hashtable") {
             match method_name {
                 "<init>" => {
                     if let Some(r_id) = receiver {
@@ -4525,7 +4862,22 @@ impl NativeBridge {
         }
 
         // 15. java/util/Random
-        if cls == "java/util/Random" {
+        if cls == "java/util/Random" || class_loader.is_instance_of(&cls, "java/util/Random") {
+            let next_bits = |bits: u32,
+                             heap: &mut Heap,
+                             receiver: Option<ObjectId>,
+                             context: &mut VmContext|
+             -> i32 {
+                let r_id = receiver.unwrap_or(ObjectId(0));
+                let mut seed = heap
+                    .get_field(r_id, "seed")
+                    .as_long()
+                    .unwrap_or(context.rng_seed as i64) as u64;
+                seed = (seed.wrapping_mul(0x5DEECE66D).wrapping_add(0xB)) & ((1u64 << 48) - 1);
+                heap.set_field(r_id, "seed", JavaValue::Long(seed as i64));
+                context.rng_seed = seed;
+                (seed >> (48 - bits.clamp(1, 32))) as i32
+            };
             match method_name {
                 "<init>" => {
                     let seed = args
@@ -4545,26 +4897,59 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "next" => {
+                    let bits = args.first().and_then(|v| v.as_int().ok()).unwrap_or(32) as u32;
+                    return Ok(Some(JavaValue::Int(next_bits(bits, heap, receiver, context))));
+                }
                 "nextInt" => {
-                    let r_id = receiver.unwrap_or(ObjectId(0));
-                    let mut seed =
-                        heap.get_field(r_id, "seed")
-                            .as_long()
-                            .unwrap_or(context.rng_seed as i64) as u64;
-                    // Standard Java LCG
-                    seed = (seed.wrapping_mul(0x5DEECE66D).wrapping_add(0xB)) & ((1u64 << 48) - 1);
-                    heap.set_field(r_id, "seed", JavaValue::Long(seed as i64));
-                    context.rng_seed = seed;
-
-                    let raw_val = (seed >> 17) as i32;
                     if let Some(first) = args.first() {
                         let n = first.as_int().unwrap_or(1);
                         if n <= 0 {
-                            return Ok(Some(JavaValue::Int(0)));
+                            let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                            return Err(format!(
+                                "EXC:java/lang/IllegalArgumentException:{}",
+                                exc.0
+                            ));
                         }
+                        let raw_val = next_bits(31, heap, receiver, context);
                         return Ok(Some(JavaValue::Int((raw_val % n).abs())));
                     }
-                    return Ok(Some(JavaValue::Int(raw_val)));
+                    return Ok(Some(JavaValue::Int(next_bits(32, heap, receiver, context))));
+                }
+                "nextLong" => {
+                    let hi = next_bits(32, heap, receiver, context) as i64;
+                    let lo = next_bits(32, heap, receiver, context) as i64;
+                    return Ok(Some(JavaValue::Long((hi << 32) | (lo & 0xFFFF_FFFF))));
+                }
+                "nextFloat" => {
+                    let v = (next_bits(24, heap, receiver, context) as u32) as f32 / ((1u32 << 24) as f32);
+                    return Ok(Some(JavaValue::Float(v)));
+                }
+                "nextDouble" => {
+                    let hi = (next_bits(26, heap, receiver, context) as u64) << 27;
+                    let lo = next_bits(27, heap, receiver, context) as u64;
+                    let v = (hi + lo) as f64 / ((1u64 << 53) as f64);
+                    return Ok(Some(JavaValue::Double(v)));
+                }
+                "nextBoolean" => {
+                    let b = next_bits(1, heap, receiver, context) != 0;
+                    return Ok(Some(JavaValue::Int(if b { 1 } else { 0 })));
+                }
+                "nextBytes" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let len = match heap.get(arr_id) {
+                            Some(ObjectData::Array(ArrayData::Byte(v))) => v.len(),
+                            _ => 0,
+                        };
+                        let mut bytes = Vec::with_capacity(len);
+                        for _ in 0..len {
+                            bytes.push(next_bits(8, heap, receiver, context) as i8);
+                        }
+                        if let Some(ObjectData::Array(ArrayData::Byte(v))) = heap.get_mut(arr_id) {
+                            v.copy_from_slice(&bytes);
+                        }
+                    }
+                    return Ok(None);
                 }
                 _ => {}
             }
@@ -4645,7 +5030,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -4677,7 +5062,7 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Long(t as i64)));
                 }
                 "run" => return Ok(None),
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -4708,9 +5093,20 @@ impl NativeBridge {
                 "checkPermission" => {
                     return Ok(Some(JavaValue::Int(1)));
                 }
-                "notifyDestroyed" | "notifyPaused" => {
+                "notifyDestroyed" => {
+                    context.is_destroyed = true;
+                    context.ui_queue.clear();
+                    context.deferred_call_serially.clear();
+                    for player in context.players.values_mut() {
+                        player.stop();
+                    }
                     return Ok(None);
                 }
+                "notifyPaused" => {
+                    context.is_app_paused = true;
+                    return Ok(None);
+                }
+                "resumeRequest" => return Ok(None),
                 _ => {}
             }
         }
@@ -4760,6 +5156,9 @@ impl NativeBridge {
 
                     if prev_dispable != dispable || was_paused {
                         if prev_dispable != dispable {
+                            if let Some(wb) = context.whitebox.as_mut() {
+                                wb.clear_frame_texts();
+                            }
                             context.ui_queue.canvas_changed(prev_dispable, dispable);
                             context.key_states = 0;
                             context.latched_key_states = 0;
@@ -4785,7 +5184,8 @@ impl NativeBridge {
                                             show_m.max_stack,
                                             show_m.exception_table.clone(),
                                             Arc::clone(&show_m.pc_map),
-                                        );
+                                        )
+                                        .with_method_id(show_m.method_id);
                                         show_frame.set_local(0, JavaValue::Object(Some(new_id)));
                                         if show_m.is_synchronized() {
                                             show_frame.sync_monitor = Some(new_id);
@@ -4815,7 +5215,8 @@ impl NativeBridge {
                                                 hide_m.max_stack,
                                                 hide_m.exception_table.clone(),
                                                 Arc::clone(&hide_m.pc_map),
-                                            );
+                                            )
+                                            .with_method_id(hide_m.method_id);
                                             hide_frame.set_local(0, JavaValue::Object(Some(old_id)));
                                             if hide_m.is_synchronized() {
                                                 hide_frame.sync_monitor = Some(old_id);
@@ -4833,6 +5234,20 @@ impl NativeBridge {
                     }
                     if let Some(disp_id) = dispable {
                         context.request_repaint(disp_id);
+                    }
+                    return Ok(None);
+                }
+                "setCurrentItem" => {
+                    if let Some(item_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some((&form_id, _)) = context
+                            .forms
+                            .iter()
+                            .find(|(_, f)| f.items.contains(&item_id))
+                        {
+                            context.is_app_paused = false;
+                            context.current_displayable = Some(form_id);
+                            context.request_repaint(form_id);
+                        }
                     }
                     return Ok(None);
                 }
@@ -4936,6 +5351,26 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "paint" => {
+                    if let (Some(canvas_id), Some(g_id)) = (
+                        receiver,
+                        args.first().and_then(|v| v.as_object().ok()).flatten(),
+                    ) {
+                        if let Some(buf) = context.game_canvas_buffers.get(&canvas_id).cloned() {
+                            let w = context.screen_width as usize;
+                            let h = context.screen_height as usize;
+                            if buf.len() == w * h {
+                                if let Some(gc) = context.graphics_contexts.get(&g_id) {
+                                    if matches!(gc.target, GraphicsTarget::Display) {
+                                        context.framebuffer.copy_from_slice(&buf);
+                                        context.screen_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
                 "serviceRepaints" => {
                     context.repaint_requested = false;
                     if context.repaints_this_tick >= context.max_repaints_per_tick {
@@ -4964,7 +5399,8 @@ impl NativeBridge {
                                     paint_m.max_stack,
                                     paint_m.exception_table.clone(),
                                     Arc::clone(&paint_m.pc_map),
-                                );
+                                )
+                                .with_method_id(paint_m.method_id);
                                 paint_frame.set_local(0, JavaValue::Object(Some(disp_id)));
                                 paint_frame.set_local(1, JavaValue::Object(Some(g_id)));
                                 if paint_m.is_synchronized() {
@@ -4991,7 +5427,8 @@ impl NativeBridge {
                                                 show_m.max_stack,
                                                 show_m.exception_table.clone(),
                                                 Arc::clone(&show_m.pc_map),
-                                            );
+                                            )
+                                            .with_method_id(show_m.method_id);
                                             show_frame.set_local(0, JavaValue::Object(Some(disp_id)));
                                             if show_m.is_synchronized() {
                                                 show_frame.sync_monitor = Some(disp_id);
@@ -5025,7 +5462,7 @@ impl NativeBridge {
                             (context.screen_height as i32) - (context.softkey_bar_height() as i32)
                         };
 
-                        if prev_mode != mode {
+                        if prev_mode != mode && context.current_displayable == Some(disp_id) {
                             if let Some(ObjectData::Instance(inst)) = heap.get(disp_id) {
                                 let cls = inst.class_name.clone();
                                 if let Some(m) = class_loader.find_method(&cls, "sizeChanged", "(II)V") {
@@ -5038,7 +5475,8 @@ impl NativeBridge {
                                         m.max_stack,
                                         m.exception_table.clone(),
                                         Arc::clone(&m.pc_map),
-                                    );
+                                    )
+                                    .with_method_id(m.method_id);
                                     frame.set_local(0, JavaValue::Object(Some(disp_id)));
                                     frame.set_local(1, JavaValue::Int(w));
                                     frame.set_local(2, JavaValue::Int(h));
@@ -5092,6 +5530,9 @@ impl NativeBridge {
                                                     );
                                             }
                                             context.screen_dirty = true;
+                                            if let Some(wb) = context.whitebox.as_mut() {
+                                                wb.commit_frame_texts();
+                                            }
                                             context.fb_publishes_count += 1;
                                             let new_hash = crate::bridge::context::hash_framebuffer(&context.framebuffer);
                                             if new_hash != context.last_framebuffer_hash {
@@ -5103,6 +5544,9 @@ impl NativeBridge {
                                 } else {
                                     context.framebuffer.copy_from_slice(src_buf);
                                     context.screen_dirty = true;
+                                    if let Some(wb) = context.whitebox.as_mut() {
+                                        wb.commit_frame_texts();
+                                    }
                                     context.fb_publishes_count += 1;
                                     let new_hash = crate::bridge::context::hash_framebuffer(&context.framebuffer);
                                     if new_hash != context.last_framebuffer_hash {
@@ -5196,17 +5640,59 @@ impl NativeBridge {
                 | "pointerReleased" | "pointerDragged" | "showNotify" | "hideNotify"
                 | "sizeChanged" => return Ok(None),
                 "setTitle" => {
-                    if let Some(this_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
-                        if !context.forms.contains_key(&this_id)
-                            && !context.lists.contains_key(&this_id)
-                            && !context.text_boxes.contains_key(&this_id)
-                        {
-                            return Ok(None);
+                    let is_screen_subclass = class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Form")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/List")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/TextBox")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Alert");
+                    if !is_screen_subclass {
+                        if let Some(r_id) = receiver {
+                            let title_val = args.first().copied().unwrap_or(JavaValue::NULL);
+                            heap.set_field(r_id, "title", title_val);
+                            context.screen_dirty = true;
                         }
-                    } else {
                         return Ok(None);
                     }
                 }
+                "getTitle" => {
+                    let is_screen_subclass = class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Form")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/List")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/TextBox")
+                        || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Alert");
+                    if !is_screen_subclass {
+                        let title_val = receiver
+                            .map(|r_id| heap.get_field(r_id, "title"))
+                            .unwrap_or(JavaValue::NULL);
+                        return Ok(Some(title_val));
+                    }
+                }
+                "setTicker" => {
+                    if let Some(r_id) = receiver {
+                        let ticker_val = args.first().copied().unwrap_or(JavaValue::NULL);
+                        heap.set_field(r_id, "ticker", ticker_val);
+                    }
+                    return Ok(None);
+                }
+                "getTicker" => {
+                    let ticker_val = receiver
+                        .map(|r_id| heap.get_field(r_id, "ticker"))
+                        .unwrap_or(JavaValue::NULL);
+                    return Ok(Some(ticker_val));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/lcdui/Ticker"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Ticker")
+        {
+            let r_id = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" | "setString" => {
+                    let s_val = args.first().copied().unwrap_or(JavaValue::NULL);
+                    heap.set_field(r_id, "string", s_val);
+                    return Ok(None);
+                }
+                "getString" => return Ok(Some(heap.get_field(r_id, "string"))),
                 _ => {}
             }
         }
@@ -5295,15 +5781,20 @@ impl NativeBridge {
                 "getType" => {
                     return Ok(Some(heap.get_field(r_id, "type")));
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
         if cls == "javax/microedition/lcdui/AlertType" {
-            return Ok(Some(JavaValue::Object(receiver)));
+            match method_name {
+                "playSound" => return Ok(Some(JavaValue::Int(1))),
+                _ => return Ok(Some(JavaValue::Object(receiver))),
+            }
         }
 
-        if cls == "javax/microedition/lcdui/Command" {
+        if cls == "javax/microedition/lcdui/Command"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Command")
+        {
             match method_name {
                 "<init>" => {
                     if let Some(r_id) = receiver {
@@ -5331,7 +5822,7 @@ impl NativeBridge {
                     let r_id = receiver.unwrap_or(ObjectId(0));
                     return Ok(Some(heap.get_field(r_id, "priority")));
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -5391,91 +5882,7 @@ impl NativeBridge {
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(v)));
                 }
-                _ => return Ok(None),
-            }
-        }
-
-        // javax/microedition/lcdui/StringItem & Item
-        if cls == "javax/microedition/lcdui/StringItem"
-            || cls == "javax/microedition/lcdui/Item"
-            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/StringItem")
-            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Item")
-        {
-            let item_id = receiver.unwrap_or(ObjectId(0));
-            match method_name {
-                "<init>" => {
-                    let label_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let text_opt = args.get(1).and_then(|v| v.as_object().ok()).flatten();
-                    let mode = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0); // 0 = PLAIN
-
-                    let label_str = label_opt.and_then(|id| heap.get_string_utf8(id));
-                    let text_str = text_opt.and_then(|id| heap.get_string_utf8(id));
-
-                    heap.set_field(item_id, "label", JavaValue::Object(label_opt));
-                    heap.set_field(item_id, "text", JavaValue::Object(text_opt));
-                    heap.set_field(item_id, "appearanceMode", JavaValue::Int(mode));
-
-                    context.string_items.insert(
-                        item_id,
-                        StringItemState {
-                            label: label_str,
-                            text: text_str,
-                            appearance_mode: mode,
-                            font: None,
-                        },
-                    );
-                    return Ok(None);
-                }
-                "getText" => {
-                    let text_val = heap.get_field(item_id, "text");
-                    return Ok(Some(text_val));
-                }
-                "setText" => {
-                    let text_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let text_str = text_opt.and_then(|id| heap.get_string_utf8(id));
-                    heap.set_field(item_id, "text", JavaValue::Object(text_opt));
-                    if let Some(state) = context.string_items.get_mut(&item_id) {
-                        state.text = text_str;
-                    }
-                    context.screen_dirty = true;
-                    return Ok(None);
-                }
-                "getLabel" => {
-                    let label_val = heap.get_field(item_id, "label");
-                    return Ok(Some(label_val));
-                }
-                "setLabel" => {
-                    let label_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let label_str = label_opt.and_then(|id| heap.get_string_utf8(id));
-                    heap.set_field(item_id, "label", JavaValue::Object(label_opt));
-                    if let Some(state) = context.string_items.get_mut(&item_id) {
-                        state.label = label_str;
-                    }
-                    context.screen_dirty = true;
-                    return Ok(None);
-                }
-                "getAppearanceMode" => {
-                    let mode = context
-                        .string_items
-                        .get(&item_id)
-                        .map(|s| s.appearance_mode)
-                        .unwrap_or(0);
-                    return Ok(Some(JavaValue::Int(mode)));
-                }
-                "setFont" => {
-                    let font_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    if let Some(state) = context.string_items.get_mut(&item_id) {
-                        state.font = font_opt;
-                    }
-                    return Ok(None);
-                }
-                "getFont" => {
-                    let font_opt = context.string_items.get(&item_id).and_then(|s| s.font);
-                    return Ok(Some(JavaValue::Object(font_opt)));
-                }
-                "setPreferredSize" | "setLayout" | "addCommand" | "setItemCommandListener"
-                | "setDefaultCommand" => return Ok(None),
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -5618,7 +6025,12 @@ impl NativeBridge {
                     context.screen_dirty = true;
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                "setItemStateListener" => {
+                    let l_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    heap.set_field(form_id, "itemStateListener", JavaValue::Object(l_id));
+                    return Ok(None);
+                }
+                _ => {}
             }
         }
 
@@ -5799,6 +6211,54 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "setSelectedFlags" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Byte(flags))) = heap.get(arr_id) {
+                            let flags_copy = flags.clone();
+                            let list = context.lists.entry(list_id).or_default();
+                            let mut first_sel: Option<i32> = None;
+                            for (i, elem) in list.elements.iter_mut().enumerate() {
+                                if i < flags_copy.len() {
+                                    let s = flags_copy[i] != 0;
+                                    elem.selected = s;
+                                    if s && first_sel.is_none() {
+                                        first_sel = Some(i as i32);
+                                    }
+                                }
+                            }
+                            if let Some(idx) = first_sel {
+                                list.selected_index = idx;
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                "getSelectedFlags" => {
+                    let mut selected_count = 0i32;
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let list = context.lists.entry(list_id).or_default();
+                        let len = list.elements.len();
+                        let mut flags_out = vec![0i8; len];
+                        for (i, elem) in list.elements.iter().enumerate() {
+                            let is_sel = if list.list_type == 3 {
+                                list.selected_index == i as i32
+                            } else {
+                                elem.selected
+                            };
+                            if is_sel {
+                                flags_out[i] = 1;
+                                selected_count += 1;
+                            }
+                        }
+                        if let Some(ObjectData::Array(ArrayData::Byte(ref mut arr))) =
+                            heap.get_mut(arr_id)
+                        {
+                            let copy_len = arr.len().min(flags_out.len());
+                            arr[..copy_len].copy_from_slice(&flags_out[..copy_len]);
+                        }
+                    }
+                    return Ok(Some(JavaValue::Int(selected_count)));
+                }
                 "isSelected" => {
                     let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let list = context.lists.entry(list_id).or_default();
@@ -5818,6 +6278,7 @@ impl NativeBridge {
                     list.select_command = cmd_id;
                     return Ok(None);
                 }
+                "setFont" => return Ok(None),
                 "setFitPolicy" => {
                     let fp = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let list = context.lists.entry(list_id).or_default();
@@ -5843,7 +6304,7 @@ impl NativeBridge {
                     list.title = s_opt.unwrap_or_default();
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -5895,7 +6356,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -5987,7 +6448,7 @@ impl NativeBridge {
                     tb.title = s;
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -6079,7 +6540,161 @@ impl NativeBridge {
                     tb.title = s;
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/lcdui/Spacer"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Spacer")
+        {
+            let item_id = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" | "setMinimumSize" => {
+                    let mw = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let mh = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(item_id, "minWidth", JavaValue::Int(mw));
+                    heap.set_field(item_id, "minHeight", JavaValue::Int(mh));
+                    return Ok(None);
+                }
+                "getPreferredWidth" | "getMinimumWidth" => {
+                    let mw = heap.get_field(item_id, "minWidth").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(mw)));
+                }
+                "getPreferredHeight" | "getMinimumHeight" => {
+                    let mh = heap.get_field(item_id, "minHeight").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(mh)));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/lcdui/DateField"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/DateField")
+        {
+            let item_id = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(label) = args.first() {
+                        heap.set_field(item_id, "label", *label);
+                    }
+                    if let Some(mode) = args.get(1) {
+                        heap.set_field(item_id, "inputMode", *mode);
+                    }
+                    return Ok(None);
+                }
+                "setDate" => {
+                    if let Some(d) = args.first() {
+                        heap.set_field(item_id, "date", *d);
+                    }
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "getDate" => return Ok(Some(heap.get_field(item_id, "date"))),
+                "setInputMode" => {
+                    if let Some(m) = args.first() {
+                        heap.set_field(item_id, "inputMode", *m);
+                    }
+                    return Ok(None);
+                }
+                "getInputMode" => {
+                    let m = heap.get_field(item_id, "inputMode").as_int().unwrap_or(3);
+                    return Ok(Some(JavaValue::Int(m)));
+                }
+                _ => {}
+            }
+        }
+
+        // javax/microedition/lcdui/StringItem & Item (placed AFTER all specific Item subclasses)
+        if cls == "javax/microedition/lcdui/StringItem"
+            || cls == "javax/microedition/lcdui/Item"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/StringItem")
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/Item")
+        {
+            let item_id = receiver.unwrap_or(ObjectId(0));
+            let is_string_item = cls == "javax/microedition/lcdui/StringItem"
+                || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/StringItem");
+            match method_name {
+                "<init>" => {
+                    let label_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let text_opt = args.get(1).and_then(|v| v.as_object().ok()).flatten();
+                    let mode = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+
+                    let label_str = label_opt.and_then(|id| heap.get_string_utf8(id));
+                    let text_str = text_opt.and_then(|id| heap.get_string_utf8(id));
+
+                    heap.set_field(item_id, "label", JavaValue::Object(label_opt));
+                    if is_string_item {
+                        heap.set_field(item_id, "text", JavaValue::Object(text_opt));
+                        heap.set_field(item_id, "appearanceMode", JavaValue::Int(mode));
+                        context.string_items.insert(
+                            item_id,
+                            StringItemState {
+                                label: label_str,
+                                text: text_str,
+                                appearance_mode: mode,
+                                font: None,
+                            },
+                        );
+                    }
+                    return Ok(None);
+                }
+                "getText" if is_string_item => {
+                    let text_val = heap.get_field(item_id, "text");
+                    return Ok(Some(text_val));
+                }
+                "setText" if is_string_item => {
+                    let text_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let text_str = text_opt.and_then(|id| heap.get_string_utf8(id));
+                    heap.set_field(item_id, "text", JavaValue::Object(text_opt));
+                    if let Some(state) = context.string_items.get_mut(&item_id) {
+                        state.text = text_str;
+                    }
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "getLabel" => {
+                    let label_val = heap.get_field(item_id, "label");
+                    return Ok(Some(label_val));
+                }
+                "setLabel" => {
+                    let label_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let label_str = label_opt.and_then(|id| heap.get_string_utf8(id));
+                    heap.set_field(item_id, "label", JavaValue::Object(label_opt));
+                    if let Some(state) = context.string_items.get_mut(&item_id) {
+                        state.label = label_str;
+                    }
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "getAppearanceMode" => {
+                    let mode = context
+                        .string_items
+                        .get(&item_id)
+                        .map(|s| s.appearance_mode)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(mode)));
+                }
+                "setFont" => {
+                    let font_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    if let Some(state) = context.string_items.get_mut(&item_id) {
+                        state.font = font_opt;
+                    }
+                    return Ok(None);
+                }
+                "getFont" => {
+                    let font_opt = context.string_items.get(&item_id).and_then(|s| s.font);
+                    return Ok(Some(JavaValue::Object(font_opt)));
+                }
+                "setPreferredSize" | "setLayout" | "addCommand" | "setItemCommandListener"
+                | "setDefaultCommand" | "notifyStateChanged" => return Ok(None),
+                "getLayout" => return Ok(Some(JavaValue::Int(0))),
+                "getPreferredWidth" | "getMinimumWidth" => {
+                    return Ok(Some(JavaValue::Int(context.screen_width as i32)));
+                }
+                "getPreferredHeight" | "getMinimumHeight" => {
+                    return Ok(Some(JavaValue::Int(20)));
+                }
+                _ => {}
             }
         }
 
@@ -7980,7 +8595,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -8016,6 +8631,72 @@ impl NativeBridge {
                         return Ok(Some(JavaValue::Int(rgb)));
                     }
                     return Ok(Some(JavaValue::Int(0)));
+                }
+                "getRedComponent" => {
+                    let r = context
+                        .graphics_contexts
+                        .get(&g_id)
+                        .map(|gc| unpack_rgba(gc.graphics.current_color).0 as i32)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(r)));
+                }
+                "getGreenComponent" => {
+                    let g = context
+                        .graphics_contexts
+                        .get(&g_id)
+                        .map(|gc| unpack_rgba(gc.graphics.current_color).1 as i32)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(g)));
+                }
+                "getBlueComponent" => {
+                    let b = context
+                        .graphics_contexts
+                        .get(&g_id)
+                        .map(|gc| unpack_rgba(gc.graphics.current_color).2 as i32)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(b)));
+                }
+                "getDisplayColor" => {
+                    let color = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(color & 0x00FF_FFFF)));
+                }
+                "setGrayScale" => {
+                    let gray = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).clamp(0, 255) as u8;
+                    if let Some(gc) = context.graphics_contexts.get_mut(&g_id) {
+                        gc.graphics.current_color = make_rgba(gray, gray, gray, 255);
+                    }
+                    return Ok(None);
+                }
+                "getGrayScale" => {
+                    let gray = if let Some(gc) = context.graphics_contexts.get(&g_id) {
+                        let (r, g, b, _) = unpack_rgba(gc.graphics.current_color);
+                        (0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32)).round() as i32
+                    } else {
+                        0
+                    };
+                    return Ok(Some(JavaValue::Int(gray.clamp(0, 255))));
+                }
+                "setStrokeStyle" => {
+                    let style = args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                    if style != 0 && style != 1 {
+                        let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                        return Err(format!(
+                            "EXC:java/lang/IllegalArgumentException:{}",
+                            exc.0
+                        ));
+                    }
+                    if let Some(gc) = context.graphics_contexts.get_mut(&g_id) {
+                        gc.graphics.stroke_style = style;
+                    }
+                    return Ok(None);
+                }
+                "getStrokeStyle" => {
+                    let style = context
+                        .graphics_contexts
+                        .get(&g_id)
+                        .map(|gc| gc.graphics.stroke_style)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(style)));
                 }
                 "translate" => {
                     let x = args[0].as_int().unwrap_or(0);
@@ -8260,6 +8941,15 @@ impl NativeBridge {
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &s, x, y, anchor);
                             });
+                            if let Some(wb) = context.whitebox.as_mut() {
+                                wb.record_text(
+                                    s,
+                                    x + g_copy.trans_x,
+                                    y + g_copy.trans_y,
+                                    anchor,
+                                    graphics_target_name(target),
+                                );
+                            }
                         }
                     }
                     return Ok(None);
@@ -8284,6 +8974,15 @@ impl NativeBridge {
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &sub, x, y, anchor);
                             });
+                            if let Some(wb) = context.whitebox.as_mut() {
+                                wb.record_text(
+                                    sub,
+                                    x + g_copy.trans_x,
+                                    y + g_copy.trans_y,
+                                    anchor,
+                                    graphics_target_name(target),
+                                );
+                            }
                         }
                     }
                     return Ok(None);
@@ -8305,6 +9004,15 @@ impl NativeBridge {
                         with_graphics_target_mut(context, target, |buf| {
                             g_copy.draw_string(buf, &s, x, y, anchor);
                         });
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_text(
+                                s,
+                                x + g_copy.trans_x,
+                                y + g_copy.trans_y,
+                                anchor,
+                                graphics_target_name(target),
+                            );
+                        }
                     }
                     return Ok(None);
                 }
@@ -8330,6 +9038,15 @@ impl NativeBridge {
                                 with_graphics_target_mut(context, target, |buf| {
                                     g_copy.draw_string(buf, &s, x, y, anchor);
                                 });
+                                if let Some(wb) = context.whitebox.as_mut() {
+                                    wb.record_text(
+                                        s,
+                                        x + g_copy.trans_x,
+                                        y + g_copy.trans_y,
+                                        anchor,
+                                        graphics_target_name(target),
+                                    );
+                                }
                             }
                         }
                     }
@@ -9144,6 +9861,30 @@ impl NativeBridge {
                     });
                     return Ok(None);
                 }
+                "fillTriangle" | "drawTriangle" => {
+                    let x1 = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let y1 = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x2 = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let y2 = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let x3 = args.get(4).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let y3 = args.get(5).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let argb = args.get(6).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let xs = [x1, x2, x3];
+                    let ys = [y1, y2, y3];
+                    let g_copy = context
+                        .graphics_contexts
+                        .get(&g_id)
+                        .map(|gc| gc.graphics.clone())
+                        .unwrap_or_else(|| context.graphics.clone());
+                    with_graphics_target_mut(context, target, |buf| {
+                        if method_name == "fillTriangle" {
+                            DirectGraphics::fill_polygon(&g_copy, buf, &xs, &ys, 3, argb);
+                        } else {
+                            DirectGraphics::draw_polygon(&g_copy, buf, &xs, &ys, 3, argb);
+                        }
+                    });
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -9164,12 +9905,15 @@ impl NativeBridge {
                     context.lights_level = lvl;
                     return Ok(None);
                 }
+                "flashLights" => return Ok(None),
                 _ => {}
             }
         }
 
         // Nokia Sound
-        if cls == "com/nokia/mid/sound/Sound" {
+        if cls == "com/nokia/mid/sound/Sound"
+            || class_loader.is_instance_of(&cls, "com/nokia/mid/sound/Sound")
+        {
             match method_name {
                 "<init>" => {
                     context.audio_api_invoked = true;
@@ -9227,6 +9971,14 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "resume" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.start(&mut context.audio);
+                        }
+                    }
+                    return Ok(None);
+                }
                 "getState" => {
                     if let Some(r) = receiver {
                         if let Some(player) = context.players.get(&r) {
@@ -9240,11 +9992,18 @@ impl NativeBridge {
                 "setGain" => {
                     let gain = args.first().and_then(|v| v.as_int().ok()).unwrap_or(100);
                     if let Some(r) = receiver {
+                        heap.set_field(r, "gain", JavaValue::Int(gain));
                         if let Some(player) = context.players.get_mut(&r) {
                             player.set_volume(gain);
                         }
                     }
                     return Ok(None);
+                }
+                "getGain" => {
+                    let gain = receiver
+                        .map(|r| heap.get_field(r, "gain").as_int().unwrap_or(100))
+                        .unwrap_or(100);
+                    return Ok(Some(JavaValue::Int(gain)));
                 }
                 "release" => {
                     if let Some(r) = receiver {
@@ -9254,6 +10013,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "getConcurrentSoundCount" => return Ok(Some(JavaValue::Int(1))),
                 "init" => {
                     if let Some(r) = receiver {
                         if !args.is_empty() {
@@ -9277,6 +10037,156 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "setSoundListener" => {
+                    if let (Some(r), Some(listener)) = (receiver, args.first()) {
+                        heap.set_field(r, "soundListener", *listener);
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/samsung/util/AudioClip" {
+            match method_name {
+                "<init>" => {
+                    context.audio_api_invoked = true;
+                    if let Some(r) = receiver {
+                        let clip_type = args.first().and_then(|v| v.as_int().ok()).unwrap_or(3);
+                        let mut bytes = Vec::new();
+                        if let Some(arg1_id) = args.get(1).and_then(|v| v.as_object().ok()).flatten()
+                        {
+                            if let Some(filename) = heap.get_string_utf8(arg1_id) {
+                                if let Some(ref jar) = context.jar {
+                                    let norm = Self::normalize_jar_resource_path(
+                                        filename.trim_start_matches('/'),
+                                    );
+                                    if let Some(data) = jar.get_entry(&norm) {
+                                        bytes = data.to_vec();
+                                    }
+                                }
+                            } else if let Some(ObjectData::Array(ArrayData::Byte(b))) =
+                                heap.get(arg1_id)
+                            {
+                                let off = args
+                                    .get(2)
+                                    .and_then(|v| v.as_int().ok())
+                                    .unwrap_or(0)
+                                    .max(0) as usize;
+                                let len = args
+                                    .get(3)
+                                    .and_then(|v| v.as_int().ok())
+                                    .unwrap_or(b.len() as i32)
+                                    .max(0) as usize;
+                                let start = off.min(b.len());
+                                let end = start.saturating_add(len).min(b.len());
+                                bytes = b[start..end].iter().map(|&x| x as u8).collect();
+                            }
+                        }
+                        let content_type = if bytes.starts_with(b"MThd") {
+                            "audio/midi"
+                        } else if bytes.starts_with(b"RIFF") {
+                            "audio/wav"
+                        } else if clip_type == 2 {
+                            "audio/mpeg"
+                        } else {
+                            "audio/midi"
+                        };
+                        let (_, player) = context.alloc_player(content_type, bytes);
+                        context.players.insert(r, player);
+                    }
+                    return Ok(None);
+                }
+                "play" => {
+                    context.audio_api_invoked = true;
+                    let lp = args.first().and_then(|v| v.as_int().ok()).unwrap_or(1);
+                    let vol = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(5);
+                    let scaled_vol = if vol <= 5 {
+                        (vol * 20).clamp(0, 100)
+                    } else {
+                        vol.clamp(0, 100)
+                    };
+                    if let Some(r) = receiver {
+                        let audio = &mut context.audio;
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.set_loop_count(if lp == 0 { -1 } else { lp });
+                            player.set_volume(scaled_vol);
+                            player.start(audio);
+                        }
+                    }
+                    return Ok(None);
+                }
+                "stop" | "pause" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.stop();
+                        }
+                    }
+                    return Ok(None);
+                }
+                "resume" => {
+                    if let Some(r) = receiver {
+                        let audio = &mut context.audio;
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.start(audio);
+                        }
+                    }
+                    return Ok(None);
+                }
+                "isSupported" => return Ok(Some(JavaValue::Int(1))),
+                _ => {}
+            }
+        }
+
+        if cls == "com/samsung/util/LCDLight" {
+            match method_name {
+                "isSupported" => return Ok(Some(JavaValue::Int(1))),
+                "on" | "off" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/samsung/util/Vibration" {
+            match method_name {
+                "<init>" | "start" | "stop" => return Ok(None),
+                "isSupported" => return Ok(Some(JavaValue::Int(1))),
+                _ => {}
+            }
+        }
+
+        if cls.starts_with("com/nokia/mid/m3d/") {
+            match method_name {
+                "createInstance" => {
+                    let m_id = heap.alloc_instance("com/nokia/mid/m3d/M3D");
+                    return Ok(Some(JavaValue::Object(Some(m_id))));
+                }
+                "<init>" | "setupCamera" | "setTexture" | "render" | "bindTarget"
+                | "releaseTarget" | "clear" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/nokia/mid/ui/orientation/Orientation" {
+            match method_name {
+                "setAppOrientation" => return Ok(None),
+                "getAppOrientation" => return Ok(Some(JavaValue::Int(0))),
+                _ => {}
+            }
+        }
+
+        if cls == "com/sprintpcs/util/Muglet" && method_name == "getMuglet" {
+            let m_id = heap.alloc_instance("com/sprintpcs/util/Muglet");
+            return Ok(Some(JavaValue::Object(Some(m_id))));
+        }
+
+        if cls == "mmpp/media/MediaPlayer" {
+            match method_name {
+                "<init>" | "setMediaLocation" | "start" | "stop" | "pause" | "resume"
+                | "close" | "setLoopCount" | "setVolume" => {
+                    context.audio_api_invoked = true;
+                    return Ok(None);
+                }
+                "getState" => return Ok(Some(JavaValue::Int(0))),
                 _ => {}
             }
         }
@@ -9425,6 +10335,14 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "resume" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.start(&mut context.audio);
+                        }
+                    }
+                    return Ok(None);
+                }
                 "close" => {
                     if let Some(r) = receiver {
                         if let Some(player) = context.players.get_mut(&r) {
@@ -9482,6 +10400,15 @@ impl NativeBridge {
                         .map(|p| p.media_time())
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Long(ms)));
+                }
+                "getDuration" => return Ok(Some(JavaValue::Long(-1))),
+                "getContentType" => {
+                    let ct = receiver
+                        .and_then(|r| context.players.get(&r))
+                        .map(|p| p.content_type.as_str())
+                        .unwrap_or("audio/midi");
+                    let s = heap.alloc_string(ct);
+                    return Ok(Some(JavaValue::Object(Some(s))));
                 }
                 "getControl" => {
                     let ctrl_type = args
@@ -9646,7 +10573,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -10312,6 +11239,12 @@ impl NativeBridge {
                         let val = heap.alloc_string("1.1");
                         return Ok(Some(JavaValue::Object(Some(val))));
                     }
+                    "getDiscoverable" => return Ok(Some(JavaValue::Int(0))),
+                    "setDiscoverable" => return Ok(Some(JavaValue::Int(1))),
+                    "getDeviceClass" => {
+                        let dc_id = heap.alloc_instance("javax/bluetooth/DeviceClass");
+                        return Ok(Some(JavaValue::Object(Some(dc_id))));
+                    }
                     _ => {}
                 },
                 "javax/bluetooth/DiscoveryAgent" => match method_name {
@@ -10343,8 +11276,187 @@ impl NativeBridge {
                     }
                     _ => {}
                 },
+                "javax/bluetooth/UUID" => match method_name {
+                    "<init>" => {
+                        if let Some(r_id) = receiver {
+                            if let Some(v) = args.first() {
+                                heap.set_field(r_id, "value", *v);
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    "toString" => {
+                        if let Some(r_id) = receiver {
+                            let val = heap.get_field(r_id, "value");
+                            if matches!(val, JavaValue::Object(Some(_))) {
+                                return Ok(Some(val));
+                            }
+                        }
+                        let s = heap.alloc_string("0000110100001000800000805f9b34fb");
+                        return Ok(Some(JavaValue::Object(Some(s))));
+                    }
+                    "equals" => return Ok(Some(JavaValue::Int(0))),
+                    _ => {}
+                },
+                "javax/bluetooth/DeviceClass" => match method_name {
+                    "getMajorDeviceClass" => return Ok(Some(JavaValue::Int(0x0200))),
+                    "getMinorDeviceClass" | "getServiceClasses" => {
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
+                    _ => {}
+                },
+                "javax/bluetooth/ServiceRecord" => match method_name {
+                    "getConnectionURL" => {
+                        let s = heap.alloc_string("btspp://localhost:1");
+                        return Ok(Some(JavaValue::Object(Some(s))));
+                    }
+                    "getHostDevice" => {
+                        let rd_id = heap.alloc_instance("javax/bluetooth/RemoteDevice");
+                        return Ok(Some(JavaValue::Object(Some(rd_id))));
+                    }
+                    "getAttributeValue" => {
+                        let de_id = heap.alloc_instance("javax/bluetooth/DataElement");
+                        return Ok(Some(JavaValue::Object(Some(de_id))));
+                    }
+                    "setAttributeValue" | "setDeviceServiceClasses" | "populateRecord" => {
+                        return Ok(Some(JavaValue::Int(1)));
+                    }
+                    "getAttributeIDs" => {
+                        let arr = heap.alloc_array(ArrayData::Int(Vec::new()));
+                        return Ok(Some(JavaValue::Object(Some(arr))));
+                    }
+                    _ => {}
+                },
+                "javax/bluetooth/L2CAPConnectionNotifier" => match method_name {
+                    "acceptAndOpen" => {
+                        let conn_id = heap.alloc_instance("javax/bluetooth/L2CAPConnection");
+                        return Ok(Some(JavaValue::Object(Some(conn_id))));
+                    }
+                    "close" => return Ok(None),
+                    _ => {}
+                },
+                "javax/bluetooth/L2CAPConnection" => match method_name {
+                    "getReceiveMTU" | "getTransmitMTU" => return Ok(Some(JavaValue::Int(672))),
+                    "ready" | "receive" => return Ok(Some(JavaValue::Int(0))),
+                    "send" | "close" => return Ok(None),
+                    _ => {}
+                },
+                "javax/bluetooth/DataElement" => match method_name {
+                    "<init>" => return Ok(None),
+                    "getLong" => return Ok(Some(JavaValue::Long(0))),
+                    "getDataType" | "getBoolean" | "getSize" => {
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
+                    "getValue" => return Ok(Some(JavaValue::NULL)),
+                    _ => {}
+                },
                 _ => {}
             }
+        }
+
+        // 26b2. javax/microedition/io/file/* (JSR-75 FileConnection) & PIM Stubs
+        if cls.starts_with("javax/microedition/io/file/") {
+            match cls.as_str() {
+                "javax/microedition/io/file/FileSystemRegistry" => {
+                    if method_name == "listRoots" {
+                        let e_id = heap.alloc_instance("java/util/Enumeration");
+                        return Ok(Some(JavaValue::Object(Some(e_id))));
+                    }
+                }
+                "javax/microedition/io/file/FileConnection" => match method_name {
+                    "exists" | "isDirectory" | "canRead" | "canWrite" | "isOpen" => {
+                        return Ok(Some(JavaValue::Int(0)));
+                    }
+                    "fileSize" | "directorySize" | "availableSize" | "totalSize" => {
+                        return Ok(Some(JavaValue::Long(0)));
+                    }
+                    "list" => {
+                        let e_id = heap.alloc_instance("java/util/Enumeration");
+                        return Ok(Some(JavaValue::Object(Some(e_id))));
+                    }
+                    "create" | "mkdir" | "delete" | "close" | "truncate" | "setReadable"
+                    | "setWritable" | "setHidden" | "rename" => return Ok(None),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if cls.starts_with("javax/microedition/pim/") {
+            match cls.as_str() {
+                "javax/microedition/pim/PIM" => match method_name {
+                    "openPIMList" => {
+                        let l_id = heap.alloc_instance("javax/microedition/pim/PIMList");
+                        return Ok(Some(JavaValue::Object(Some(l_id))));
+                    }
+                    "listPIMLists" => {
+                        let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
+                        return Ok(Some(JavaValue::Object(Some(arr))));
+                    }
+                    _ => {}
+                },
+                "javax/microedition/pim/PIMList" => match method_name {
+                    "items" | "itemsByCategory" => {
+                        let e_id = heap.alloc_instance("java/util/Enumeration");
+                        return Ok(Some(JavaValue::Object(Some(e_id))));
+                    }
+                    "close" => return Ok(None),
+                    _ => {}
+                },
+                "javax/microedition/pim/PIMItem" => match method_name {
+                    "countValues" => return Ok(Some(JavaValue::Int(0))),
+                    "getStringArray" => {
+                        let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
+                        return Ok(Some(JavaValue::Object(Some(arr))));
+                    }
+                    "getString" => {
+                        let s = heap.alloc_string("");
+                        return Ok(Some(JavaValue::Object(Some(s))));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/media/control/VideoControl" {
+            match method_name {
+                "initDisplayMode" | "getSnapshot" => return Ok(Some(JavaValue::NULL)),
+                "setDisplayLocation" | "setDisplaySize" | "setVisible"
+                | "setDisplayFullScreen" => return Ok(None),
+                "getDisplayWidth" | "getDisplayHeight" | "getDisplayX" | "getDisplayY"
+                | "getSourceWidth" | "getSourceHeight" => return Ok(Some(JavaValue::Int(0))),
+                _ => {}
+            }
+        }
+
+        if cls.starts_with("javax/xml/parsers/") {
+            match cls.as_str() {
+                "javax/xml/parsers/SAXParserFactory" => match method_name {
+                    "newInstance" => {
+                        let f_id = heap.alloc_instance("javax/xml/parsers/SAXParserFactory");
+                        return Ok(Some(JavaValue::Object(Some(f_id))));
+                    }
+                    "newSAXParser" => {
+                        let p_id = heap.alloc_instance("javax/xml/parsers/SAXParser");
+                        return Ok(Some(JavaValue::Object(Some(p_id))));
+                    }
+                    "setValidating" | "setNamespaceAware" => return Ok(None),
+                    _ => {}
+                },
+                "javax/xml/parsers/SAXParser" => match method_name {
+                    "parse" => return Ok(None),
+                    "isValidating" | "isNamespaceAware" => return Ok(Some(JavaValue::Int(0))),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // 26c2. javax/microedition/sensor/* (JSR-256)
+        if cls == "javax/microedition/sensor/SensorManager" && method_name == "findSensors" {
+            let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
+            return Ok(Some(JavaValue::Object(Some(arr))));
         }
 
         // 26d. javax/wireless/messaging/* (WMA) Stubs
@@ -10355,7 +11467,8 @@ impl NativeBridge {
                         let msg_id = heap.alloc_instance("javax/wireless/messaging/TextMessage");
                         return Ok(Some(JavaValue::Object(Some(msg_id))));
                     }
-                    "send" | "close" => return Ok(None),
+                    "send" | "close" | "setMessageListener" => return Ok(None),
+                    "numberOfSegments" => return Ok(Some(JavaValue::Int(1))),
                     "receive" => {
                         let msg_id = heap.alloc_instance("javax/wireless/messaging/TextMessage");
                         return Ok(Some(JavaValue::Object(Some(msg_id))));
@@ -10381,7 +11494,9 @@ impl NativeBridge {
         // 26e. Vendor Extensions: Siemens & Motorola Multimedia Stubs
         if cls.starts_with("com/siemens/mp/") || cls.starts_with("com/motorola/multimedia/") {
             match method_name {
-                "play" | "vibrate" | "setLightOn" | "setColor" | "startVibrate" | "stopVibrate" => {
+                "play" | "playTone" | "vibrate" | "triggerVibrator" | "setLightOn"
+                | "setLightOff" | "setColor" | "startVibrate" | "stopVibrate"
+                | "backlightOn" | "backlightOff" => {
                     return Ok(None);
                 }
                 "getMelody" => {
@@ -10443,6 +11558,208 @@ impl NativeBridge {
                     let col = heap.get_field(r, "color").as_int().unwrap_or(0);
                     return Ok(Some(JavaValue::Int(col)));
                 }
+                "setCrop" => {
+                    heap.set_field(
+                        r,
+                        "cropX",
+                        JavaValue::Int(args.first().and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropY",
+                        JavaValue::Int(args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropWidth",
+                        JavaValue::Int(args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropHeight",
+                        JavaValue::Int(args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    return Ok(None);
+                }
+                "getCropX" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropX").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropY" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropY").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropWidth" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropWidth").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropHeight" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropHeight").as_int().unwrap_or(0),
+                    )));
+                }
+                "setImageMode" => {
+                    heap.set_field(
+                        r,
+                        "imageModeX",
+                        JavaValue::Int(args.first().and_then(|v| v.as_int().ok()).unwrap_or(32)),
+                    );
+                    heap.set_field(
+                        r,
+                        "imageModeY",
+                        JavaValue::Int(args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(32)),
+                    );
+                    return Ok(None);
+                }
+                "getImageModeX" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "imageModeX").as_int().unwrap_or(32),
+                    )));
+                }
+                "getImageModeY" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "imageModeY").as_int().unwrap_or(32),
+                    )));
+                }
+                "setImage" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "image", *v);
+                    }
+                    return Ok(None);
+                }
+                "getImage" => return Ok(Some(heap.get_field(r, "image"))),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Sprite3D"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Sprite3D")
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "scaled", *v);
+                    }
+                    if let Some(v) = args.get(1) {
+                        heap.set_field(r, "image", *v);
+                    }
+                    if let Some(v) = args.get(2) {
+                        heap.set_field(r, "appearance", *v);
+                    }
+                    return Ok(None);
+                }
+                "setImage" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "image", *v);
+                    }
+                    return Ok(None);
+                }
+                "getImage" => return Ok(Some(heap.get_field(r, "image"))),
+                "setAppearance" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "appearance", *v);
+                    }
+                    return Ok(None);
+                }
+                "getAppearance" => return Ok(Some(heap.get_field(r, "appearance"))),
+                "setCrop" => {
+                    heap.set_field(
+                        r,
+                        "cropX",
+                        JavaValue::Int(args.first().and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropY",
+                        JavaValue::Int(args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropWidth",
+                        JavaValue::Int(args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    heap.set_field(
+                        r,
+                        "cropHeight",
+                        JavaValue::Int(args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0)),
+                    );
+                    return Ok(None);
+                }
+                "getCropX" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropX").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropY" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropY").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropWidth" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropWidth").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCropHeight" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "cropHeight").as_int().unwrap_or(0),
+                    )));
+                }
+                "isScaled" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "scaled").as_int().unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/RayIntersection" {
+            match method_name {
+                "<init>" | "getRay" => return Ok(None),
+                "getIntersected" => return Ok(Some(JavaValue::NULL)),
+                "getDistance" | "getTextureS" | "getTextureT" | "getNormalX" | "getNormalY"
+                | "getNormalZ" => return Ok(Some(JavaValue::Float(0.0))),
+                "getSubmeshIndex" => return Ok(Some(JavaValue::Int(0))),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/KeyframeSequence"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/KeyframeSequence")
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" | "setKeyframe" | "setValidRange" => return Ok(None),
+                "setDuration" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "duration", *v);
+                    }
+                    return Ok(None);
+                }
+                "getDuration" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "duration").as_int().unwrap_or(1000),
+                    )));
+                }
+                "setRepeatMode" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "repeatMode", *v);
+                    }
+                    return Ok(None);
+                }
+                "getRepeatMode" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "repeatMode").as_int().unwrap_or(192),
+                    )));
+                }
+                "getKeyframeCount" => return Ok(Some(JavaValue::Int(1))),
+                "getComponentCount" => return Ok(Some(JavaValue::Int(3))),
+                "getInterpolationType" => return Ok(Some(JavaValue::Int(176))),
                 _ => {}
             }
         }
@@ -10461,9 +11778,148 @@ impl NativeBridge {
         }
 
         if cls == "javax/microedition/m3g/Loader" && method_name == "load" {
-            // JSR-184: returns Object3D[] where the root is a World instance
-            let world_id = heap.alloc_instance("javax/microedition/m3g/World");
-            let arr_id = heap.alloc_array(ArrayData::Reference(vec![Some(world_id)]));
+            // JSR-184: parse M3G sections (header + zlib/raw object table) so find(userID)
+            // returns exact typed objects (Light, Camera, Mesh, World, etc.).
+            let mut m3g_bytes: Option<Vec<u8>> = None;
+            if let Some(arg0) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                if let Some(path) = heap.get_string_utf8(arg0) {
+                    if let Some(ref jar) = context.jar {
+                        let norm = Self::normalize_jar_resource_path(path.trim_start_matches('/'));
+                        if let Some(data) = jar.get_entry(&norm) {
+                            m3g_bytes = Some(data.to_vec());
+                        }
+                    }
+                } else if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(arg0) {
+                    let off = args
+                        .get(1)
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    if off < b.len() {
+                        m3g_bytes = Some(b[off..].iter().map(|&x| x as u8).collect());
+                    }
+                }
+            }
+
+            let mut worlds: Vec<ObjectId> = Vec::new();
+            let mut all_objs: Vec<ObjectId> = Vec::new();
+            if let Some(bytes) = m3g_bytes {
+                if bytes.len() >= 12 && &bytes[..12] == b"\xabJSR184\xbb\r\n\x1a\n" {
+                    let mut pos = 12usize;
+                    while pos + 9 <= bytes.len() {
+                        let comp = bytes[pos];
+                        let total_len = u32::from_le_bytes([
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                            bytes[pos + 4],
+                        ]) as usize;
+                        let uncomp_len = u32::from_le_bytes([
+                            bytes[pos + 5],
+                            bytes[pos + 6],
+                            bytes[pos + 7],
+                            bytes[pos + 8],
+                        ]) as usize;
+                        if total_len < 13 || pos + total_len > bytes.len() || uncomp_len > 16_777_216
+                        {
+                            break;
+                        }
+                        let raw_payload = &bytes[pos + 9..pos + total_len - 4];
+                        let decoded: Vec<u8> = if comp == 1 {
+                            miniz_oxide::inflate::decompress_to_vec_zlib(raw_payload)
+                                .unwrap_or_default()
+                        } else if comp == 0 {
+                            raw_payload.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut p = 0usize;
+                        while p + 5 <= decoded.len() {
+                            let otype = decoded[p];
+                            let olen = u32::from_le_bytes([
+                                decoded[p + 1],
+                                decoded[p + 2],
+                                decoded[p + 3],
+                                decoded[p + 4],
+                            ]) as usize;
+                            if p + 5 + olen > decoded.len() {
+                                break;
+                            }
+                            let obj_data = &decoded[p + 5..p + 5 + olen];
+                            let uid = if otype != 0 && obj_data.len() >= 4 {
+                                i32::from_le_bytes([
+                                    obj_data[0],
+                                    obj_data[1],
+                                    obj_data[2],
+                                    obj_data[3],
+                                ])
+                            } else {
+                                0
+                            };
+                            let cls_name = match otype {
+                                1 => Some("javax/microedition/m3g/AnimationController"),
+                                2 => Some("javax/microedition/m3g/AnimationTrack"),
+                                3 => Some("javax/microedition/m3g/Appearance"),
+                                4 => Some("javax/microedition/m3g/Background"),
+                                5 => Some("javax/microedition/m3g/Camera"),
+                                6 => Some("javax/microedition/m3g/CompositingMode"),
+                                7 => Some("javax/microedition/m3g/Fog"),
+                                8 => Some("javax/microedition/m3g/PolygonMode"),
+                                9 => Some("javax/microedition/m3g/Group"),
+                                10 => Some("javax/microedition/m3g/Image2D"),
+                                11 => Some("javax/microedition/m3g/TriangleStripArray"),
+                                12 => Some("javax/microedition/m3g/Light"),
+                                13 => Some("javax/microedition/m3g/Material"),
+                                14 => Some("javax/microedition/m3g/Mesh"),
+                                15 => Some("javax/microedition/m3g/MorphingMesh"),
+                                16 => Some("javax/microedition/m3g/SkinnedMesh"),
+                                17 => Some("javax/microedition/m3g/Texture2D"),
+                                18 => Some("javax/microedition/m3g/Sprite3D"),
+                                19 => Some("javax/microedition/m3g/KeyframeSequence"),
+                                20 => Some("javax/microedition/m3g/VertexArray"),
+                                21 => Some("javax/microedition/m3g/VertexBuffer"),
+                                22 => Some("javax/microedition/m3g/World"),
+                                _ => None,
+                            };
+                            if let Some(cn) = cls_name {
+                                let oid = heap.alloc_instance(cn);
+                                heap.set_field(oid, "userID", JavaValue::Int(uid));
+                                if otype == 3 {
+                                    let mat = heap.alloc_instance("javax/microedition/m3g/Material");
+                                    heap.set_field(oid, "material", JavaValue::Object(Some(mat)));
+                                } else if matches!(otype, 14..=16) {
+                                    let ap = heap.alloc_instance("javax/microedition/m3g/Appearance");
+                                    let mat = heap.alloc_instance("javax/microedition/m3g/Material");
+                                    heap.set_field(ap, "material", JavaValue::Object(Some(mat)));
+                                    heap.set_field(oid, "appearance", JavaValue::Object(Some(ap)));
+                                    let vb = heap.alloc_instance("javax/microedition/m3g/VertexBuffer");
+                                    heap.set_field(oid, "vertexBuffer", JavaValue::Object(Some(vb)));
+                                }
+                                if otype == 22 {
+                                    worlds.push(oid);
+                                } else {
+                                    all_objs.push(oid);
+                                }
+                            }
+                            p += 5 + olen;
+                        }
+                        pos += total_len;
+                    }
+                }
+            }
+
+            let root_world = if let Some(&w) = worlds.first() {
+                w
+            } else {
+                heap.alloc_instance("javax/microedition/m3g/World")
+            };
+            let children = context.m3g_children.entry(root_world).or_default();
+            for oid in all_objs {
+                if !children.contains(&oid) {
+                    children.push(oid);
+                }
+            }
+            let arr_id = heap.alloc_array(ArrayData::Reference(vec![Some(root_world)]));
             return Ok(Some(JavaValue::Object(Some(arr_id))));
         }
 
@@ -10494,6 +11950,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
+                "pick" => return Ok(Some(JavaValue::Int(0))),
                 "getChildCount" => {
                     let count = context
                         .m3g_children
@@ -10670,7 +12127,7 @@ impl NativeBridge {
                     }
                     return Ok(None);
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -10802,7 +12259,7 @@ impl NativeBridge {
                     let s = heap.get_field(r, "componentSize").as_int().unwrap_or(2);
                     return Ok(Some(JavaValue::Int(s)));
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -10882,7 +12339,7 @@ impl NativeBridge {
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(count)));
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -10927,7 +12384,7 @@ impl NativeBridge {
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(count)));
                 }
-                _ => return Ok(None),
+                _ => {}
             }
         }
 
@@ -10965,7 +12422,9 @@ impl NativeBridge {
                     let f = heap.get_field(r, "format").as_int().unwrap_or(99);
                     return Ok(Some(JavaValue::Int(f)));
                 }
-                _ => return Ok(None),
+                "set" | "setPalette" => return Ok(None),
+                "isMutable" => return Ok(Some(JavaValue::Int(0))),
+                _ => {}
             }
         }
 
@@ -10979,21 +12438,90 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "getImage" => return Ok(Some(heap.get_field(r, "image2D"))),
+                "setFiltering" => {
+                    if let Some(lf) = args.first() {
+                        heap.set_field(r, "levelFilter", *lf);
+                    }
+                    if let Some(imf) = args.get(1) {
+                        heap.set_field(r, "imageFilter", *imf);
+                    }
+                    return Ok(None);
+                }
+                "getLevelFilter" => {
+                    let v = heap.get_field(r, "levelFilter").as_int().unwrap_or(208);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
+                "getImageFilter" => {
+                    let v = heap.get_field(r, "imageFilter").as_int().unwrap_or(210);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
+                "setWrapping" => {
+                    if let Some(ws) = args.first() {
+                        heap.set_field(r, "wrappingS", *ws);
+                    }
+                    if let Some(wt) = args.get(1) {
+                        heap.set_field(r, "wrappingT", *wt);
+                    }
+                    return Ok(None);
+                }
+                "getWrappingS" => {
+                    let v = heap.get_field(r, "wrappingS").as_int().unwrap_or(241);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
+                "getWrappingT" => {
+                    let v = heap.get_field(r, "wrappingT").as_int().unwrap_or(241);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
+                "setBlending" => {
+                    if let Some(b) = args.first() {
+                        heap.set_field(r, "blending", *b);
+                    }
+                    return Ok(None);
+                }
+                "getBlending" => {
+                    let v = heap.get_field(r, "blending").as_int().unwrap_or(226);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
+                "setBlendColor" => {
+                    if let Some(c) = args.first() {
+                        heap.set_field(r, "blendColor", *c);
+                    }
+                    return Ok(None);
+                }
+                "getBlendColor" => {
+                    let v = heap.get_field(r, "blendColor").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(v)));
+                }
                 _ => {}
             }
         }
 
-        if cls == "javax/microedition/m3g/Appearance" {
+        if cls == "javax/microedition/m3g/Appearance"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Appearance")
+        {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => return Ok(None),
                 "setTexture" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     if let Some(tex) = args.get(1) {
-                        heap.set_field(r, "texture0", *tex);
+                        if idx <= 0 {
+                            heap.set_field(r, "texture0", *tex);
+                        } else {
+                            let key = format!("texture{}", idx);
+                            heap.set_field(r, &key, *tex);
+                        }
                     }
                     return Ok(None);
                 }
-                "getTexture" => return Ok(Some(heap.get_field(r, "texture0"))),
+                "getTexture" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if idx <= 0 {
+                        return Ok(Some(heap.get_field(r, "texture0")));
+                    }
+                    let key = format!("texture{}", idx);
+                    return Ok(Some(heap.get_field(r, &key)));
+                }
                 "setPolygonMode" => {
                     if let Some(pm) = args.first() {
                         heap.set_field(r, "polygonMode", *pm);
@@ -11015,7 +12543,341 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "getMaterial" => return Ok(Some(heap.get_field(r, "material"))),
-                _ => return Ok(None),
+                "setLayer" => {
+                    if let Some(l) = args.first() {
+                        heap.set_field(r, "layer", *l);
+                    }
+                    return Ok(None);
+                }
+                "getLayer" => {
+                    let l = heap.get_field(r, "layer").as_int().unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(l)));
+                }
+                "setFog" => {
+                    if let Some(f) = args.first() {
+                        heap.set_field(r, "fog", *f);
+                    }
+                    return Ok(None);
+                }
+                "getFog" => return Ok(Some(heap.get_field(r, "fog"))),
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/PolygonMode" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "culling", JavaValue::Int(160)); // CULL_BACK
+                    heap.set_field(r, "winding", JavaValue::Int(168)); // WINDING_CCW
+                    heap.set_field(r, "shading", JavaValue::Int(165)); // SHADE_SMOOTH
+                    heap.set_field(r, "perspectiveCorrection", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "setCulling" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "culling", *v);
+                    }
+                    return Ok(None);
+                }
+                "getCulling" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "culling").as_int().unwrap_or(160),
+                    )));
+                }
+                "setWinding" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "winding", *v);
+                    }
+                    return Ok(None);
+                }
+                "getWinding" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "winding").as_int().unwrap_or(168),
+                    )));
+                }
+                "setShading" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "shading", *v);
+                    }
+                    return Ok(None);
+                }
+                "getShading" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "shading").as_int().unwrap_or(165),
+                    )));
+                }
+                "setTwoSidedLightingEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "twoSidedLighting", *v);
+                    }
+                    return Ok(None);
+                }
+                "isTwoSidedLightingEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "twoSidedLighting").as_int().unwrap_or(0),
+                    )));
+                }
+                "setLocalCameraLightingEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "localCameraLighting", *v);
+                    }
+                    return Ok(None);
+                }
+                "isLocalCameraLightingEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "localCameraLighting")
+                            .as_int()
+                            .unwrap_or(0),
+                    )));
+                }
+                "setPerspectiveCorrectionEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "perspectiveCorrection", *v);
+                    }
+                    return Ok(None);
+                }
+                "isPerspectiveCorrectionEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "perspectiveCorrection")
+                            .as_int()
+                            .unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/CompositingMode" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "blending", JavaValue::Int(68)); // REPLACE
+                    heap.set_field(r, "depthTest", JavaValue::Int(1));
+                    heap.set_field(r, "depthWrite", JavaValue::Int(1));
+                    heap.set_field(r, "colorWrite", JavaValue::Int(1));
+                    heap.set_field(r, "alphaWrite", JavaValue::Int(1));
+                    return Ok(None);
+                }
+                "setBlending" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "blending", *v);
+                    }
+                    return Ok(None);
+                }
+                "getBlending" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "blending").as_int().unwrap_or(68),
+                    )));
+                }
+                "setAlphaThreshold" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "alphaThreshold", *v);
+                    }
+                    return Ok(None);
+                }
+                "getAlphaThreshold" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "alphaThreshold")
+                            .as_float()
+                            .unwrap_or(0.0),
+                    )));
+                }
+                "setAlphaWriteEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "alphaWrite", *v);
+                    }
+                    return Ok(None);
+                }
+                "isAlphaWriteEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "alphaWrite").as_int().unwrap_or(1),
+                    )));
+                }
+                "setColorWriteEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "colorWrite", *v);
+                    }
+                    return Ok(None);
+                }
+                "isColorWriteEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "colorWrite").as_int().unwrap_or(1),
+                    )));
+                }
+                "setDepthTestEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "depthTest", *v);
+                    }
+                    return Ok(None);
+                }
+                "isDepthTestEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "depthTest").as_int().unwrap_or(1),
+                    )));
+                }
+                "setDepthWriteEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "depthWrite", *v);
+                    }
+                    return Ok(None);
+                }
+                "isDepthWriteEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "depthWrite").as_int().unwrap_or(1),
+                    )));
+                }
+                "setDepthOffset" => {
+                    if let Some(f) = args.first() {
+                        heap.set_field(r, "depthOffsetFactor", *f);
+                    }
+                    if let Some(u) = args.get(1) {
+                        heap.set_field(r, "depthOffsetUnits", *u);
+                    }
+                    return Ok(None);
+                }
+                "getDepthOffsetFactor" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "depthOffsetFactor")
+                            .as_float()
+                            .unwrap_or(0.0),
+                    )));
+                }
+                "getDepthOffsetUnits" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "depthOffsetUnits")
+                            .as_float()
+                            .unwrap_or(0.0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Material" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "shininess", JavaValue::Float(0.0));
+                    heap.set_field(r, "vertexColorTracking", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "setColor" => {
+                    let targets = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let argb = args.get(1).copied().unwrap_or(JavaValue::Int(0));
+                    heap.set_field(r, &format!("color_{}", targets), argb);
+                    return Ok(None);
+                }
+                "getColor" => {
+                    let target = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let val = heap.get_field(r, &format!("color_{}", target));
+                    return Ok(Some(JavaValue::Int(val.as_int().unwrap_or(0))));
+                }
+                "setShininess" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "shininess", *v);
+                    }
+                    return Ok(None);
+                }
+                "getShininess" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "shininess").as_float().unwrap_or(0.0),
+                    )));
+                }
+                "setVertexColorTrackingEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "vertexColorTracking", *v);
+                    }
+                    return Ok(None);
+                }
+                "isVertexColorTrackingEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "vertexColorTracking")
+                            .as_int()
+                            .unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/Light" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "mode", JavaValue::Int(128)); // DIRECTIONAL
+                    heap.set_field(r, "color", JavaValue::Int(0x00FFFFFF));
+                    heap.set_field(r, "intensity", JavaValue::Float(1.0));
+                    return Ok(None);
+                }
+                "setMode" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "mode", *v);
+                    }
+                    return Ok(None);
+                }
+                "getMode" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "mode").as_int().unwrap_or(128),
+                    )));
+                }
+                "setColor" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "color", *v);
+                    }
+                    return Ok(None);
+                }
+                "getColor" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "color").as_int().unwrap_or(0x00FFFFFF),
+                    )));
+                }
+                "setIntensity" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "intensity", *v);
+                    }
+                    return Ok(None);
+                }
+                "getIntensity" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "intensity").as_float().unwrap_or(1.0),
+                    )));
+                }
+                "setAttenuation" => {
+                    if let Some(c) = args.first() {
+                        heap.set_field(r, "attenConst", *c);
+                    }
+                    if let Some(l) = args.get(1) {
+                        heap.set_field(r, "attenLinear", *l);
+                    }
+                    if let Some(q) = args.get(2) {
+                        heap.set_field(r, "attenQuad", *q);
+                    }
+                    return Ok(None);
+                }
+                "setSpotAngle" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "spotAngle", *v);
+                    }
+                    return Ok(None);
+                }
+                "getSpotAngle" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "spotAngle").as_float().unwrap_or(45.0),
+                    )));
+                }
+                "setSpotExponent" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "spotExponent", *v);
+                    }
+                    return Ok(None);
+                }
+                "getSpotExponent" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "spotExponent").as_float().unwrap_or(0.0),
+                    )));
+                }
+                _ => {}
             }
         }
 
@@ -11037,15 +12899,70 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "getVertexBuffer" => return Ok(Some(heap.get_field(r, "vertexBuffer"))),
-                "getIndexBuffer" => return Ok(Some(heap.get_field(r, "indexBuffer"))),
-                "getAppearance" => return Ok(Some(heap.get_field(r, "appearance"))),
+                "getIndexBuffer" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let ib_val = heap.get_field(r, "indexBuffer");
+                    if let Ok(Some(ib_id)) = ib_val.as_object() {
+                        if let Some(ObjectData::Array(ArrayData::Reference(vec))) = heap.get(ib_id)
+                        {
+                            if idx >= 0 && (idx as usize) < vec.len() {
+                                return Ok(Some(JavaValue::Object(vec[idx as usize])));
+                            }
+                            return Ok(Some(JavaValue::NULL));
+                        }
+                    }
+                    return Ok(Some(if idx == 0 { ib_val } else { JavaValue::NULL }));
+                }
+                "getAppearance" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let ap_val = heap.get_field(r, "appearance");
+                    if let Ok(Some(ap_id)) = ap_val.as_object() {
+                        if let Some(ObjectData::Array(ArrayData::Reference(vec))) = heap.get(ap_id)
+                        {
+                            if idx >= 0 && (idx as usize) < vec.len() {
+                                return Ok(Some(JavaValue::Object(vec[idx as usize])));
+                            }
+                            return Ok(Some(JavaValue::NULL));
+                        }
+                    }
+                    return Ok(Some(if idx == 0 { ap_val } else { JavaValue::NULL }));
+                }
                 "setAppearance" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     if let Some(ap) = args.get(1) {
-                        heap.set_field(r, "appearance", *ap);
+                        let ap_opt = ap.as_object().ok().flatten();
+                        let cur_field = heap.get_field(r, "appearance");
+                        if let Ok(Some(arr_id)) = cur_field.as_object() {
+                            if let Some(ObjectData::Array(ArrayData::Reference(ref mut vec))) =
+                                heap.get_mut(arr_id)
+                            {
+                                if idx >= 0 && (idx as usize) < vec.len() {
+                                    vec[idx as usize] = ap_opt;
+                                }
+                                return Ok(None);
+                            }
+                        }
+                        if idx <= 0 {
+                            heap.set_field(r, "appearance", *ap);
+                        }
                     }
                     return Ok(None);
                 }
-                "getSubmeshCount" => return Ok(Some(JavaValue::Int(1))),
+                "getSubmeshCount" => {
+                    let count = heap
+                        .get_field(r, "indexBuffer")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|ib_id| match heap.get(ib_id) {
+                            Some(ObjectData::Array(ArrayData::Reference(vec))) => {
+                                Some(vec.len() as i32)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(1);
+                    return Ok(Some(JavaValue::Int(count)));
+                }
                 _ => {}
             }
         }
@@ -11055,6 +12972,59 @@ impl NativeBridge {
                 "getInstance" => {
                     let inst = heap.alloc_instance("javax/microedition/m3g/Graphics3D");
                     return Ok(Some(JavaValue::Object(Some(inst))));
+                }
+                "getProperties" => {
+                    let ht = heap.alloc_instance("java/util/Hashtable");
+                    let bool_props = [
+                        ("supportAntialiasing", 1),
+                        ("supportTrueColor", 1),
+                        ("supportDithering", 1),
+                        ("supportMipmapping", 0),
+                        ("supportPerspectiveCorrection", 1),
+                        ("supportLocalCameraLighting", 0),
+                    ];
+                    let int_props = [
+                        ("maxLights", 8),
+                        ("maxViewportWidth", 1024),
+                        ("maxViewportHeight", 1024),
+                        ("maxViewportDimension", 1024),
+                        ("maxTextureDimension", 1024),
+                        ("numTextureUnits", 2),
+                        ("maxSpriteCropDimension", 1024),
+                        ("maxTransformsPerVertex", 4),
+                    ];
+                    let mut keys = Vec::with_capacity(bool_props.len() + int_props.len());
+                    let mut vals = Vec::with_capacity(bool_props.len() + int_props.len());
+                    for &(k, v) in &bool_props {
+                        let k_id = heap.alloc_string(k);
+                        let b_id = heap.alloc_instance("java/lang/Boolean");
+                        heap.set_field(b_id, "value", JavaValue::Int(v));
+                        keys.push(Some(k_id));
+                        vals.push(Some(b_id));
+                    }
+                    for &(k, v) in &int_props {
+                        let k_id = heap.alloc_string(k);
+                        let i_id = heap.alloc_instance("java/lang/Integer");
+                        heap.set_field(i_id, "value", JavaValue::Int(v));
+                        keys.push(Some(k_id));
+                        vals.push(Some(i_id));
+                    }
+                    let keys_id = heap.alloc_array(ArrayData::Reference(keys));
+                    let vals_id = heap.alloc_array(ArrayData::Reference(vals));
+                    heap.set_field(ht, "keys", JavaValue::Object(Some(keys_id)));
+                    heap.set_field(ht, "vals", JavaValue::Object(Some(vals_id)));
+                    return Ok(Some(JavaValue::Object(Some(ht))));
+                }
+                "resetLights" => return Ok(None),
+                "addLight" => return Ok(Some(JavaValue::Int(0))),
+                "getHints" => return Ok(Some(JavaValue::Int(0))),
+                "isDepthBufferEnabled" => return Ok(Some(JavaValue::Int(1))),
+                "setDepthRange" => return Ok(None),
+                "getViewportWidth" => {
+                    return Ok(Some(JavaValue::Int(context.screen_width as i32)));
+                }
+                "getViewportHeight" => {
+                    return Ok(Some(JavaValue::Int(context.screen_height as i32)));
                 }
                 "bindTarget" => {
                     let target_obj = args.first().and_then(|v| v.as_object().ok()).flatten();
@@ -11400,14 +13370,56 @@ impl NativeBridge {
                                     .get(&node_id)
                                     .copied()
                                     .unwrap_or_default();
-                                render_vb_ib(
-                                    vb_id,
-                                    ib_id,
-                                    ap_opt,
-                                    base_tr.mul(&node_tr),
-                                    heap,
-                                    context,
-                                );
+                                let world_tr = base_tr.mul(&node_tr);
+                                let submeshes: Option<Vec<(ObjectId, Option<ObjectId>)>> =
+                                    if let Some(ObjectData::Array(ArrayData::Reference(ib_arr))) =
+                                        heap.get(ib_id)
+                                    {
+                                        let ap_arr = ap_opt.and_then(|aid| match heap.get(aid) {
+                                            Some(ObjectData::Array(ArrayData::Reference(v))) => {
+                                                Some(v.as_slice())
+                                            }
+                                            _ => None,
+                                        });
+                                        Some(
+                                            ib_arr
+                                                .iter()
+                                                .enumerate()
+                                                .filter_map(|(i, sub_ib_opt)| {
+                                                    sub_ib_opt.map(|sub_ib| {
+                                                        let sub_ap = ap_arr
+                                                            .and_then(|v| {
+                                                                v.get(i).copied().flatten()
+                                                            })
+                                                            .or_else(|| {
+                                                                if ap_arr.is_none() {
+                                                                    ap_opt
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            });
+                                                        (sub_ib, sub_ap)
+                                                    })
+                                                })
+                                                .collect(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                if let Some(pairs) = submeshes {
+                                    for (sub_ib, sub_ap) in pairs {
+                                        render_vb_ib(
+                                            vb_id,
+                                            sub_ib,
+                                            sub_ap,
+                                            world_tr,
+                                            heap,
+                                            context,
+                                        );
+                                    }
+                                } else {
+                                    render_vb_ib(vb_id, ib_id, ap_opt, world_tr, heap, context);
+                                }
                             }
                         }
                     }
@@ -11655,8 +13667,13 @@ impl NativeBridge {
         }
 
         if cls == "javax/microedition/m3g/Node"
+            || cls == "javax/microedition/m3g/Transformable"
+            || cls == "javax/microedition/m3g/Object3D"
             || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Node")
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Transformable")
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Object3D")
         {
+            let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => return Ok(None),
                 "getParent" => {
@@ -11669,12 +13686,375 @@ impl NativeBridge {
                     }
                     return Ok(Some(JavaValue::NULL));
                 }
+                "setRenderingEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "renderingEnable", *v);
+                    }
+                    return Ok(None);
+                }
+                "isRenderingEnable" | "isRenderingEnabled" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "renderingEnable").as_int().unwrap_or(1),
+                    )));
+                }
+                "setPickingEnable" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "pickingEnable", *v);
+                    }
+                    return Ok(None);
+                }
+                "isPickingEnable" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "pickingEnable").as_int().unwrap_or(1),
+                    )));
+                }
+                "setScope" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "scope", *v);
+                    }
+                    return Ok(None);
+                }
+                "getScope" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "scope").as_int().unwrap_or(-1),
+                    )));
+                }
+                "setAlphaFactor" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "alphaFactor", *v);
+                    }
+                    return Ok(None);
+                }
+                "getAlphaFactor" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "alphaFactor").as_float().unwrap_or(1.0),
+                    )));
+                }
+                "setTranslation" => {
+                    let tx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ty = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let tz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let entry = context.m3g_transforms.entry(r).or_default();
+                    entry.m[3] = tx;
+                    entry.m[7] = ty;
+                    entry.m[11] = tz;
+                    return Ok(None);
+                }
+                "translate" => {
+                    let tx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ty = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let tz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_translate(tx, ty, tz);
+                    return Ok(None);
+                }
+                "getTranslation" => {
+                    let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
+                            if f.len() >= 3 {
+                                f[0] = mat.m[3];
+                                f[1] = mat.m[7];
+                                f[2] = mat.m[11];
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                "setScale" => {
+                    let sx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let entry = context.m3g_transforms.entry(r).or_default();
+                    let tx = entry.m[3];
+                    let ty = entry.m[7];
+                    let tz = entry.m[11];
+                    *entry = crate::m3d::Mat4::identity();
+                    entry.post_translate(tx, ty, tz);
+                    entry.post_scale(sx, sy, sz);
+                    return Ok(None);
+                }
+                "scale" => {
+                    let sx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let sz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_scale(sx, sy, sz);
+                    return Ok(None);
+                }
+                "setOrientation" => {
+                    let ang = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let entry = context.m3g_transforms.entry(r).or_default();
+                    let tx = entry.m[3];
+                    let ty = entry.m[7];
+                    let tz = entry.m[11];
+                    *entry = crate::m3d::Mat4::identity();
+                    entry.post_translate(tx, ty, tz);
+                    entry.post_rotate(ang, ax, ay, az);
+                    return Ok(None);
+                }
+                "postRotate" | "preRotate" => {
+                    let ang = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    context
+                        .m3g_transforms
+                        .entry(r)
+                        .or_default()
+                        .post_rotate(ang, ax, ay, az);
+                    return Ok(None);
+                }
+                "setTransform" => {
+                    if let Some(tid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let mat = context.m3g_transforms.get(&tid).copied().unwrap_or_default();
+                        context.m3g_transforms.insert(r, mat);
+                    }
+                    return Ok(None);
+                }
+                "getTransform" | "getCompositeTransform" => {
+                    let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                    if let Some(tid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        context.m3g_transforms.insert(tid, mat);
+                    }
+                    return Ok(None);
+                }
+                "getTransformTo" => {
+                    if let Some(tid) = args.get(1).and_then(|v| v.as_object().ok()).flatten() {
+                        let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                        context.m3g_transforms.insert(tid, mat);
+                    }
+                    return Ok(Some(JavaValue::Int(1)));
+                }
+                "setUserID" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "userID", *v);
+                    }
+                    return Ok(None);
+                }
+                "getUserID" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "userID").as_int().unwrap_or(0),
+                    )));
+                }
+                "setUserObject" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "userObject", *v);
+                    }
+                    return Ok(None);
+                }
+                "getUserObject" => return Ok(Some(heap.get_field(r, "userObject"))),
+                "animate" => return Ok(Some(JavaValue::Int(0))),
+                "find" => {
+                    let target_uid = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if let Some(start_id) = receiver {
+                        let mut visited = std::collections::HashSet::new();
+                        let mut queue = std::collections::VecDeque::new();
+                        queue.push_back(start_id);
+                        while let Some(curr) = queue.pop_front() {
+                            if !visited.insert(curr) {
+                                continue;
+                            }
+                            if heap.get_field(curr, "userID").as_int() == Ok(target_uid) {
+                                return Ok(Some(JavaValue::Object(Some(curr))));
+                            }
+                            if let Some(children) = context.m3g_children.get(&curr) {
+                                for &c in children {
+                                    queue.push_back(c);
+                                }
+                            }
+                            for fname in [
+                                "activeCamera",
+                                "background",
+                                "appearance",
+                                "material",
+                                "vertexBuffer",
+                                "indexBuffer",
+                                "texture0",
+                                "image",
+                                "image2D",
+                                "fog",
+                                "compositingMode",
+                                "polygonMode",
+                            ] {
+                                if let Some(oid) =
+                                    heap.get_field(curr, fname).as_object().ok().flatten()
+                                {
+                                    queue.push_back(oid);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(JavaValue::NULL));
+                }
+                "setAlignment" | "align" | "addAnimationTrack" | "removeAnimationTrack" => {
+                    return Ok(None);
+                }
+                "getAnimationTrack" => return Ok(Some(JavaValue::NULL)),
+                "getAnimationTrackCount" => return Ok(Some(JavaValue::Int(0))),
+                "getOrientation" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
+                            if f.len() >= 4 {
+                                f[0] = 0.0;
+                                f[1] = 0.0;
+                                f[2] = 0.0;
+                                f[3] = 1.0;
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                "getReferences" => {
+                    let mut refs: Vec<ObjectId> = Vec::new();
+                    if let Some(children) = context.m3g_children.get(&r) {
+                        refs.extend(children.iter().copied());
+                    }
+                    for fname in [
+                        "background",
+                        "activeCamera",
+                        "vertexBuffer",
+                        "appearance",
+                        "material",
+                        "compositingMode",
+                        "polygonMode",
+                        "image",
+                    ] {
+                        if let Some(oid) = heap.get_field(r, fname).as_object().ok().flatten() {
+                            if !refs.contains(&oid) {
+                                refs.push(oid);
+                            }
+                        }
+                    }
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Reference(arr))) =
+                            heap.get_mut(arr_id)
+                        {
+                            for (i, &oid) in refs.iter().enumerate().take(arr.len()) {
+                                arr[i] = Some(oid);
+                            }
+                        }
+                    }
+                    return Ok(Some(JavaValue::Int(refs.len() as i32)));
+                }
+                "duplicate" => {
+                    let (dup_cls, orig_fields) =
+                        if let Some(ObjectData::Instance(inst)) = heap.get(r) {
+                            (inst.class_name.clone(), Some(inst.fields.clone()))
+                        } else {
+                            (cls.clone(), None)
+                        };
+                    let dup_id = heap.alloc_instance(&dup_cls);
+                    if let Some(fields) = orig_fields {
+                        if let Some(ObjectData::Instance(dup_inst)) = heap.get_mut(dup_id) {
+                            dup_inst.fields = fields;
+                        }
+                    }
+                    if let Some(mat) = context.m3g_transforms.get(&r).copied() {
+                        context.m3g_transforms.insert(dup_id, mat);
+                    }
+                    if let Some(children) = context.m3g_children.get(&r).cloned() {
+                        context.m3g_children.insert(dup_id, children);
+                    }
+                    return Ok(Some(JavaValue::Object(Some(dup_id))));
+                }
                 _ => {}
             }
         }
 
+        if cls == "javax/microedition/m3g/Fog"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/Fog")
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "mode", JavaValue::Int(81)); // LINEAR
+                    heap.set_field(r, "near", JavaValue::Float(0.0));
+                    heap.set_field(r, "far", JavaValue::Float(1.0));
+                    heap.set_field(r, "density", JavaValue::Float(1.0));
+                    heap.set_field(r, "color", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "setColor" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "color", *v);
+                    }
+                    return Ok(None);
+                }
+                "getColor" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "color").as_int().unwrap_or(0),
+                    )));
+                }
+                "setMode" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "mode", *v);
+                    }
+                    return Ok(None);
+                }
+                "getMode" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "mode").as_int().unwrap_or(81),
+                    )));
+                }
+                "setDensity" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "density", *v);
+                    }
+                    return Ok(None);
+                }
+                "getDensity" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "density").as_float().unwrap_or(1.0),
+                    )));
+                }
+                "setLinear" => {
+                    if let Some(n) = args.first() {
+                        heap.set_field(r, "near", *n);
+                    }
+                    if let Some(f) = args.get(1) {
+                        heap.set_field(r, "far", *f);
+                    }
+                    return Ok(None);
+                }
+                "getNearDistance" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "near").as_float().unwrap_or(0.0),
+                    )));
+                }
+                "getFarDistance" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "far").as_float().unwrap_or(1.0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if (cls == "javax/microedition/m3g/MorphingMesh"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/MorphingMesh"))
+            && matches!(method_name, "setWeights" | "getWeights")
+        {
+            return Ok(None);
+        }
+
         // Generic M3G & MascotCapsule fallback: strictly respect return_desc for primitives and objects
         if cls.contains("micro3d") || cls.contains("m3g") {
+            let sig = format!("{}.{}{}", cls, method_name, descriptor);
+            context.unhandled_natives.insert(sig.clone());
+            context.unhandled_native_calls += 1;
+            if let Some(wb) = context.whitebox.as_mut() {
+                wb.record_unhandled_api(context.tick_count, sig);
+            }
             let return_desc = if let Some(idx) = descriptor.rfind(')') {
                 &descriptor[idx + 1..]
             } else {
@@ -11684,7 +14064,7 @@ impl NativeBridge {
                 return Ok(None);
             }
             if return_desc == "Z" {
-                return Ok(Some(JavaValue::Int(1)));
+                return Ok(Some(JavaValue::Int(if context.strict_mode { 0 } else { 1 })));
             }
             if return_desc == "F" {
                 return Ok(Some(JavaValue::Float(0.0)));
@@ -11700,6 +14080,9 @@ impl NativeBridge {
                 return Ok(Some(JavaValue::Int(0)));
             }
             if return_desc.starts_with('L') && return_desc.ends_with(';') {
+                if context.strict_mode {
+                    return Ok(Some(JavaValue::Object(None)));
+                }
                 let target_cls = &return_desc[1..return_desc.len() - 1];
                 let stub_id = heap.alloc_instance(target_cls);
                 return Ok(Some(JavaValue::Object(Some(stub_id))));
@@ -11707,10 +14090,12 @@ impl NativeBridge {
         }
 
         // Universal Stub Fallback (Siemens / Motorola / Nokia / MIDP 2.1 / Vendor extensions)
-        context
-            .unhandled_natives
-            .insert(format!("{}.{}{}", cls, method_name, descriptor));
+        let sig = format!("{}.{}{}", cls, method_name, descriptor);
+        context.unhandled_natives.insert(sig.clone());
         context.unhandled_native_calls += 1;
+        if let Some(wb) = context.whitebox.as_mut() {
+            wb.record_unhandled_api(context.tick_count, sig);
+        }
         if std::env::var_os("J2ME_DEBUG_NATIVE").is_some() {
             println!(
                 "[UNHANDLED NATIVE] {}.{}{} -> universal stub fallback",
@@ -11727,10 +14112,11 @@ impl NativeBridge {
             return Ok(None);
         }
         if return_desc == "Z" {
-            let val = if method_name.starts_with("isSupported")
-                || method_name.starts_with("isAvailable")
-                || method_name.starts_with("can")
-                || method_name.starts_with("has")
+            let val = if !context.strict_mode
+                && (method_name.starts_with("isSupported")
+                    || method_name.starts_with("isAvailable")
+                    || method_name.starts_with("can")
+                    || method_name.starts_with("has"))
             {
                 1
             } else {
@@ -11765,8 +14151,12 @@ impl NativeBridge {
             return Ok(Some(JavaValue::Object(Some(arr_id))));
         }
         if return_desc.starts_with('L') && return_desc.ends_with(';') {
-            let target_cls = &return_desc[1..return_desc.len() - 1];
-            if method_name.starts_with("get") || method_name.starts_with("create") || method_name == "instance" {
+            if !context.strict_mode
+                && (method_name.starts_with("get")
+                    || method_name.starts_with("create")
+                    || method_name == "instance")
+            {
+                let target_cls = &return_desc[1..return_desc.len() - 1];
                 let stub_id = heap.alloc_instance(target_cls);
                 return Ok(Some(JavaValue::Object(Some(stub_id))));
             }
