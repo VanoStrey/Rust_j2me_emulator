@@ -233,10 +233,26 @@ pub struct Player {
 impl Player {
     pub fn new(id: i32, content_type: &str, media_data: Vec<u8>, sample_rate: u32) -> Self {
         let ct_lower = content_type.to_ascii_lowercase();
-        let is_midi = ct_lower.contains("midi")
-            || (media_data.len() >= 4 && &media_data[0..4] == b"MThd");
-        let is_wav =
-            ct_lower.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF");
+        let is_rmid = media_data.len() >= 12
+            && &media_data[0..4] == b"RIFF"
+            && &media_data[8..12] == b"RMID";
+        let has_mthd = media_data
+            .windows(4)
+            .take(256)
+            .any(|w| w == b"MThd");
+        let is_midi = is_rmid || ct_lower.contains("midi") || has_mthd;
+        let is_tone_seq = ct_lower.contains("tone-seq") || ct_lower.contains("tone_seq");
+        let is_nokia_ott = ct_lower.contains("nokia-ott")
+            || ct_lower.contains("ringing-tone")
+            || (media_data.len() >= 3 && media_data[0] == 0x02 && media_data[1] == 0x4A && media_data[2] == 0x3A);
+        let is_au = ct_lower.contains("audio/basic")
+            || ct_lower.contains("audio/au")
+            || (media_data.len() >= 4 && &media_data[0..4] == b".snd");
+        let is_smaf = ct_lower.contains("smaf")
+            || ct_lower.contains("mmf")
+            || (media_data.len() >= 4 && &media_data[0..4] == b"MMMD");
+        let is_wav = !is_rmid
+            && (ct_lower.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF"));
         let is_amr =
             ct_lower.contains("amr") || (media_data.len() >= 6 && &media_data[0..6] == b"#!AMR\n");
         let is_mp3 = ct_lower.contains("mp3")
@@ -253,17 +269,31 @@ impl Player {
             None
         };
 
-        let wav_decoder = if is_wav {
+        let wav_decoder = if midi_synth.is_some() {
+            None
+        } else if is_tone_seq {
+            let signed: Vec<i8> = media_data.iter().map(|&b| b as i8).collect();
+            WavDecoder::parse_tone_sequence(&signed, sample_rate).ok()
+        } else if is_nokia_ott {
+            WavDecoder::parse_nokia_ott(&media_data, sample_rate).ok()
+        } else if is_au {
+            WavDecoder::parse_au(&media_data, sample_rate).ok()
+        } else if is_smaf {
+            WavDecoder::parse_smaf(&media_data, sample_rate).ok()
+        } else if is_wav {
             WavDecoder::parse(&media_data, sample_rate).ok()
         } else if is_amr {
             WavDecoder::parse_amr(&media_data, sample_rate).ok()
         } else if is_mp3 {
             WavDecoder::parse_mp3(&media_data, sample_rate).ok()
-        } else if !is_midi && !media_data.is_empty() {
+        } else if !media_data.is_empty() {
             // Best-effort probe for unlabeled audio streams
             WavDecoder::parse(&media_data, sample_rate)
+                .or_else(|_| WavDecoder::parse_au(&media_data, sample_rate))
                 .or_else(|_| WavDecoder::parse_amr(&media_data, sample_rate))
                 .or_else(|_| WavDecoder::parse_mp3(&media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_smaf(&media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_nokia_ott(&media_data, sample_rate))
                 .ok()
         } else {
             None
@@ -697,13 +727,13 @@ mod tests {
         wav.extend_from_slice(&1u16.to_le_bytes()); // 1 channel
         wav.extend_from_slice(&8000u32.to_le_bytes());
         wav.extend_from_slice(&32000u32.to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&32u16.to_le_bytes()); // 32 bits per sample
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(&64u16.to_le_bytes()); // 64 bits per sample (unsupported)
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&16u32.to_le_bytes());
         wav.extend_from_slice(&[0u8; 16]);
 
-        let err = WavDecoder::parse(&wav, 8000).expect_err("32-bit PCM must be rejected");
+        let err = WavDecoder::parse(&wav, 8000).expect_err("64-bit PCM must be rejected");
         assert!(err.contains("unsupported PCM bit depth"));
     }
 

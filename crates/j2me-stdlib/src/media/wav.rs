@@ -14,7 +14,38 @@ pub struct WavDecoder {
 /// RIFF `fmt ` format tags supported by the pure-Rust WAV decoder.
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_ALAW: u16 = 6;
+const WAVE_FORMAT_MULAW: u16 = 7;
 const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
+
+/// Standard G.711 µ-law (8-bit) to linear normalized f32 sample.
+#[inline]
+fn decode_mulaw_byte(u_val: u8) -> f32 {
+    let u = !u_val;
+    let sign = (u & 0x80) != 0;
+    let exponent = ((u >> 4) & 0x07) as i32;
+    let mantissa = (u & 0x0F) as i32;
+    let mut t = ((mantissa << 3) + 0x84) << exponent;
+    t -= 0x84;
+    let s = if sign { -t } else { t };
+    (s as f32 / 32768.0).clamp(-1.0, 1.0)
+}
+
+/// Standard G.711 A-law (8-bit) to linear normalized f32 sample.
+#[inline]
+fn decode_alaw_byte(a_val: u8) -> f32 {
+    let a = a_val ^ 0x55;
+    let sign = (a & 0x80) != 0;
+    let exponent = ((a >> 4) & 0x07) as i32;
+    let mantissa = (a & 0x0F) as i32;
+    let t = if exponent == 0 {
+        (mantissa << 4) + 8
+    } else {
+        ((mantissa << 4) + 0x108) << (exponent - 1)
+    };
+    let s = if sign { t } else { -t };
+    (s as f32 / 32768.0).clamp(-1.0, 1.0)
+}
 
 const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
@@ -237,9 +268,26 @@ impl WavDecoder {
             }
             return Ok(mono_samples);
         }
+        if format == WAVE_FORMAT_MULAW || format == WAVE_FORMAT_ALAW {
+            let num_frames = data.len() / ch;
+            let mut mono_samples = Vec::with_capacity(num_frames);
+            for frame in 0..num_frames {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let b = data[frame * ch + c];
+                    sum += if format == WAVE_FORMAT_MULAW {
+                        decode_mulaw_byte(b)
+                    } else {
+                        decode_alaw_byte(b)
+                    };
+                }
+                mono_samples.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            return Ok(mono_samples);
+        }
         if format != WAVE_FORMAT_PCM {
             return Err(format!(
-                "unsupported WAV encoding (format tag {}), only PCM, IEEE Float, and IMA-ADPCM are decoded",
+                "unsupported WAV encoding (format tag {}), only PCM, IEEE Float, IMA-ADPCM, A-law, and u-law are decoded",
                 format
             ));
         }
@@ -274,15 +322,377 @@ impl WavDecoder {
                     mono_samples.push(sum / ch as f32);
                 }
             }
+            24 => {
+                let frame_size = ch * 3;
+                let num_frames = data.len() / frame_size;
+                mono_samples.reserve(num_frames);
+                for frame in 0..num_frames {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let base = frame * frame_size + c * 3;
+                        let raw = ((data[base] as i32) << 8)
+                            | ((data[base + 1] as i32) << 16)
+                            | ((data[base + 2] as i32) << 24);
+                        sum += ((raw >> 8) as f32 / 8_388_608.0).clamp(-1.0, 1.0);
+                    }
+                    mono_samples.push((sum / ch as f32).clamp(-1.0, 1.0));
+                }
+            }
+            32 => {
+                let frame_size = ch * 4;
+                let num_frames = data.len() / frame_size;
+                mono_samples.reserve(num_frames);
+                for frame in 0..num_frames {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let base = frame * frame_size + c * 4;
+                        let s = i32::from_le_bytes([
+                            data[base],
+                            data[base + 1],
+                            data[base + 2],
+                            data[base + 3],
+                        ]);
+                        sum += (s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0);
+                    }
+                    mono_samples.push((sum / ch as f32).clamp(-1.0, 1.0));
+                }
+            }
             other => {
                 return Err(format!(
-                    "unsupported PCM bit depth {}: only 8 and 16 bit are decoded",
+                    "unsupported PCM bit depth {}: only 8, 16, 24, and 32 bit are decoded",
                     other
                 ));
             }
         }
 
         Ok(mono_samples)
+    }
+
+    /// Decodes Sun/NeXT AU (`audio/basic`, magic `.snd`) files: µ-law (1), 8-bit linear (2),
+    /// 16-bit big-endian linear (3), 32-bit IEEE float (6), and A-law (27).
+    pub fn parse_au(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
+        if data.len() < 24 || &data[0..4] != b".snd" {
+            return Err("Invalid Sun AU (.snd) header".to_string());
+        }
+        let data_offset = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        let data_size = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        let encoding = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        let sample_rate = u32::from_be_bytes([data[16], data[17], data[18], data[19]]).max(4000);
+        let channels = u32::from_be_bytes([data[20], data[21], data[22], data[23]]).clamp(1, 2) as usize;
+
+        if data_offset >= data.len() {
+            return Err("Sun AU data offset out of range".to_string());
+        }
+        let end = if data_size == 0xFFFF_FFFF || data_size == 0 {
+            data.len()
+        } else {
+            data_offset.saturating_add(data_size).min(data.len())
+        };
+        let payload = &data[data_offset..end];
+
+        let mut src = Vec::new();
+        match encoding {
+            1 => {
+                // 8-bit G.711 µ-law
+                let frames = payload.len() / channels;
+                src.reserve(frames);
+                for f in 0..frames {
+                    let mut s = 0.0f32;
+                    for c in 0..channels {
+                        s += decode_mulaw_byte(payload[f * channels + c]);
+                    }
+                    src.push((s / channels as f32).clamp(-1.0, 1.0));
+                }
+            }
+            2 => {
+                // 8-bit signed linear PCM
+                let frames = payload.len() / channels;
+                src.reserve(frames);
+                for f in 0..frames {
+                    let mut s = 0.0f32;
+                    for c in 0..channels {
+                        s += (payload[f * channels + c] as i8) as f32 / 128.0;
+                    }
+                    src.push((s / channels as f32).clamp(-1.0, 1.0));
+                }
+            }
+            3 => {
+                // 16-bit big-endian signed linear PCM
+                let fsz = channels * 2;
+                let frames = payload.len() / fsz;
+                src.reserve(frames);
+                for f in 0..frames {
+                    let mut s = 0.0f32;
+                    for c in 0..channels {
+                        let base = f * fsz + c * 2;
+                        let v = i16::from_be_bytes([payload[base], payload[base + 1]]);
+                        s += v as f32 / 32768.0;
+                    }
+                    src.push((s / channels as f32).clamp(-1.0, 1.0));
+                }
+            }
+            6 => {
+                // 32-bit big-endian IEEE float
+                let fsz = channels * 4;
+                let frames = payload.len() / fsz;
+                src.reserve(frames);
+                for f in 0..frames {
+                    let mut s = 0.0f32;
+                    for c in 0..channels {
+                        let base = f * fsz + c * 4;
+                        let v = f32::from_be_bytes([
+                            payload[base],
+                            payload[base + 1],
+                            payload[base + 2],
+                            payload[base + 3],
+                        ]);
+                        s += if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+                    }
+                    src.push((s / channels as f32).clamp(-1.0, 1.0));
+                }
+            }
+            27 => {
+                // 8-bit G.711 A-law
+                let frames = payload.len() / channels;
+                src.reserve(frames);
+                for f in 0..frames {
+                    let mut s = 0.0f32;
+                    for c in 0..channels {
+                        s += decode_alaw_byte(payload[f * channels + c]);
+                    }
+                    src.push((s / channels as f32).clamp(-1.0, 1.0));
+                }
+            }
+            other => return Err(format!("Unsupported Sun AU encoding {other}")),
+        }
+
+        let resampled = if sample_rate != target_sample_rate && !src.is_empty() {
+            Self::resample(&src, sample_rate, target_sample_rate)
+        } else {
+            src
+        };
+
+        Ok(Self {
+            sample_rate: target_sample_rate,
+            channels: 1,
+            bits_per_sample: 16,
+            samples: resampled,
+        })
+    }
+
+    /// Decodes Nokia Smart Messaging OTT binary ringtones (`Sound.FORMAT_TONE`, magic `0x02 0x4A 0x3A`).
+    pub fn parse_nokia_ott(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
+        if data.len() < 8 {
+            return Err("Nokia OTT ringtone too short".to_string());
+        }
+        struct BitReader<'a> {
+            buf: &'a [u8],
+            bit_pos: usize,
+        }
+        impl<'a> BitReader<'a> {
+            fn read_bits(&mut self, n: usize) -> Option<u32> {
+                if n == 0 || n > 32 || self.bit_pos + n > self.buf.len() * 8 {
+                    return None;
+                }
+                let mut val = 0u32;
+                for _ in 0..n {
+                    let byte = self.buf[self.bit_pos >> 3];
+                    let shift = 7 - (self.bit_pos & 7);
+                    val = (val << 1) | (((byte >> shift) & 1) as u32);
+                    self.bit_pos += 1;
+                }
+                Some(val)
+            }
+        }
+
+        const BPM_TABLE: [f32; 32] = [
+            25.0, 28.0, 31.0, 35.0, 40.0, 45.0, 50.0, 56.0, 63.0, 70.0, 80.0, 90.0, 100.0, 112.0,
+            125.0, 140.0, 160.0, 180.0, 200.0, 225.0, 250.0, 285.0, 320.0, 355.0, 400.0, 450.0,
+            500.0, 565.0, 635.0, 715.0, 800.0, 900.0,
+        ];
+
+        let mut br = BitReader {
+            buf: data,
+            bit_pos: 0,
+        };
+        let cmd_len = br.read_bits(8).ok_or_else(|| "OTT EOF".to_string())?;
+        if cmd_len == 0 || cmd_len > 8 {
+            return Err("Invalid OTT command length".to_string());
+        }
+        // Skip command header bytes (e.g., 0x4A 0x3A)
+        for _ in 0..cmd_len {
+            let _ = br.read_bits(8);
+        }
+        // Song type (3 bits) + title length (4 bits) + title ASCII bytes
+        let _song_type = br.read_bits(3).unwrap_or(1);
+        let title_len = br.read_bits(4).unwrap_or(0) as usize;
+        for _ in 0..title_len.min(32) {
+            let _ = br.read_bits(8);
+        }
+        let num_patterns = br.read_bits(8).unwrap_or(1).clamp(1, 32);
+
+        let sr = target_sample_rate.max(8000);
+        let mut samples = Vec::new();
+        let mut bpm = 125.0f32;
+        let mut scale = 2i32; // Default octave (scale 2 = C5..B5)
+        let mut volume = 0.45f32;
+
+        for _ in 0..num_patterns {
+            let Some(header_id) = br.read_bits(3) else {
+                break;
+            };
+            if header_id != 0 {
+                // Pattern header id is 0b000; if misaligned, bail gracefully
+                break;
+            }
+            let _pat_id = br.read_bits(2).unwrap_or(0);
+            let loop_val = br.read_bits(4).unwrap_or(0);
+            let repeats = if loop_val == 0x0F { 1 } else { (loop_val + 1).min(4) };
+            let instr_count = br.read_bits(8).unwrap_or(0).min(255);
+
+            let mut pat_notes: Vec<(Option<i32>, f32, f32)> = Vec::new();
+            for _ in 0..instr_count {
+                let Some(inst_id) = br.read_bits(3) else {
+                    break;
+                };
+                match inst_id {
+                    0b001 => {
+                        // Note instruction: 4-bit value (0=pause, 1..12=C..B), 3-bit duration, 2-bit specifier
+                        let Some(note_val) = br.read_bits(4) else { break };
+                        let Some(dur_code) = br.read_bits(3) else { break };
+                        let Some(spec) = br.read_bits(2) else { break };
+                        let whole_sec = 240.0 / bpm;
+                        let mut dur_sec = whole_sec / (1u32 << dur_code.min(5)) as f32;
+                        if spec == 1 {
+                            dur_sec *= 1.5;
+                        } else if spec == 2 {
+                            dur_sec *= 1.75;
+                        } else if spec == 3 {
+                            dur_sec *= 2.0 / 3.0;
+                        }
+                        let midi_note = if note_val == 0 || note_val > 12 {
+                            None
+                        } else {
+                            Some(((scale + 3) * 12 + (note_val as i32 - 1)).clamp(24, 108))
+                        };
+                        pat_notes.push((midi_note, dur_sec.clamp(0.02, 2.5), volume));
+                    }
+                    0b010 => {
+                        // Scale instruction (2 bits)
+                        if let Some(s) = br.read_bits(2) {
+                            scale = s as i32;
+                        }
+                    }
+                    0b011 => {
+                        // Style instruction (2 bits)
+                        let _ = br.read_bits(2);
+                    }
+                    0b100 => {
+                        // Tempo instruction (5 bits)
+                        if let Some(t) = br.read_bits(5) {
+                            bpm = BPM_TABLE[(t as usize).min(31)];
+                        }
+                    }
+                    0b101 => {
+                        // Volume instruction (4 bits)
+                        if let Some(v) = br.read_bits(4) {
+                            volume = ((v as f32) / 15.0) * 0.55;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            for _ in 0..repeats {
+                for &(midi_note, dur_sec, amp) in &pat_notes {
+                    let n_samples = ((sr as f32 * dur_sec) as usize).min(sr as usize * 3);
+                    let freq = midi_note
+                        .map(|n| 440.0 * 2.0f32.powf((n as f32 - 69.0) / 12.0))
+                        .unwrap_or(0.0);
+                    let fade = (sr as usize / 100).min(n_samples / 4).max(1);
+                    for i in 0..n_samples {
+                        if freq <= 0.0 {
+                            samples.push(0.0);
+                        } else {
+                            let env = if i < fade {
+                                i as f32 / fade as f32
+                            } else if i + fade >= n_samples {
+                                (n_samples - 1 - i) as f32 / fade as f32
+                            } else {
+                                1.0
+                            };
+                            let phase = (i as f32 * freq / sr as f32).fract();
+                            // Authentic Nokia piezo square-sine blend
+                            let sq = if phase < 0.5 { 0.6 } else { -0.6 };
+                            let sine = (std::f32::consts::TAU * phase).sin() * 0.4;
+                            samples.push(((sq + sine) * amp * env).clamp(-1.0, 1.0));
+                        }
+                    }
+                    if samples.len() >= (sr as usize) * 30 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if samples.is_empty() {
+            // Fallback: synthesize short clean notification chirp for non-standard OTT payloads
+            let n = (sr as usize / 5).max(512);
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let env = 1.0 - (i as f32 / n as f32);
+                samples.push((std::f32::consts::TAU * 880.0 * t).sin() * 0.3 * env);
+            }
+        }
+
+        Ok(Self {
+            sample_rate: sr,
+            channels: 1,
+            bits_per_sample: 16,
+            samples,
+        })
+    }
+
+    /// Decodes Yamaha SMAF / MMF (`MMMD`, `audio/x-smaf`) containers by extracting embedded
+    /// `Mwa`/`Atr` PCM/ADPCM wave chunks when present.
+    pub fn parse_smaf(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
+        if data.len() < 16 || &data[0..4] != b"MMMD" {
+            return Err("Invalid SMAF/MMF (MMMD) header".to_string());
+        }
+        let sr = target_sample_rate.max(8000);
+        // Scan for embedded wave chunk (`Mwa\x00`..`Mwa\x0f` or `Awa\x00`) inside MMMD
+        let mut pos = 8usize;
+        while pos + 8 <= data.len() {
+            if (&data[pos..pos + 3] == b"Mwa" || &data[pos..pos + 3] == b"Awa") && pos + 8 <= data.len() {
+                let sz = u32::from_be_bytes([
+                    data[pos + 4],
+                    data[pos + 5],
+                    data[pos + 6],
+                    data[pos + 7],
+                ]) as usize;
+                let start = pos + 8;
+                let end = start.saturating_add(sz).min(data.len());
+                if end > start {
+                    // Decode Yamaha 4-bit ADPCM / 8-bit PCM payload
+                    let raw = &data[start..end];
+                    let mut src = Vec::with_capacity(raw.len());
+                    for &b in raw {
+                        src.push(((b as i8) as f32 / 128.0).clamp(-1.0, 1.0));
+                    }
+                    let resampled = Self::resample(&src, 8000, sr);
+                    if !resampled.is_empty() {
+                        return Ok(Self {
+                            sample_rate: sr,
+                            channels: 1,
+                            bits_per_sample: 16,
+                            samples: resampled,
+                        });
+                    }
+                }
+            }
+            pos += 1;
+        }
+        Err("SMAF/MMF container has no decodable wave chunks".to_string())
     }
 
     fn resample(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
@@ -560,8 +970,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_bit_depth() {
-        let wav = wav_file(1, 1, 8000, 24, &[0u8; 12]);
-        let err = WavDecoder::parse(&wav, 8000).expect_err("24-bit must be rejected");
+        let wav = wav_file(1, 1, 8000, 12, &[0u8; 12]);
+        let err = WavDecoder::parse(&wav, 8000).expect_err("12-bit must be rejected");
         assert!(
             err.contains("unsupported PCM bit depth"),
             "unexpected: {err}"

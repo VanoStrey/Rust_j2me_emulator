@@ -38,13 +38,20 @@ pub struct MidiSequence {
 }
 
 impl MidiSequence {
-    pub fn parse(data: &[u8]) -> Result<Self, String> {
-        if data.len() < 14 {
+    pub fn parse(raw_data: &[u8]) -> Result<Self, String> {
+        if raw_data.len() < 14 {
             return Err("MIDI file too short for MThd header".to_string());
         }
 
-        if &data[0..4] != b"MThd" {
-            return Err("Missing 'MThd' header".to_string());
+        // Locate MThd within the first 256 bytes to seamlessly unwrap RIFF-MIDI (RMID) and padded streams
+        let mthd_offset = raw_data
+            .windows(4)
+            .take(256)
+            .position(|w| w == b"MThd")
+            .ok_or_else(|| "Missing 'MThd' header".to_string())?;
+        let data = &raw_data[mthd_offset..];
+        if data.len() < 14 {
+            return Err("MIDI file too short after MThd header".to_string());
         }
 
         let header_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
@@ -414,6 +421,8 @@ struct Voice {
     lfsr: u32,
     lpf_state: f32,
     lpf_alpha: f32,
+    sustained: bool,
+    modulation: f32,
 }
 
 impl Default for Voice {
@@ -440,6 +449,8 @@ impl Default for Voice {
             lfsr: 0xACE1,
             lpf_state: 0.0,
             lpf_alpha: 0.5,
+            sustained: false,
+            modulation: 0.0,
         }
     }
 }
@@ -475,21 +486,35 @@ impl Voice {
         self.state = VoiceState::Attack;
         self.state_time = 0.0;
         self.pitch_decay = 1.0;
+        self.sustained = false;
 
         // Base frequency
         self.base_freq = 440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0);
         self.freq = self.base_freq * 2.0f32.powf(pitch_bend / 12.0);
 
         // Precompute low-pass filter alpha for actual hardware sample rate
-        let cutoff = (self.freq * 4.0).clamp(1200.0, 12000.0);
+        let cutoff = (self.freq * 4.5).clamp(1200.0, 14000.0);
         let dt = 1.0 / sample_rate.max(8000.0);
         self.lpf_alpha = (2.0 * std::f32::consts::PI * cutoff * dt).clamp(0.01, 0.95);
 
-        // Precompute ADSR envelope step rates
-        let attack_time = if self.channel == 9 { 0.002 } else { 0.015 };
-        let decay_time = if self.channel == 9 { 0.15 } else { 0.25 };
-        let sustain_level = if self.channel == 9 { 0.0 } else { 0.65 };
-        let release_time = if self.channel == 9 { 0.05 } else { 0.12 };
+        // Per-GM-family expressive ADSR envelopes
+        let (attack_time, decay_time, sustain_level, release_time) = if self.channel == 9 {
+            (0.002, 0.16, 0.0, 0.05)
+        } else {
+            match self.program >> 3 {
+                0 => (0.004, 0.45, 0.25, 0.18),  // Piano: crisp hammer attack, natural decay
+                1 => (0.003, 0.30, 0.10, 0.14),  // Chromatic Percussion
+                2 => (0.005, 0.08, 0.92, 0.08),  // Organ: instant attack, full sustain
+                3 => (0.004, 0.38, 0.18, 0.15),  // Guitar: plucked decay
+                4 => (0.006, 0.25, 0.55, 0.12),  // Bass: punchy sustain
+                5 | 6 => (0.070, 0.20, 0.85, 0.28), // Strings & Ensemble: smooth bow attack
+                7 => (0.025, 0.18, 0.78, 0.14),  // Brass
+                8 | 9 => (0.020, 0.15, 0.75, 0.12), // Reed & Pipe
+                10 => (0.008, 0.15, 0.75, 0.10), // Synth Lead
+                11 => (0.095, 0.25, 0.82, 0.35), // Synth Pad: lush swell
+                _ => (0.012, 0.25, 0.60, 0.14),
+            }
+        };
 
         self.env_attack_rate = dt / attack_time;
         self.env_decay_rate = (1.0 - sustain_level) * (dt / decay_time);
@@ -599,6 +624,14 @@ impl Voice {
                 }
                 fast_sin(self.phase) * 0.9
             }
+            37 => {
+                // Side Stick / Rimshot
+                self.phase += 420.0 * dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
+                fast_sin(self.phase) * 0.65 + noise * 0.35
+            }
             38 | 40 => {
                 // Snare Drum: Noise + tone
                 self.phase += 190.0 * dt;
@@ -606,15 +639,36 @@ impl Voice {
                     self.phase -= 1.0;
                 }
                 let tone = fast_sin(self.phase) * 0.35;
-                noise * 0.5 + tone
+                noise * 0.55 + tone
             }
-            42 | 44 | 46 => {
-                // Closed/Open Hi-hat: Metallic filtered noise
-                noise * 0.4
+            39 => {
+                // Hand Clap: double-burst filtered noise
+                let burst = if self.state_time < 0.025 { 0.8 } else { 0.45 };
+                noise * burst
             }
-            49 | 57 => {
-                // Crash / Cymbal
-                noise * 0.5
+            42 | 44 | 46 | 54 => {
+                // Closed/Pedal/Open Hi-hat & Tambourine: Metallic filtered noise
+                self.phase += 6200.0 * dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
+                noise * 0.42 + fast_sin(self.phase) * 0.12
+            }
+            49 | 51 | 52 | 55 | 57 | 59 => {
+                // Crash / Ride / Splash Cymbal
+                self.phase += 3400.0 * dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
+                noise * 0.48 + fast_sin(self.phase) * 0.18
+            }
+            56 => {
+                // Cowbell: classic dual-inharmonic oscillators (540Hz + 800Hz)
+                self.phase += 540.0 * dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
+                fast_sin(self.phase) * 0.5 + fast_sin(self.phase * 1.481) * 0.4
             }
             _ => {
                 // Toms / other percussion: decaying tone + noise click
@@ -630,7 +684,12 @@ impl Voice {
     }
 
     fn render_melodic(&mut self, dt: f32) -> f32 {
-        self.phase += self.freq * dt;
+        let vib = if self.modulation > 0.001 {
+            1.0 + fast_sin(self.state_time * 5.5) * self.modulation * 0.015
+        } else {
+            1.0
+        };
+        self.phase += self.freq * vib * dt;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
         }
@@ -642,10 +701,13 @@ use super::manager::DcBlockingFilter;
 
 pub struct MidiSynthesizer {
     sequence: MidiSequence,
-    voices: [Voice; 32],
-    programs: [u8; 16],        // Current program per channel
-    pitch_bends: [f32; 16],    // Pitch bend in semitones per channel
-    channel_volumes: [f32; 16],// Volume scale (0.0..1.0) per channel
+    voices: [Voice; 64],
+    programs: [u8; 16],           // Current program per channel
+    pitch_bends: [f32; 16],       // Pitch bend in semitones per channel
+    channel_volumes: [f32; 16],   // CC7 Volume scale (0.0..1.0) per channel
+    channel_expressions: [f32; 16], // CC11 Expression scale (0.0..1.0) per channel
+    channel_modulation: [f32; 16],  // CC1 Modulation depth (0.0..1.0) per channel
+    sustain_pedal: [bool; 16],      // CC64 Sustain pedal state per channel
     current_tick: u64,
     event_idx: usize,
     pub sample_rate: u32,
@@ -665,6 +727,9 @@ impl MidiSynthesizer {
             programs: [0; 16],
             pitch_bends: [0.0; 16],
             channel_volumes: [1.0; 16],
+            channel_expressions: [1.0; 16],
+            channel_modulation: [0.0; 16],
+            sustain_pedal: [false; 16],
             current_tick: 0,
             event_idx: 0,
             sample_rate,
@@ -769,13 +834,15 @@ impl MidiSynthesizer {
     fn allocate_voice(&mut self, channel: u8, note: u8, velocity: u8, program: u8) {
         let ch_idx = (channel as usize).min(self.pitch_bends.len() - 1);
         let bend = self.pitch_bends[ch_idx];
-        let vol = self.channel_volumes[ch_idx];
+        let vol = self.channel_volumes[ch_idx] * self.channel_expressions[ch_idx];
+        let modulation = self.channel_modulation[ch_idx];
         let sr = self.sample_rate as f32;
 
         // 1. Try to find an inactive voice
         for voice in &mut self.voices {
             if !voice.active {
                 voice.note_on(channel, note, velocity, program, bend, vol, sr);
+                voice.modulation = modulation;
                 return;
             }
         }
@@ -784,6 +851,7 @@ impl MidiSynthesizer {
         for voice in &mut self.voices {
             if voice.state == VoiceState::Release {
                 voice.note_on(channel, note, velocity, program, bend, vol, sr);
+                voice.modulation = modulation;
                 return;
             }
         }
@@ -798,12 +866,19 @@ impl MidiSynthesizer {
             }
         }
         self.voices[min_idx].note_on(channel, note, velocity, program, bend, vol, sr);
+        self.voices[min_idx].modulation = modulation;
     }
 
     fn release_voice(&mut self, channel: u8, note: u8) {
+        let ch_idx = (channel as usize).min(self.sustain_pedal.len() - 1);
+        let pedal_down = self.sustain_pedal[ch_idx];
         for voice in &mut self.voices {
             if voice.active && voice.channel == channel && voice.note == note {
-                voice.note_off();
+                if pedal_down {
+                    voice.sustained = true;
+                } else {
+                    voice.note_off();
+                }
             }
         }
     }
@@ -862,31 +937,73 @@ impl MidiSynthesizer {
                         } => {
                             let ch_idx = channel as usize;
                             if ch_idx < self.channel_volumes.len() {
-                                if controller == 7 {
-                                    // Channel Volume
-                                    let vol = value as f32 / 127.0;
-                                    self.channel_volumes[ch_idx] = vol;
-                                    for voice in &mut self.voices {
-                                        if voice.active && voice.channel == channel {
-                                            voice.update_channel_volume(vol);
+                                match controller {
+                                    1 => {
+                                        // Modulation Wheel (Vibrato LFO)
+                                        let m = value as f32 / 127.0;
+                                        self.channel_modulation[ch_idx] = m;
+                                        for voice in &mut self.voices {
+                                            if voice.active && voice.channel == channel {
+                                                voice.modulation = m;
+                                            }
                                         }
                                     }
-                                } else if controller == 11 {
-                                    // Expression Controller
-                                    let exp = value as f32 / 127.0;
-                                    self.channel_volumes[ch_idx] = exp;
-                                    for voice in &mut self.voices {
-                                        if voice.active && voice.channel == channel {
-                                            voice.update_channel_volume(exp);
+                                    7 => {
+                                        // Channel Volume (independent of CC11 Expression)
+                                        self.channel_volumes[ch_idx] = value as f32 / 127.0;
+                                        let eff = self.channel_volumes[ch_idx]
+                                            * self.channel_expressions[ch_idx];
+                                        for voice in &mut self.voices {
+                                            if voice.active && voice.channel == channel {
+                                                voice.update_channel_volume(eff);
+                                            }
                                         }
                                     }
-                                } else if controller == 120 || controller == 123 {
-                                    // All Sound Off / All Notes Off
-                                    for voice in &mut self.voices {
-                                        if voice.active && voice.channel == channel {
-                                            voice.note_off();
+                                    11 => {
+                                        // Expression Controller (multiplies CC7)
+                                        self.channel_expressions[ch_idx] = value as f32 / 127.0;
+                                        let eff = self.channel_volumes[ch_idx]
+                                            * self.channel_expressions[ch_idx];
+                                        for voice in &mut self.voices {
+                                            if voice.active && voice.channel == channel {
+                                                voice.update_channel_volume(eff);
+                                            }
                                         }
                                     }
+                                    64 => {
+                                        // Sustain Pedal
+                                        let down = value >= 64;
+                                        self.sustain_pedal[ch_idx] = down;
+                                        if !down {
+                                            for voice in &mut self.voices {
+                                                if voice.active
+                                                    && voice.channel == channel
+                                                    && voice.sustained
+                                                {
+                                                    voice.sustained = false;
+                                                    voice.note_off();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    120 | 123 => {
+                                        // All Sound Off / All Notes Off
+                                        self.sustain_pedal[ch_idx] = false;
+                                        for voice in &mut self.voices {
+                                            if voice.active && voice.channel == channel {
+                                                voice.sustained = false;
+                                                voice.note_off();
+                                            }
+                                        }
+                                    }
+                                    121 => {
+                                        // Reset All Controllers
+                                        self.channel_volumes[ch_idx] = 1.0;
+                                        self.channel_expressions[ch_idx] = 1.0;
+                                        self.channel_modulation[ch_idx] = 0.0;
+                                        self.sustain_pedal[ch_idx] = false;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

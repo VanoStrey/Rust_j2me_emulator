@@ -9992,7 +9992,7 @@ impl NativeBridge {
             || class_loader.is_instance_of(&cls, "com/nokia/mid/sound/Sound")
         {
             match method_name {
-                "<init>" => {
+                "<init>" | "init" => {
                     context.audio_api_invoked = true;
                     if let Some(r) = receiver {
                         if !args.is_empty() {
@@ -10001,10 +10001,26 @@ impl NativeBridge {
                                     heap.get(arr_id)
                                 {
                                     let bytes: Vec<u8> = b.iter().map(|&x| x as u8).collect();
-                                    let content_type = if bytes.starts_with(b"MThd") {
+                                    let fmt_type = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                                    let content_type = if fmt_type == 1
+                                        || (bytes.len() >= 3
+                                            && bytes[0] == 0x02
+                                            && bytes[1] == 0x4A
+                                            && bytes[2] == 0x3A)
+                                    {
+                                        "audio/x-nokia-ott"
+                                    } else if bytes.starts_with(b"MThd")
+                                        || (bytes.len() >= 12
+                                            && &bytes[0..4] == b"RIFF"
+                                            && &bytes[8..12] == b"RMID")
+                                    {
                                         "audio/midi"
                                     } else if bytes.starts_with(b"RIFF") {
                                         "audio/wav"
+                                    } else if bytes.starts_with(b".snd") {
+                                        "audio/basic"
+                                    } else if bytes.starts_with(b"MMMD") {
+                                        "audio/x-smaf"
                                     } else {
                                         "audio/midi"
                                     };
@@ -10012,7 +10028,11 @@ impl NativeBridge {
                                     context.players.insert(r, player);
                                 }
                             } else if let Ok(freq) = args[0].as_int() {
-                                let dur = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(200);
+                                let dur = args
+                                    .get(1)
+                                    .and_then(|v| v.as_long().ok().or_else(|| v.as_int().ok().map(|i| i as i64)))
+                                    .unwrap_or(200) as i32;
+                                context.players.remove(&r);
                                 heap.set_field(r, "freq", JavaValue::Int(freq));
                                 heap.set_field(r, "duration", JavaValue::Int(dur));
                             }
@@ -10067,11 +10087,12 @@ impl NativeBridge {
                     return Ok(Some(JavaValue::Int(1))); // SOUND_STOPPED
                 }
                 "setGain" => {
-                    let gain = args.first().and_then(|v| v.as_int().ok()).unwrap_or(100);
+                    let gain = args.first().and_then(|v| v.as_int().ok()).unwrap_or(255).clamp(0, 255);
+                    let scaled_vol = (gain * 100) / 255;
                     if let Some(r) = receiver {
                         heap.set_field(r, "gain", JavaValue::Int(gain));
                         if let Some(player) = context.players.get_mut(&r) {
-                            player.set_volume(gain);
+                            player.set_volume(scaled_vol);
                         }
                     }
                     return Ok(None);
@@ -10091,29 +10112,6 @@ impl NativeBridge {
                     return Ok(None);
                 }
                 "getConcurrentSoundCount" => return Ok(Some(JavaValue::Int(1))),
-                "init" => {
-                    if let Some(r) = receiver {
-                        if !args.is_empty() {
-                            if let Some(arr_id) = args[0].as_object().ok().flatten() {
-                                if let Some(ObjectData::Array(ArrayData::Byte(ref b))) =
-                                    heap.get(arr_id)
-                                {
-                                    let bytes: Vec<u8> = b.iter().map(|&x| x as u8).collect();
-                                    let content_type = if bytes.starts_with(b"MThd") {
-                                        "audio/midi"
-                                    } else if bytes.starts_with(b"RIFF") {
-                                        "audio/wav"
-                                    } else {
-                                        "audio/midi"
-                                    };
-                                    let (_, player) = context.alloc_player(content_type, bytes);
-                                    context.players.insert(r, player);
-                                }
-                            }
-                        }
-                    }
-                    return Ok(None);
-                }
                 "setSoundListener" => {
                     if let (Some(r), Some(listener)) = (receiver, args.first()) {
                         heap.set_field(r, "soundListener", *listener);
@@ -10311,51 +10309,58 @@ impl NativeBridge {
                     let mut content_type = "audio/midi".to_string();
 
                     if !args.is_empty() {
-                        if let Some(stream_id) = args[0].as_object().ok().flatten() {
-                            let mut cur_stream = stream_id;
-                            for _ in 0..10 {
-                                if let Some(buf_id) =
-                                    heap.get_field(cur_stream, "buf").as_object().ok().flatten()
-                                {
-                                    if let Some(ObjectData::Array(ArrayData::Byte(ref b))) =
-                                        heap.get(buf_id)
-                                    {
-                                        let pos = heap
-                                            .get_field(cur_stream, "pos")
-                                            .as_int()
-                                            .unwrap_or(0)
-                                            .max(0) as usize;
-                                        let count = heap
-                                            .get_field(cur_stream, "count")
-                                            .as_int()
-                                            .unwrap_or(b.len() as i32)
-                                            .max(0) as usize;
-                                        let end = count.min(b.len());
-                                        if pos < end {
-                                            media_bytes =
-                                                b[pos..end].iter().map(|&x| x as u8).collect();
-                                        } else if !b.is_empty() {
-                                            media_bytes = b.iter().map(|&x| x as u8).collect();
-                                        }
-                                        break;
-                                    }
-                                }
-                                if let Some(inner) =
-                                    heap.get_field(cur_stream, "in").as_object().ok().flatten()
-                                {
-                                    cur_stream = inner;
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else if let Some(locator_id) = args[0].as_object().ok().flatten() {
-                            if let Some(s) = heap.get_string_utf8(locator_id) {
+                        if let Some(arg0_id) = args[0].as_object().ok().flatten() {
+                            if let Some(s) = heap.get_string_utf8(arg0_id) {
+                                // Manager.createPlayer(String locator)
                                 content_type = s.clone();
-                                // If locator points to a resource in JAR, e.g. "/menu.mid"
                                 if let Some(ref jar) = context.jar {
-                                    let norm = Self::normalize_jar_resource_path(s.trim_start_matches('/'));
+                                    let stripped = s
+                                        .trim_start_matches("resource:")
+                                        .trim_start_matches("jar:")
+                                        .trim_start_matches("file://")
+                                        .trim_start_matches('/');
+                                    let norm = Self::normalize_jar_resource_path(stripped);
                                     if let Some(entry_data) = jar.get_entry(&norm) {
                                         media_bytes = entry_data.to_vec();
+                                    }
+                                }
+                            } else {
+                                // Manager.createPlayer(InputStream stream, String type)
+                                let mut cur_stream = arg0_id;
+                                for _ in 0..10 {
+                                    if let Some(buf_id) =
+                                        heap.get_field(cur_stream, "buf").as_object().ok().flatten()
+                                    {
+                                        if let Some(ObjectData::Array(ArrayData::Byte(ref b))) =
+                                            heap.get(buf_id)
+                                        {
+                                            let pos = heap
+                                                .get_field(cur_stream, "pos")
+                                                .as_int()
+                                                .unwrap_or(0)
+                                                .max(0) as usize;
+                                            let count = heap
+                                                .get_field(cur_stream, "count")
+                                                .as_int()
+                                                .unwrap_or(b.len() as i32)
+                                                .max(0) as usize;
+                                            let end = count.min(b.len());
+                                            if pos < end {
+                                                media_bytes =
+                                                    b[pos..end].iter().map(|&x| x as u8).collect();
+                                            } else if !b.is_empty() {
+                                                media_bytes =
+                                                    b.iter().map(|&x| x as u8).collect();
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    if let Some(inner) =
+                                        heap.get_field(cur_stream, "in").as_object().ok().flatten()
+                                    {
+                                        cur_stream = inner;
+                                    } else {
+                                        break;
                                     }
                                 }
                             }
@@ -10371,11 +10376,20 @@ impl NativeBridge {
                     }
 
                     // Auto-detect format from magic bytes if available
-                    if media_bytes.len() >= 4 {
+                    if media_bytes.len() >= 12
+                        && &media_bytes[0..4] == b"RIFF"
+                        && &media_bytes[8..12] == b"RMID"
+                    {
+                        content_type = "audio/midi".to_string();
+                    } else if media_bytes.len() >= 4 {
                         if &media_bytes[0..4] == b"MThd" {
                             content_type = "audio/midi".to_string();
                         } else if &media_bytes[0..4] == b"RIFF" {
                             content_type = "audio/x-wav".to_string();
+                        } else if &media_bytes[0..4] == b".snd" {
+                            content_type = "audio/basic".to_string();
+                        } else if &media_bytes[0..4] == b"MMMD" {
+                            content_type = "audio/x-smaf".to_string();
                         }
                     }
 
