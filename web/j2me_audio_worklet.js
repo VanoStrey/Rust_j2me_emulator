@@ -1,0 +1,113 @@
+/**
+ * J2ME AUDIO WORKLET PROCESSOR
+ * Dedicated real-time audio thread processor for zero-stutter WebAudio synthesis
+ */
+
+class J2meAudioProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    // 16K samples circular ring buffer (~370 ms capacity at 44.1 kHz)
+    this.ringBuffer = new Float32Array(16384);
+    this.writePos = 0;
+    this.readPos = 0;
+    this.buffered = 0;
+    this.prebuffered = false;
+    this.lastSample = 0.0;
+
+    this.port.onmessage = (event) => {
+      const data = event.data;
+      if (data && data.samples) {
+        const samples = data.samples;
+        const len = samples.length;
+        for (let i = 0; i < len; i++) {
+          this.ringBuffer[this.writePos] = samples[i];
+          this.writePos = (this.writePos + 1) & 16383;
+        }
+        if (this.buffered + len > 16384) {
+          // Ring buffer wrapped: keep readPos aligned with oldest valid sample
+          this.readPos = this.writePos;
+          this.buffered = 16384;
+        } else {
+          this.buffered += len;
+        }
+
+        // Prebuffer threshold (~23ms = 1024 samples)
+        if (!this.prebuffered && this.buffered >= 1024) {
+          this.prebuffered = true;
+        }
+      } else if (data && data.type === 'clear') {
+        this.writePos = 0;
+        this.readPos = 0;
+        this.buffered = 0;
+        this.prebuffered = false;
+        this.lastSample = 0.0;
+        this.ringBuffer.fill(0);
+      }
+    };
+  }
+
+  process(inputs, outputs) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+    const channel = output[0];
+    const len = channel.length;
+
+    if (!this.prebuffered || this.buffered < len) {
+      let written = 0;
+      if (this.prebuffered && this.buffered > 0) {
+        written = this.buffered;
+        for (let i = 0; i < written; i++) {
+          channel[i] = this.ringBuffer[this.readPos];
+          this.readPos = (this.readPos + 1) & 16383;
+        }
+        this.lastSample = channel[written - 1];
+        this.buffered = 0;
+      }
+      if (Math.abs(this.lastSample) > 0.0001) {
+        const fadeLen = Math.min(16, len - written);
+        for (let i = 0; i < fadeLen; i++) {
+          channel[written + i] = this.lastSample * (1.0 - (i + 1) / fadeLen);
+        }
+        for (let i = written + fadeLen; i < len; i++) {
+          channel[i] = 0.0;
+        }
+        this.lastSample = 0.0;
+      } else {
+        channel.fill(0.0, written);
+      }
+      if (this.buffered === 0) {
+        this.prebuffered = false;
+      }
+      if (output.length > 1) {
+        output[1].set(channel);
+      }
+      return true;
+    }
+
+    // Drain from ring buffer
+    for (let i = 0; i < len; i++) {
+      channel[i] = this.ringBuffer[this.readPos];
+      this.readPos = (this.readPos + 1) & 16383;
+    }
+    this.buffered -= len;
+    if (len > 0) {
+      this.lastSample = channel[len - 1];
+    }
+
+    // Discard stale excess if queue grew beyond 120ms to prevent audio-video lag
+    if (this.buffered > 6144) {
+      const excess = this.buffered - 4096;
+      this.readPos = (this.readPos + excess) & 16383;
+      this.buffered -= excess;
+    }
+
+    // Mirror to stereo right channel if available
+    if (output.length > 1) {
+      output[1].set(channel);
+    }
+
+    return true;
+  }
+}
+
+registerProcessor('j2me-audio-processor', J2meAudioProcessor);

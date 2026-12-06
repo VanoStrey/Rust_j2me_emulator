@@ -1190,6 +1190,57 @@ pub extern "C" fn detect_jar_profile_len() -> usize {
     STATE.with(|s| s.borrow().profile_buffer.len())
 }
 
+#[no_mangle]
+pub extern "C" fn emu_set_device_profile(profile_id: u32) -> i32 {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if let Some(ref mut emu) = state.emulator {
+            let profile = j2me_stdlib::emulator::DeviceProfile::from_id(profile_id);
+            emu.set_device_profile(profile);
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn emu_set_rewind_enabled(enabled: i32) {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if let Some(ref mut emu) = state.emulator {
+            emu.enable_rewind(enabled != 0);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn emu_rewind_available_ticks() -> u32 {
+    STATE.with(|s| {
+        let state = s.borrow();
+        state
+            .emulator
+            .as_ref()
+            .map(|e| e.rewind_available_ticks().min(u32::MAX as u64) as u32)
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn emu_rewind_ticks(ticks_back: u32) -> i32 {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if let Some(ref mut emu) = state.emulator {
+            match emu.rewind_ticks(ticks_back as u64) {
+                Ok(restored_tick) => restored_tick.min(i32::MAX as u64) as i32,
+                Err(_) => -1,
+            }
+        } else {
+            -1
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

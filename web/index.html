@@ -1066,11 +1066,18 @@
 
       if (wasm && !isPaused) {
         const frameInterval = 1000 / targetFps;
-        if (timestamp - lastTickTime >= frameInterval) {
-          lastTickTime = timestamp - ((timestamp - lastTickTime) % frameInterval);
+        const elapsed = Math.min(timestamp - lastTickTime, frameInterval * 3);
+        if (elapsed >= frameInterval) {
+          let steps = Math.min(3, Math.floor(elapsed / frameInterval));
+          lastTickTime = timestamp - (elapsed - steps * frameInterval);
 
           const stepStart = performance.now();
-          const isDirty = wasm.emu_tick(frameInterval);
+          let isDirty = false;
+          for (let s = 0; s < steps; s++) {
+            if (wasm.emu_tick(frameInterval)) {
+              isDirty = true;
+            }
+          }
           const stepTime = performance.now() - stepStart;
           tracker.recordFrame(stepTime);
 
@@ -1115,8 +1122,10 @@
       requestAnimationFrame(renderLoop);
     }
 
-    // --- 3. Hardware-Clocked Web Audio Streaming with DC Highpass & DynamicsCompressor ---
+    // --- 3. Real-Time AudioWorklet Web Audio Streaming with DC Highpass & DynamicsCompressor ---
     let totalAudioSamples = 0;
+    let workletNode = null;
+    let workletInitPromise = null;
 
     function initAudioContext() {
       if (!audioCtx) {
@@ -1149,81 +1158,26 @@
         compressorNode.attack.setValueAtTime(0.003, audioCtx.currentTime);
         compressorNode.release.setValueAtTime(0.100, audioCtx.currentTime);
 
-        // 4. Hardware-Clocked Pull Audio Node (2048 samples = ~46.4ms buffer @ 44.1kHz)
-        // Clocked strictly by soundcard DAC hardware; eliminates 100% of RAF timer jitter, GC pressure, and 60Hz step-function hum
-        scriptNode = audioCtx.createScriptProcessor(2048, 0, 1);
-        scriptNode.onaudioprocess = function(e) {
-          const out = e.outputBuffer.getChannelData(0);
-          const bufLen = out.length;
-
-          if (!wasm || !audioBufferPtr || isPaused) {
-            out.fill(0.0);
-            lastAudioSample = 0.0;
-            return;
-          }
-
-          const queueLen = wasm.emu_get_audio_queue_len ? wasm.emu_get_audio_queue_len() : 0;
-          
-          // Jitter buffer pre-buffering: when starting from empty queue, wait for 1024 samples (~23ms)
-          if (!audioPrebuffered) {
-            if (queueLen >= 1024) {
-              audioPrebuffered = true;
-            } else {
-              out.fill(0.0);
-              lastAudioSample = 0.0;
-              return;
-            }
-          }
-
-          const samplesToRead = Math.min(bufLen, queueLen);
-          let readCount = 0;
-          if (samplesToRead > 0) {
-            readCount = wasm.emu_read_audio_samples(audioBufferPtr, samplesToRead);
-          }
-
-          if (readCount > 0) {
-            totalAudioSamples += readCount;
-            const samples = new Float32Array(memory.buffer, audioBufferPtr, readCount);
-            out.set(samples);
-
-            // If queue underran before full buffer was populated, smooth fade-out to zero
-            if (readCount < bufLen) {
-              const cur = samples[readCount - 1];
-              const fadeLen = Math.min(16, bufLen - readCount);
-              for (let i = 0; i < fadeLen; i++) {
-                out[readCount + i] = cur * (1.0 - (i + 1) / fadeLen);
-              }
-              for (let i = readCount + fadeLen; i < bufLen; i++) {
-                out[i] = 0.0;
-              }
-              lastAudioSample = 0.0;
-              audioPrebuffered = false; // Wait for emulator to queue fresh samples
-            } else {
-              lastAudioSample = samples[bufLen - 1];
-            }
-          } else {
-            // Queue empty: smooth fade-out last sample if non-zero to eliminate DC step click
-            if (Math.abs(lastAudioSample) > 0.0001) {
-              const fadeLen = Math.min(16, bufLen);
-              for (let i = 0; i < fadeLen; i++) {
-                out[i] = lastAudioSample * (1.0 - (i + 1) / fadeLen);
-              }
-              for (let i = fadeLen; i < bufLen; i++) {
-                out[i] = 0.0;
-              }
-              lastAudioSample = 0.0;
-            } else {
-              out.fill(0.0);
-            }
-            audioPrebuffered = false;
-          }
-        };
-
-        // Graph: scriptNode -> biquadFilter -> masterGainNode -> compressorNode -> destination
-        scriptNode.connect(biquadFilter);
         biquadFilter.connect(masterGainNode);
         masterGainNode.connect(compressorNode);
         compressorNode.connect(audioCtx.destination);
+
+        // 4. Real-Time AudioWorkletNode (dedicated audio thread, zero main-thread stutter)
+        if (audioCtx.audioWorklet && !workletInitPromise) {
+          workletInitPromise = audioCtx.audioWorklet
+            .addModule("./j2me_audio_worklet.js")
+            .then(() => {
+              workletNode = new AudioWorkletNode(audioCtx, "j2me-audio-processor", {
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [2],
+              });
+              workletNode.connect(biquadFilter);
+            })
+            .catch((err) => {
+              console.warn("[J2ME] AudioWorklet init notice:", err);
+            });
+        }
       }
       if (audioCtx && audioCtx.state === "suspended") {
         audioCtx.resume();
@@ -1234,9 +1188,20 @@
     window.addEventListener("keydown", () => initAudioContext(), { passive: true });
 
     function streamAudio() {
+      const qLen = (wasm && wasm.emu_get_audio_queue_len) ? wasm.emu_get_audio_queue_len() : 0;
+      if (workletNode && wasm && audioBufferPtr && qLen > 0 && !isPaused && !isMuted) {
+        const toRead = Math.min(qLen, 4096);
+        const readCount = wasm.emu_read_audio_samples(audioBufferPtr, toRead);
+        if (readCount > 0) {
+          totalAudioSamples += readCount;
+          const view = new Float32Array(memory.buffer, audioBufferPtr, readCount);
+          const chunk = new Float32Array(readCount);
+          chunk.set(view);
+          workletNode.port.postMessage({ samples: chunk }, [chunk.buffer]);
+        }
+      }
       if (statAudioStream) {
         const stateStr = audioCtx ? audioCtx.state : "ready";
-        const qLen = (wasm && wasm.emu_get_audio_queue_len) ? wasm.emu_get_audio_queue_len() : 0;
         statAudioStream.textContent = `${totalAudioSamples.toLocaleString()} spls (q:${qLen}, ${stateStr})`;
       }
     }

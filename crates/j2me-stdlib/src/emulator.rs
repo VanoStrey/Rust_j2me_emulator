@@ -98,6 +98,82 @@ pub struct EmulatorSaveState {
     pub is_destroyed: bool,
     #[serde(default)]
     pub timers: crate::timer::TimerManager,
+    #[serde(default)]
+    pub tick_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[allow(non_camel_case_types)]
+pub enum DeviceProfile {
+    #[default]
+    Generic240x320,
+    NokiaS40_128x160,
+    NokiaS60_176x208,
+    NokiaN95_240x320,
+    SonyEricssonJP8_240x320,
+    MotorolaV3_176x220,
+}
+
+impl DeviceProfile {
+    pub fn from_id(id: u32) -> Self {
+        match id {
+            1 => Self::NokiaS40_128x160,
+            2 => Self::NokiaS60_176x208,
+            3 => Self::NokiaN95_240x320,
+            4 => Self::SonyEricssonJP8_240x320,
+            5 => Self::MotorolaV3_176x220,
+            _ => Self::Generic240x320,
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Generic240x320 | Self::NokiaN95_240x320 | Self::SonyEricssonJP8_240x320 => {
+                (240, 320)
+            }
+            Self::NokiaS40_128x160 => (128, 160),
+            Self::NokiaS60_176x208 => (176, 208),
+            Self::MotorolaV3_176x220 => (176, 220),
+        }
+    }
+
+    pub fn platform_name(&self) -> &'static str {
+        match self {
+            Self::Generic240x320 => "j2me",
+            Self::NokiaS40_128x160 => "Nokia6230i/03.80",
+            Self::NokiaS60_176x208 => "NokiaN70/5.0638.3.0.1",
+            Self::NokiaN95_240x320 => "NokiaN95/35.0.002",
+            Self::SonyEricssonJP8_240x320 => "SonyEricssonK800i/R1CB",
+            Self::MotorolaV3_176x220 => "MotorolaV3/08.B4.85R",
+        }
+    }
+
+    pub fn target_fps(&self) -> u32 {
+        match self {
+            Self::NokiaS40_128x160 => 20,
+            Self::MotorolaV3_176x220 => 25,
+            _ => 30,
+        }
+    }
+}
+
+/// 10-second `J2SS` keyframe ring buffer (default disabled for zero CLI/fuzzer overhead).
+pub struct RewindBuffer {
+    pub enabled: bool,
+    pub keyframe_interval_ticks: u64,
+    pub max_keyframes: usize,
+    pub keyframes: std::collections::VecDeque<(u64, Vec<u8>)>,
+}
+
+impl Default for RewindBuffer {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            keyframe_interval_ticks: 15, // 0.5s at 30 FPS
+            max_keyframes: 22,           // >= 10 seconds of history
+            keyframes: std::collections::VecDeque::new(),
+        }
+    }
 }
 
 fn default_strict_mode() -> bool {
@@ -156,6 +232,8 @@ pub struct J2meEmulator {
     pub next_gc_bytes: usize,
     pub target_fps: u32,
     pub max_repaints_per_tick: u32,
+    pub device_profile: DeviceProfile,
+    pub rewind: RewindBuffer,
     audio_mix_buf: Vec<f32>,
     audio_player_buf: Vec<f32>,
 }
@@ -225,6 +303,8 @@ impl J2meEmulator {
             next_gc_bytes: DEFAULT_GC_BYTE_WATERMARK,
             target_fps: 30,
             max_repaints_per_tick: 1,
+            device_profile: DeviceProfile::default(),
+            rewind: RewindBuffer::default(),
             audio_mix_buf: Vec::new(),
             audio_player_buf: Vec::new(),
         }
@@ -1352,7 +1432,68 @@ impl J2meEmulator {
         }
         let was_dirty = self.context.screen_dirty;
         self.context.screen_dirty = false;
+        self.maybe_capture_rewind_keyframe();
         was_dirty
+    }
+
+    pub fn set_device_profile(&mut self, profile: DeviceProfile) {
+        self.device_profile = profile;
+        self.target_fps = profile.target_fps();
+        self.context.target_fps = profile.target_fps();
+    }
+
+    pub fn enable_rewind(&mut self, enabled: bool) {
+        self.rewind.enabled = enabled;
+        if !enabled {
+            self.rewind.keyframes.clear();
+        }
+    }
+
+    pub fn rewind_available_ticks(&self) -> u64 {
+        if let Some((oldest_tick, _)) = self.rewind.keyframes.front() {
+            self.context.tick_count.saturating_sub(*oldest_tick)
+        } else {
+            0
+        }
+    }
+
+    fn maybe_capture_rewind_keyframe(&mut self) {
+        if !self.rewind.enabled || !self.is_running || self.rewind.keyframe_interval_ticks == 0 {
+            return;
+        }
+        let tc = self.context.tick_count;
+        if tc > 0 && tc.is_multiple_of(self.rewind.keyframe_interval_ticks) {
+            let bytes = self.export_savestate();
+            if self.rewind.keyframes.len() >= self.rewind.max_keyframes {
+                self.rewind.keyframes.pop_front();
+            }
+            self.rewind.keyframes.push_back((tc, bytes));
+        }
+    }
+
+    /// Rewinds emulator state by up to `ticks_back` ticks using the `J2SS` keyframe ring buffer.
+    /// Returns the restored `tick_count`.
+    pub fn rewind_ticks(&mut self, ticks_back: u64) -> Result<u64, String> {
+        if self.rewind.keyframes.is_empty() {
+            return Err("Rewind buffer is empty".to_string());
+        }
+        let target_tick = self.context.tick_count.saturating_sub(ticks_back);
+        let idx = self
+            .rewind
+            .keyframes
+            .iter()
+            .rposition(|(tc, _)| *tc <= target_tick)
+            .unwrap_or(0);
+        let (restored_tick, bytes) = self
+            .rewind
+            .keyframes
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| "Rewind keyframe index out of bounds".to_string())?;
+        self.import_savestate(&bytes)?;
+        self.context.tick_count = restored_tick;
+        self.rewind.keyframes.truncate(idx + 1);
+        Ok(restored_tick)
     }
 
     /// Perform explicit mark-and-sweep garbage collection, returning count of collected objects.
@@ -2802,6 +2943,7 @@ impl J2meEmulator {
                 .total_completed_critical_exceptions_caught,
             is_destroyed: self.context.is_destroyed,
             timers: self.context.timers.clone(),
+            tick_count: self.context.tick_count,
         };
 
         let json_bytes = serde_json::to_vec(&state).unwrap_or_default();
@@ -2957,6 +3099,9 @@ impl J2meEmulator {
         self.context.rms = state.rms;
         self.context.is_destroyed = state.is_destroyed;
         self.context.timers = state.timers;
+        if state.tick_count > 0 {
+            self.context.tick_count = state.tick_count;
+        }
         self.context.key_states = 0;
         self.context.latched_key_states = 0;
         self.context.held_keys.clear();
