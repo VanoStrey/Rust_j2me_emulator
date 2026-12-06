@@ -7,6 +7,12 @@ use j2me_core::jar::jar_loader::JarArchive;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualFsEntry {
+    File(Vec<u8>),
+    Dir,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GraphicsTarget {
     Display,
@@ -48,6 +54,7 @@ pub struct VmContext {
     pub message_digests: HashMap<ObjectId, MessageDigestState>,
     pub layer_managers: HashMap<ObjectId, LayerManagerState>,
     pub rms: RmsManager,
+    pub virtual_fs: HashMap<String, VirtualFsEntry>,
     pub audio: AudioRingBuffer,
     pub audio_api_invoked: bool,
     pub players: HashMap<ObjectId, Player>,
@@ -405,6 +412,11 @@ impl VmContext {
             message_digests: HashMap::new(),
             layer_managers: HashMap::new(),
             rms: RmsManager::new(),
+            virtual_fs: {
+                let mut fs = HashMap::new();
+                fs.insert("root1/".to_string(), VirtualFsEntry::Dir);
+                fs
+            },
             audio: AudioRingBuffer::new(sample_rate),
             audio_api_invoked: false,
             players: HashMap::new(),

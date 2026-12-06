@@ -1973,7 +1973,44 @@ impl NativeBridge {
                     Self::output_stream_write_bytes(heap, receiver, &payload);
                     return Ok(None);
                 }
-                "flush" | "close" => return Ok(None),
+                "flush" | "close" => {
+                    if let Some(r_id) = receiver {
+                        let target_id = if cls == "java/io/DataOutputStream" {
+                            heap.get_field(r_id, "out")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                                .unwrap_or(r_id)
+                        } else {
+                            r_id
+                        };
+                        let vfs_path = heap
+                            .get_field(target_id, "vfs_path")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|sid| heap.get_string_utf8(sid));
+                        if let Some(path) = vfs_path {
+                            let bytes = heap
+                                .get_field(target_id, "buf")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                                .and_then(|bid| heap.get(bid))
+                                .and_then(|obj| match obj {
+                                    ObjectData::Array(ArrayData::Byte(b)) => {
+                                        Some(b.iter().map(|&x| x as u8).collect::<Vec<u8>>())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            context
+                                .virtual_fs
+                                .insert(path, crate::bridge::context::VirtualFsEntry::File(bytes));
+                        }
+                    }
+                    return Ok(None);
+                }
                 "toByteArray" => {
                     let r_id = receiver.unwrap_or(ObjectId(0));
                     let buf_id = heap.get_field(r_id, "buf").as_object().ok().flatten();
@@ -3947,7 +3984,17 @@ impl NativeBridge {
         // 12b2. java/util/TimeZone
         if cls == "java/util/TimeZone" || class_loader.is_instance_of(&cls, "java/util/TimeZone") {
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "getDefault" | "getTimeZone" => {
                     let tz_id = heap.alloc_instance("java/util/TimeZone");
                     let id_str = args
@@ -4044,7 +4091,17 @@ impl NativeBridge {
                     );
                     return Ok(Some(JavaValue::Object(Some(md_id))));
                 }
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "update" => {
                     let state = context.message_digests.entry(r_id).or_default();
                     if args.len() == 1 {
@@ -4958,7 +5015,17 @@ impl NativeBridge {
         // 16. java/util/Timer & TimerTask
         if cls == "java/util/Timer" || cls.ends_with("/Timer") {
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "schedule" | "scheduleAtFixedRate" => {
                     if let Some(task_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
                         let delay_ms = if args.len() >= 2 {
@@ -5039,7 +5106,17 @@ impl NativeBridge {
             || class_loader.is_instance_of(&cls, "java/util/TimerTask")
         {
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "cancel" => {
                     let mut res = receiver
                         .map(|id| context.timers.cancel_task(id))
@@ -10500,7 +10577,17 @@ impl NativeBridge {
             let rec = receiver.unwrap_or(ObjectId(0));
             let state = context.volume_controls.entry(rec).or_default();
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "setLevel" => {
                     let level = args
                         .first()
@@ -10546,7 +10633,17 @@ impl NativeBridge {
         {
             let rec = receiver.unwrap_or(ObjectId(0));
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "setSequence" => {
                     let seq_arr_id = match args.first().and_then(|v| v.as_object().ok()).flatten() {
                         Some(id) => id,
@@ -11132,7 +11229,9 @@ impl NativeBridge {
                         return Ok(Some(JavaValue::Object(Some(stream_id))));
                     }
 
-                    let conn_cls = if url.starts_with("sms://") {
+                    let conn_cls = if url.starts_with("file://") {
+                        "javax/microedition/io/file/FileConnection"
+                    } else if url.starts_with("sms://") {
                         "javax/wireless/messaging/MessageConnection"
                     } else if url.starts_with("btspp://") {
                         "javax/bluetooth/StreamConnection"
@@ -11142,6 +11241,17 @@ impl NativeBridge {
                         "javax/microedition/io/HttpConnection"
                     };
                     let conn_id = heap.alloc_instance(conn_cls);
+                    if conn_cls == "javax/microedition/io/file/FileConnection" {
+                        let norm = url
+                            .trim_start_matches("file://")
+                            .trim_start_matches('/')
+                            .to_string();
+                        let path_str = heap.alloc_string(&norm);
+                        let raw_url_str = heap.alloc_string(&url);
+                        heap.set_field(conn_id, "path", JavaValue::Object(Some(path_str)));
+                        heap.set_field(conn_id, "url", JavaValue::Object(Some(raw_url_str)));
+                        heap.set_field(conn_id, "open", JavaValue::Int(1));
+                    }
                     return Ok(Some(JavaValue::Object(Some(conn_id))));
                 }
                 _ => {}
@@ -11342,7 +11452,17 @@ impl NativeBridge {
                     _ => {}
                 },
                 "javax/bluetooth/DataElement" => match method_name {
-                    "<init>" => return Ok(None),
+                    "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                     "getLong" => return Ok(Some(JavaValue::Long(0))),
                     "getDataType" | "getBoolean" | "getSize" => {
                         return Ok(Some(JavaValue::Int(0)));
@@ -11354,33 +11474,7 @@ impl NativeBridge {
             }
         }
 
-        // 26b2. javax/microedition/io/file/* (JSR-75 FileConnection) & PIM Stubs
-        if cls.starts_with("javax/microedition/io/file/") {
-            match cls.as_str() {
-                "javax/microedition/io/file/FileSystemRegistry" => {
-                    if method_name == "listRoots" {
-                        let e_id = heap.alloc_instance("java/util/Enumeration");
-                        return Ok(Some(JavaValue::Object(Some(e_id))));
-                    }
-                }
-                "javax/microedition/io/file/FileConnection" => match method_name {
-                    "exists" | "isDirectory" | "canRead" | "canWrite" | "isOpen" => {
-                        return Ok(Some(JavaValue::Int(0)));
-                    }
-                    "fileSize" | "directorySize" | "availableSize" | "totalSize" => {
-                        return Ok(Some(JavaValue::Long(0)));
-                    }
-                    "list" => {
-                        let e_id = heap.alloc_instance("java/util/Enumeration");
-                        return Ok(Some(JavaValue::Object(Some(e_id))));
-                    }
-                    "create" | "mkdir" | "delete" | "close" | "truncate" | "setReadable"
-                    | "setWritable" | "setHidden" | "rename" => return Ok(None),
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
+        // 26b2. javax/microedition/pim/* Stubs (JSR-75 FileConnection is implemented below with virtual FS)
 
         if cls.starts_with("javax/microedition/pim/") {
             match cls.as_str() {
@@ -11930,7 +12024,17 @@ impl NativeBridge {
         {
             let parent_id = receiver.unwrap_or(ObjectId(0));
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "addChild" => {
                     let child_opt = args.first().and_then(|v| v.as_object().ok()).flatten();
                     if let Some(child_id) = child_opt {
@@ -12501,7 +12605,17 @@ impl NativeBridge {
         {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "setTexture" => {
                     let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
                     if let Some(tex) = args.get(1) {
@@ -12887,16 +13001,21 @@ impl NativeBridge {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => {
-                    if let Some(vb) = args.first() {
-                        heap.set_field(r, "vertexBuffer", *vb);
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/SkinnedMesh" | "javax/microedition/m3g/MorphingMesh"
+                    ) {
+                        if let Some(vb) = args.first() {
+                            heap.set_field(r, "vertexBuffer", *vb);
+                        }
+                        if let Some(ib) = args.get(1) {
+                            heap.set_field(r, "indexBuffer", *ib);
+                        }
+                        if let Some(ap) = args.get(2) {
+                            heap.set_field(r, "appearance", *ap);
+                        }
+                        return Ok(None);
                     }
-                    if let Some(ib) = args.get(1) {
-                        heap.set_field(r, "indexBuffer", *ib);
-                    }
-                    if let Some(ap) = args.get(2) {
-                        heap.set_field(r, "appearance", *ap);
-                    }
-                    return Ok(None);
                 }
                 "getVertexBuffer" => return Ok(Some(heap.get_field(r, "vertexBuffer"))),
                 "getIndexBuffer" => {
@@ -13675,7 +13794,17 @@ impl NativeBridge {
         {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
-                "<init>" => return Ok(None),
+                "<init>" => {
+                    if !matches!(
+                        cls.as_str(),
+                        "javax/microedition/m3g/MorphingMesh"
+                            | "javax/microedition/m3g/SkinnedMesh"
+                            | "javax/microedition/m3g/AnimationController"
+                            | "javax/microedition/m3g/AnimationTrack"
+                    ) {
+                        return Ok(None);
+                    }
+                }
                 "getParent" => {
                     if let Some(rec) = receiver {
                         for (&parent, children) in &context.m3g_children {
@@ -14040,11 +14169,806 @@ impl NativeBridge {
             }
         }
 
-        if (cls == "javax/microedition/m3g/MorphingMesh"
-            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/MorphingMesh"))
-            && matches!(method_name, "setWeights" | "getWeights")
+        if cls == "javax/microedition/m3g/MorphingMesh"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/MorphingMesh")
         {
-            return Ok(None);
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "vertexBuffer", *v);
+                    }
+                    if let Some(v) = args.get(1) {
+                        heap.set_field(r, "targets", *v);
+                    }
+                    if let Some(v) = args.get(2) {
+                        heap.set_field(r, "indexBuffer", *v);
+                    }
+                    if let Some(v) = args.get(3) {
+                        heap.set_field(r, "appearance", *v);
+                    }
+                    return Ok(None);
+                }
+                "getMorphTargetCount" => {
+                    let count = heap
+                        .get_field(r, "targets")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| heap.get(id))
+                        .and_then(|o| o.as_array())
+                        .map(|a| a.len() as i32)
+                        .unwrap_or(0);
+                    return Ok(Some(JavaValue::Int(count)));
+                }
+                "getMorphTarget" => {
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
+                    let target = heap
+                        .get_field(r, "targets")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| heap.get(id))
+                        .and_then(|o| match o {
+                            ObjectData::Array(ArrayData::Reference(v)) => v.get(idx).copied().flatten(),
+                            _ => None,
+                        });
+                    return Ok(Some(JavaValue::Object(target)));
+                }
+                "setWeights" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "weights", *v);
+                    }
+                    return Ok(None);
+                }
+                "getWeights" => {
+                    let dst_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let src_vals = heap
+                        .get_field(r, "weights")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| heap.get(id))
+                        .and_then(|o| match o {
+                            ObjectData::Array(ArrayData::Float(v)) => Some(v.clone()),
+                            _ => None,
+                        });
+                    if let (Some(did), Some(src)) = (dst_id, src_vals) {
+                        if let Some(ObjectData::Array(ArrayData::Float(dst))) = heap.get_mut(did) {
+                            let n = dst.len().min(src.len());
+                            dst[..n].copy_from_slice(&src[..n]);
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/SkinnedMesh"
+            || class_loader.is_instance_of(&cls, "javax/microedition/m3g/SkinnedMesh")
+        {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "vertexBuffer", *v);
+                    }
+                    if let Some(v) = args.get(1) {
+                        heap.set_field(r, "indexBuffer", *v);
+                    }
+                    if let Some(v) = args.get(2) {
+                        heap.set_field(r, "appearance", *v);
+                    }
+                    if let Some(v) = args.get(3) {
+                        heap.set_field(r, "skeleton", *v);
+                    }
+                    return Ok(None);
+                }
+                "getSkeleton" => {
+                    return Ok(Some(heap.get_field(r, "skeleton")));
+                }
+                "addTransform" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "lastBone", *v);
+                    }
+                    return Ok(None);
+                }
+                "getBoneVertices" => {
+                    return Ok(Some(JavaValue::Int(0)));
+                }
+                "getBoneTransform" => {
+                    if let Some(tid) = args.get(1).and_then(|v| v.as_object().ok()).flatten() {
+                        context.m3g_transforms.entry(tid).or_insert_with(crate::m3d::Mat4::identity);
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/AnimationController" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "weight", JavaValue::Float(1.0));
+                    heap.set_field(r, "speed", JavaValue::Float(1.0));
+                    heap.set_field(r, "refSeqTime", JavaValue::Float(0.0));
+                    heap.set_field(r, "refWorldTime", JavaValue::Int(0));
+                    heap.set_field(r, "activeStart", JavaValue::Int(0));
+                    heap.set_field(r, "activeEnd", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "setActiveInterval" => {
+                    let start = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let end = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(r, "activeStart", JavaValue::Int(start));
+                    heap.set_field(r, "activeEnd", JavaValue::Int(end));
+                    return Ok(None);
+                }
+                "getActiveIntervalStart" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "activeStart").as_int().unwrap_or(0),
+                    )));
+                }
+                "getActiveIntervalEnd" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "activeEnd").as_int().unwrap_or(0),
+                    )));
+                }
+                "setWeight" => {
+                    let w = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    heap.set_field(r, "weight", JavaValue::Float(w));
+                    return Ok(None);
+                }
+                "getWeight" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "weight").as_float().unwrap_or(1.0),
+                    )));
+                }
+                "setSpeed" => {
+                    let speed = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let world_time = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let cur_speed = heap.get_field(r, "speed").as_float().unwrap_or(1.0);
+                    let ref_seq = heap.get_field(r, "refSeqTime").as_float().unwrap_or(0.0);
+                    let ref_world = heap.get_field(r, "refWorldTime").as_int().unwrap_or(0);
+                    let new_seq = ref_seq + cur_speed * ((world_time - ref_world) as f32);
+                    heap.set_field(r, "refSeqTime", JavaValue::Float(new_seq));
+                    heap.set_field(r, "refWorldTime", JavaValue::Int(world_time));
+                    heap.set_field(r, "speed", JavaValue::Float(speed));
+                    return Ok(None);
+                }
+                "getSpeed" => {
+                    return Ok(Some(JavaValue::Float(
+                        heap.get_field(r, "speed").as_float().unwrap_or(1.0),
+                    )));
+                }
+                "setPosition" => {
+                    let seq_time = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let world_time = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(r, "refSeqTime", JavaValue::Float(seq_time));
+                    heap.set_field(r, "refWorldTime", JavaValue::Int(world_time));
+                    return Ok(None);
+                }
+                "getPosition" => {
+                    let world_time = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let speed = heap.get_field(r, "speed").as_float().unwrap_or(1.0);
+                    let ref_seq = heap.get_field(r, "refSeqTime").as_float().unwrap_or(0.0);
+                    let ref_world = heap.get_field(r, "refWorldTime").as_int().unwrap_or(0);
+                    let pos = ref_seq + speed * ((world_time - ref_world) as f32);
+                    return Ok(Some(JavaValue::Float(pos)));
+                }
+                "getRefWorldTime" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "refWorldTime").as_int().unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/m3g/AnimationTrack" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "sequence", *v);
+                    }
+                    if let Some(v) = args.get(1) {
+                        heap.set_field(r, "property", *v);
+                    }
+                    return Ok(None);
+                }
+                "setController" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "controller", *v);
+                    }
+                    return Ok(None);
+                }
+                "getController" => {
+                    return Ok(Some(heap.get_field(r, "controller")));
+                }
+                "getKeyframeSequence" => {
+                    return Ok(Some(heap.get_field(r, "sequence")));
+                }
+                "getTargetProperty" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "property").as_int().unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        // 28. CLDC 1.1 WeakReference, OutputStreamWriter & MIDP 2.0 CustomItem
+        if cls == "java/lang/ref/WeakReference" || cls == "java/lang/ref/Reference" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    let referent = args.first().copied().unwrap_or(JavaValue::Object(None));
+                    heap.set_field(r, "referent", referent);
+                    return Ok(None);
+                }
+                "get" => {
+                    return Ok(Some(heap.get_field(r, "referent")));
+                }
+                "clear" => {
+                    heap.set_field(r, "referent", JavaValue::Object(None));
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "java/io/OutputStreamWriter" || cls == "java/io/Writer" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(out) = args.first() {
+                        heap.set_field(r, "out", *out);
+                    }
+                    return Ok(None);
+                }
+                "write" => {
+                    let out_id = heap.get_field(r, "out").as_object().ok().flatten();
+                    if descriptor.starts_with("(I)") {
+                        let ch = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                        let mut buf = [0u8; 4];
+                        let s = char::from_u32(ch as u32)
+                            .map(|c| c.encode_utf8(&mut buf).as_bytes())
+                            .unwrap_or(&[]);
+                        let bytes: Vec<i8> = s.iter().map(|&b| b as i8).collect();
+                        Self::output_stream_write_bytes(heap, out_id, &bytes);
+                    } else if descriptor.starts_with("(Ljava/lang/String;") {
+                        let s = args
+                            .first()
+                            .and_then(|v| v.as_object().ok())
+                            .flatten()
+                            .and_then(|sid| heap.get_string_utf8(sid))
+                            .unwrap_or_default();
+                        let slice: String = if args.len() >= 3 {
+                            let off = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                            let len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                            s.chars().skip(off).take(len).collect()
+                        } else {
+                            s
+                        };
+                        let bytes: Vec<i8> = slice.as_bytes().iter().map(|&b| b as i8).collect();
+                        Self::output_stream_write_bytes(heap, out_id, &bytes);
+                    } else if descriptor.starts_with("([C") {
+                        let chars = args
+                            .first()
+                            .and_then(|v| v.as_object().ok())
+                            .flatten()
+                            .and_then(|cid| heap.get(cid))
+                            .and_then(|o| match o {
+                                ObjectData::Array(ArrayData::Char(v)) => Some(v.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let (off, len) = if args.len() >= 3 {
+                            let off = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                            let len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                            (off.min(chars.len()), len.min(chars.len().saturating_sub(off)))
+                        } else {
+                            (0, chars.len())
+                        };
+                        let text = String::from_utf16_lossy(&chars[off..off + len]);
+                        let bytes: Vec<i8> = text.as_bytes().iter().map(|&b| b as i8).collect();
+                        Self::output_stream_write_bytes(heap, out_id, &bytes);
+                    }
+                    return Ok(None);
+                }
+                "flush" | "close" => {
+                    let out_id = heap.get_field(r, "out").as_object().ok().flatten();
+                    if let Some(oid) = out_id {
+                        let vfs_path = heap
+                            .get_field(oid, "vfs_path")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|sid| heap.get_string_utf8(sid));
+                        if let Some(path) = vfs_path {
+                            let bytes = heap
+                                .get_field(oid, "buf")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                                .and_then(|bid| heap.get(bid))
+                                .and_then(|obj| match obj {
+                                    ObjectData::Array(ArrayData::Byte(b)) => {
+                                        Some(b.iter().map(|&x| x as u8).collect::<Vec<u8>>())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            context
+                                .virtual_fs
+                                .insert(path, crate::bridge::context::VirtualFsEntry::File(bytes));
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/lcdui/CustomItem" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(label) = args.first() {
+                        heap.set_field(r, "label", *label);
+                    }
+                    return Ok(None);
+                }
+                "getMinContentWidth" | "getPrefContentWidth" => {
+                    return Ok(Some(JavaValue::Int(context.screen_width.min(120) as i32)));
+                }
+                "getMinContentHeight" | "getPrefContentHeight" => {
+                    return Ok(Some(JavaValue::Int(24)));
+                }
+                "paint" | "repaint" | "invalidate" => {
+                    context.repaint_requested = true;
+                    return Ok(None);
+                }
+                "getInteractionModes" => {
+                    return Ok(Some(JavaValue::Int(0x1F)));
+                }
+                "getGameAction" => {
+                    let kc = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let action = match kc {
+                        -1 | 50 => 1,
+                        -2 | 56 => 6,
+                        -3 | 52 => 2,
+                        -4 | 54 => 5,
+                        -5 | 53 => 8,
+                        _ => 0,
+                    };
+                    return Ok(Some(JavaValue::Int(action)));
+                }
+                _ => {}
+            }
+        }
+
+        // 29. MascotCapsule Micro3D v3 dedicated classes
+        if cls == "com/mascotcapsule/micro3d/v3/Graphics3D" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "bound", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "bind" => {
+                    if let Some(g_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let target = context
+                            .graphics_contexts
+                            .get(&g_id)
+                            .map(|gc| gc.target)
+                            .unwrap_or(GraphicsTarget::Display);
+                        context.m3g_bound_target = Some(target);
+                    } else {
+                        context.m3g_bound_target = Some(GraphicsTarget::Display);
+                    }
+                    heap.set_field(r, "bound", JavaValue::Int(1));
+                    return Ok(None);
+                }
+                "release" => {
+                    context.m3g_bound_target = None;
+                    heap.set_field(r, "bound", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "renderPrimitives" | "renderFigure" | "drawFigure" | "drawCommandList" => {
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "flush" => {
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "dispose" => {
+                    context.m3g_bound_target = None;
+                    heap.set_field(r, "bound", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/Figure" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "pattern", JavaValue::Int(0));
+                    heap.set_field(r, "numPattern", JavaValue::Int(1));
+                    return Ok(None);
+                }
+                "setPosture" => {
+                    if let Some(act) = args.first() {
+                        heap.set_field(r, "actionTable", *act);
+                    }
+                    if let Some(v) = args.get(1) {
+                        heap.set_field(r, "action", *v);
+                    }
+                    if let Some(v) = args.get(2) {
+                        heap.set_field(r, "frame", *v);
+                    }
+                    return Ok(None);
+                }
+                "setTexture" => {
+                    if let Some(tex) = args.first() {
+                        heap.set_field(r, "texture", *tex);
+                    }
+                    return Ok(None);
+                }
+                "getNumPattern" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "numPattern").as_int().unwrap_or(1),
+                    )));
+                }
+                "setPattern" => {
+                    let p = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(r, "pattern", JavaValue::Int(p));
+                    return Ok(None);
+                }
+                "getNumTextures" => {
+                    return Ok(Some(JavaValue::Int(1)));
+                }
+                "selectTexture" | "dispose" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/ActionTable" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "numActions", JavaValue::Int(1));
+                    heap.set_field(r, "numFrames", JavaValue::Int(65536));
+                    return Ok(None);
+                }
+                "getNumActions" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "numActions").as_int().unwrap_or(1),
+                    )));
+                }
+                "getNumFrames" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "numFrames").as_int().unwrap_or(65536),
+                    )));
+                }
+                "dispose" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/FigureLayout" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "scaleX", JavaValue::Int(512));
+                    heap.set_field(r, "scaleY", JavaValue::Int(512));
+                    heap.set_field(r, "centerX", JavaValue::Int((context.screen_width / 2) as i32));
+                    heap.set_field(r, "centerY", JavaValue::Int((context.screen_height / 2) as i32));
+                    return Ok(None);
+                }
+                "setAffineTrans" => {
+                    if let Some(at) = args.first() {
+                        heap.set_field(r, "affineTrans", *at);
+                    }
+                    return Ok(None);
+                }
+                "getAffineTrans" => {
+                    return Ok(Some(heap.get_field(r, "affineTrans")));
+                }
+                "setScale" => {
+                    heap.set_field(r, "scaleX", args.first().copied().unwrap_or(JavaValue::Int(512)));
+                    heap.set_field(r, "scaleY", args.get(1).copied().unwrap_or(JavaValue::Int(512)));
+                    return Ok(None);
+                }
+                "getScaleX" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "scaleX").as_int().unwrap_or(512),
+                    )));
+                }
+                "getScaleY" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "scaleY").as_int().unwrap_or(512),
+                    )));
+                }
+                "setParallelSize" | "setPerspective" => {
+                    return Ok(None);
+                }
+                "setCenter" => {
+                    heap.set_field(r, "centerX", args.first().copied().unwrap_or(JavaValue::Int(0)));
+                    heap.set_field(r, "centerY", args.get(1).copied().unwrap_or(JavaValue::Int(0)));
+                    return Ok(None);
+                }
+                "getCenterX" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "centerX").as_int().unwrap_or(0),
+                    )));
+                }
+                "getCenterY" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "centerY").as_int().unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/Effect3D" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "shading", JavaValue::Int(0));
+                    heap.set_field(r, "semiTransparent", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "setLight" => {
+                    if let Some(l) = args.first() {
+                        heap.set_field(r, "light", *l);
+                    }
+                    return Ok(None);
+                }
+                "getLight" => return Ok(Some(heap.get_field(r, "light"))),
+                "setShadingType" => {
+                    heap.set_field(r, "shading", args.first().copied().unwrap_or(JavaValue::Int(0)));
+                    return Ok(None);
+                }
+                "getShadingType" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "shading").as_int().unwrap_or(0),
+                    )));
+                }
+                "setSphereTexture" => {
+                    if let Some(t) = args.first() {
+                        heap.set_field(r, "sphereTexture", *t);
+                    }
+                    return Ok(None);
+                }
+                "getSphereTexture" => return Ok(Some(heap.get_field(r, "sphereTexture"))),
+                "setSemiTransparentEnabled" | "setTransparency" => {
+                    heap.set_field(
+                        r,
+                        "semiTransparent",
+                        args.first().copied().unwrap_or(JavaValue::Int(0)),
+                    );
+                    return Ok(None);
+                }
+                "isSemiTransparentEnabled" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "semiTransparent").as_int().unwrap_or(0),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/Texture" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "data", *v);
+                    }
+                    return Ok(None);
+                }
+                "dispose" => return Ok(None),
+                _ => {}
+            }
+        }
+
+        if cls == "com/mascotcapsule/micro3d/v3/Light" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            match method_name {
+                "<init>" => {
+                    heap.set_field(r, "dirIntensity", JavaValue::Int(4096));
+                    heap.set_field(r, "ambIntensity", JavaValue::Int(1024));
+                    return Ok(None);
+                }
+                "setParallelLightDirection" => {
+                    if let Some(v) = args.first() {
+                        heap.set_field(r, "direction", *v);
+                    }
+                    return Ok(None);
+                }
+                "getParallelLightDirection" => return Ok(Some(heap.get_field(r, "direction"))),
+                "setParallelLightIntensity" => {
+                    heap.set_field(
+                        r,
+                        "dirIntensity",
+                        args.first().copied().unwrap_or(JavaValue::Int(4096)),
+                    );
+                    return Ok(None);
+                }
+                "getParallelLightIntensity" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "dirIntensity").as_int().unwrap_or(4096),
+                    )));
+                }
+                "setAmbientIntensity" => {
+                    heap.set_field(
+                        r,
+                        "ambIntensity",
+                        args.first().copied().unwrap_or(JavaValue::Int(1024)),
+                    );
+                    return Ok(None);
+                }
+                "getAmbientIntensity" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "ambIntensity").as_int().unwrap_or(1024),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        // 30. JSR-75 FileConnection (in-memory sandboxed virtual FS)
+        if cls == "javax/microedition/io/file/FileSystemRegistry" {
+            match method_name {
+                "listRoots" => {
+                    let root_str = heap.alloc_string("root1/");
+                    let arr = heap.alloc_array(ArrayData::Reference(vec![Some(root_str)]));
+                    let enum_id = heap.alloc_instance("java/util/Enumerator");
+                    heap.set_field(enum_id, "array", JavaValue::Object(Some(arr)));
+                    heap.set_field(enum_id, "cursor", JavaValue::Int(0));
+                    return Ok(Some(JavaValue::Object(Some(enum_id))));
+                }
+                "addFileSystemListener" | "removeFileSystemListener" => {
+                    return Ok(Some(JavaValue::Int(1)));
+                }
+                _ => {}
+            }
+        }
+
+        if cls == "javax/microedition/io/file/FileConnection" {
+            let r = receiver.unwrap_or(ObjectId(0));
+            let path = heap
+                .get_field(r, "path")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|sid| heap.get_string_utf8(sid))
+                .unwrap_or_default();
+            match method_name {
+                "isOpen" => {
+                    return Ok(Some(JavaValue::Int(
+                        heap.get_field(r, "open").as_int().unwrap_or(1),
+                    )));
+                }
+                "close" => {
+                    heap.set_field(r, "open", JavaValue::Int(0));
+                    return Ok(None);
+                }
+                "exists" => {
+                    let exists = context.virtual_fs.contains_key(&path)
+                        || context.virtual_fs.contains_key(&format!("{}/", path.trim_end_matches('/')));
+                    return Ok(Some(JavaValue::Int(if exists { 1 } else { 0 })));
+                }
+                "isDirectory" => {
+                    let dir_key = format!("{}/", path.trim_end_matches('/'));
+                    let is_dir = matches!(
+                        context.virtual_fs.get(&path).or_else(|| context.virtual_fs.get(&dir_key)),
+                        Some(crate::bridge::context::VirtualFsEntry::Dir)
+                    );
+                    return Ok(Some(JavaValue::Int(if is_dir { 1 } else { 0 })));
+                }
+                "create" => {
+                    context
+                        .virtual_fs
+                        .entry(path)
+                        .or_insert_with(|| crate::bridge::context::VirtualFsEntry::File(Vec::new()));
+                    return Ok(None);
+                }
+                "mkdir" => {
+                    let dir_key = format!("{}/", path.trim_end_matches('/'));
+                    context
+                        .virtual_fs
+                        .insert(dir_key, crate::bridge::context::VirtualFsEntry::Dir);
+                    return Ok(None);
+                }
+                "delete" => {
+                    let dir_key = format!("{}/", path.trim_end_matches('/'));
+                    context.virtual_fs.remove(&path);
+                    context.virtual_fs.remove(&dir_key);
+                    return Ok(None);
+                }
+                "fileSize" => {
+                    let sz = match context.virtual_fs.get(&path) {
+                        Some(crate::bridge::context::VirtualFsEntry::File(b)) => b.len() as i64,
+                        _ => -1,
+                    };
+                    return Ok(Some(JavaValue::Long(sz)));
+                }
+                "availableSize" | "totalSize" => {
+                    return Ok(Some(JavaValue::Long(16 * 1024 * 1024)));
+                }
+                "openInputStream" | "openDataInputStream" => {
+                    let data = match context.virtual_fs.get(&path) {
+                        Some(crate::bridge::context::VirtualFsEntry::File(b)) => {
+                            b.iter().map(|&x| x as i8).collect::<Vec<i8>>()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let len = data.len() as i32;
+                    let buf_id = heap.alloc_array(ArrayData::Byte(data));
+                    let stream_id = heap.alloc_instance("java/io/ByteArrayInputStream");
+                    heap.set_field(stream_id, "buf", JavaValue::Object(Some(buf_id)));
+                    heap.set_field(stream_id, "pos", JavaValue::Int(0));
+                    heap.set_field(stream_id, "count", JavaValue::Int(len));
+                    if method_name == "openDataInputStream" {
+                        let dis_id = heap.alloc_instance("java/io/DataInputStream");
+                        heap.set_field(dis_id, "in", JavaValue::Object(Some(stream_id)));
+                        return Ok(Some(JavaValue::Object(Some(dis_id))));
+                    }
+                    return Ok(Some(JavaValue::Object(Some(stream_id))));
+                }
+                "openOutputStream" | "openDataOutputStream" => {
+                    let buf_id = heap.alloc_array(ArrayData::Byte(Vec::new()));
+                    let stream_id = heap.alloc_instance("java/io/ByteArrayOutputStream");
+                    let path_str = heap.alloc_string(&path);
+                    heap.set_field(stream_id, "buf", JavaValue::Object(Some(buf_id)));
+                    heap.set_field(stream_id, "count", JavaValue::Int(0));
+                    heap.set_field(stream_id, "vfs_path", JavaValue::Object(Some(path_str)));
+                    if method_name == "openDataOutputStream" {
+                        let dos_id = heap.alloc_instance("java/io/DataOutputStream");
+                        heap.set_field(dos_id, "out", JavaValue::Object(Some(stream_id)));
+                        return Ok(Some(JavaValue::Object(Some(dos_id))));
+                    }
+                    return Ok(Some(JavaValue::Object(Some(stream_id))));
+                }
+                "list" => {
+                    let prefix = format!("{}/", path.trim_end_matches('/'));
+                    let mut entries: Vec<Option<ObjectId>> = Vec::new();
+                    let mut keys: Vec<String> = context
+                        .virtual_fs
+                        .keys()
+                        .filter(|k| *k != &prefix && k.starts_with(&prefix))
+                        .map(|k| k[prefix.len()..].to_string())
+                        .collect();
+                    keys.sort();
+                    for name in keys {
+                        entries.push(Some(heap.alloc_string(&name)));
+                    }
+                    let arr = heap.alloc_array(ArrayData::Reference(entries));
+                    let enum_id = heap.alloc_instance("java/util/Enumerator");
+                    heap.set_field(enum_id, "array", JavaValue::Object(Some(arr)));
+                    heap.set_field(enum_id, "cursor", JavaValue::Int(0));
+                    return Ok(Some(JavaValue::Object(Some(enum_id))));
+                }
+                "getURL" => return Ok(Some(heap.get_field(r, "url"))),
+                "getPath" => return Ok(Some(heap.get_field(r, "path"))),
+                "getName" => {
+                    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    let s = heap.alloc_string(name);
+                    return Ok(Some(JavaValue::Object(Some(s))));
+                }
+                "canRead" | "canWrite" => return Ok(Some(JavaValue::Int(1))),
+                "isHidden" => return Ok(Some(JavaValue::Int(0))),
+                _ => {}
+            }
         }
 
         // Generic M3G & MascotCapsule fallback: strictly respect return_desc for primitives and objects
