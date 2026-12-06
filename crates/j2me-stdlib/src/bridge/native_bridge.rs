@@ -2279,6 +2279,25 @@ impl NativeBridge {
                     }
                     return Ok(Some(JavaValue::Long(0)));
                 }
+                "markSupported" => return Ok(Some(JavaValue::Int(1))),
+                "mark" => {
+                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let in_val = heap.get_field(r_id, "in").as_object().ok().flatten();
+                    if let Some(stream_id) = in_val {
+                        let pos = heap.get_field(stream_id, "pos").as_int().unwrap_or(0);
+                        heap.set_field(r_id, "markPos", JavaValue::Int(pos));
+                    }
+                    return Ok(None);
+                }
+                "reset" => {
+                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let mark_pos = heap.get_field(r_id, "markPos").as_int().unwrap_or(0);
+                    let in_val = heap.get_field(r_id, "in").as_object().ok().flatten();
+                    if let Some(stream_id) = in_val {
+                        heap.set_field(stream_id, "pos", JavaValue::Int(mark_pos));
+                    }
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -6525,6 +6544,60 @@ impl NativeBridge {
                     tb.title = s;
                     return Ok(None);
                 }
+                "getChars" => {
+                    let tb = context.text_boxes.entry(tb_id).or_default();
+                    let utf16: Vec<u16> = tb.text.encode_utf16().collect();
+                    let mut copied = 0i32;
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Char(dst))) = heap.get_mut(arr_id) {
+                            let n = dst.len().min(utf16.len());
+                            dst[..n].copy_from_slice(&utf16[..n]);
+                            copied = n as i32;
+                        }
+                    }
+                    return Ok(Some(JavaValue::Int(copied)));
+                }
+                "setChars" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let chars = match heap.get(arr_id) {
+                            Some(ObjectData::Array(ArrayData::Char(v))) => v.clone(),
+                            _ => Vec::new(),
+                        };
+                        let off = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                        let len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(chars.len() as i32).max(0) as usize;
+                        let start = off.min(chars.len());
+                        let end = start.saturating_add(len).min(chars.len());
+                        let text = String::from_utf16_lossy(&chars[start..end]);
+                        let tb = context.text_boxes.entry(tb_id).or_default();
+                        tb.text = text;
+                        tb.caret_position = tb.text.len() as i32;
+                    }
+                    return Ok(None);
+                }
+                "insert" => {
+                    let ins = if let Some(sid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        heap.get_string_utf8(sid).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let pos = args.last().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let tb = context.text_boxes.entry(tb_id).or_default();
+                    let byte_idx = tb.text.char_indices().nth(pos).map(|(i, _)| i).unwrap_or(tb.text.len());
+                    tb.text.insert_str(byte_idx, &ins);
+                    tb.caret_position = tb.text.len() as i32;
+                    return Ok(None);
+                }
+                "delete" => {
+                    let off = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let len = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let tb = context.text_boxes.entry(tb_id).or_default();
+                    let chars: Vec<char> = tb.text.chars().collect();
+                    let start = off.min(chars.len());
+                    let end = start.saturating_add(len).min(chars.len());
+                    tb.text = chars[..start].iter().chain(chars[end..].iter()).collect();
+                    tb.caret_position = tb.text.len() as i32;
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -6615,6 +6688,60 @@ impl NativeBridge {
                         .unwrap_or_default();
                     let tb = context.text_boxes.entry(tf_id).or_default();
                     tb.title = s;
+                    return Ok(None);
+                }
+                "getChars" => {
+                    let tb = context.text_boxes.entry(tf_id).or_default();
+                    let utf16: Vec<u16> = tb.text.encode_utf16().collect();
+                    let mut copied = 0i32;
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        if let Some(ObjectData::Array(ArrayData::Char(dst))) = heap.get_mut(arr_id) {
+                            let n = dst.len().min(utf16.len());
+                            dst[..n].copy_from_slice(&utf16[..n]);
+                            copied = n as i32;
+                        }
+                    }
+                    return Ok(Some(JavaValue::Int(copied)));
+                }
+                "setChars" => {
+                    if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let chars = match heap.get(arr_id) {
+                            Some(ObjectData::Array(ArrayData::Char(v))) => v.clone(),
+                            _ => Vec::new(),
+                        };
+                        let off = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                        let len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(chars.len() as i32).max(0) as usize;
+                        let start = off.min(chars.len());
+                        let end = start.saturating_add(len).min(chars.len());
+                        let text = String::from_utf16_lossy(&chars[start..end]);
+                        let tb = context.text_boxes.entry(tf_id).or_default();
+                        tb.text = text;
+                        tb.caret_position = tb.text.len() as i32;
+                    }
+                    return Ok(None);
+                }
+                "insert" => {
+                    let ins = if let Some(sid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        heap.get_string_utf8(sid).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let pos = args.last().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let tb = context.text_boxes.entry(tf_id).or_default();
+                    let byte_idx = tb.text.char_indices().nth(pos).map(|(i, _)| i).unwrap_or(tb.text.len());
+                    tb.text.insert_str(byte_idx, &ins);
+                    tb.caret_position = tb.text.len() as i32;
+                    return Ok(None);
+                }
+                "delete" => {
+                    let off = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let len = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let tb = context.text_boxes.entry(tf_id).or_default();
+                    let chars: Vec<char> = tb.text.chars().collect();
+                    let start = off.min(chars.len());
+                    let end = start.saturating_add(len).min(chars.len());
+                    tb.text = chars[..start].iter().chain(chars[end..].iter()).collect();
+                    tb.caret_position = tb.text.len() as i32;
                     return Ok(None);
                 }
                 _ => {}
