@@ -12536,6 +12536,63 @@ impl NativeBridge {
                         .unwrap_or(0);
                     return Ok(Some(JavaValue::Int(count)));
                 }
+                "getIndices" => {
+                    let out_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let strips = heap
+                        .get_field(r, "stripLengths")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|sid| match heap.get(sid) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let explicit_indices = heap
+                        .get_field(r, "indices")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|iid| match heap.get(iid) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                            _ => None,
+                        });
+                    let first_index = heap.get_field(r, "firstIndex").as_int().unwrap_or(0);
+
+                    let mut expanded = Vec::new();
+                    let mut cursor = 0usize;
+                    for strip_len in strips {
+                        let sl = strip_len.max(0) as usize;
+                        if sl >= 3 {
+                            for i in 0..(sl - 2) {
+                                let idx_at = |k: usize| -> i32 {
+                                    if let Some(ref arr) = explicit_indices {
+                                        arr.get(cursor + k).copied().unwrap_or(0)
+                                    } else {
+                                        first_index + (cursor + k) as i32
+                                    }
+                                };
+                                if i % 2 == 0 {
+                                    expanded.push(idx_at(i));
+                                    expanded.push(idx_at(i + 1));
+                                    expanded.push(idx_at(i + 2));
+                                } else {
+                                    expanded.push(idx_at(i + 1));
+                                    expanded.push(idx_at(i));
+                                    expanded.push(idx_at(i + 2));
+                                }
+                            }
+                        }
+                        cursor += sl;
+                    }
+                    if let Some(oid) = out_id {
+                        if let Some(ObjectData::Array(ArrayData::Int(dst))) = heap.get_mut(oid) {
+                            let n = dst.len().min(expanded.len());
+                            dst[..n].copy_from_slice(&expanded[..n]);
+                        }
+                    }
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -14626,7 +14683,125 @@ impl NativeBridge {
                     heap.set_field(r, "bound", JavaValue::Int(0));
                     return Ok(None);
                 }
-                "renderPrimitives" | "renderFigure" | "drawFigure" | "drawCommandList" => {
+                "renderPrimitives" => {
+                    // renderPrimitives(Texture, x, y, FigureLayout, Effect3D, command, numPrimitives, vertices[], normals[], texCoords[], colors[])
+                    let command = args.get(5).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let num_prims = args
+                        .get(6)
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(command & 0xFF)
+                        .clamp(0, 2048) as usize;
+                    let prim_type = (command >> 24) & 0x0F; // 4=TRIANGLES, 5=QUADS
+                    let verts = args
+                        .get(7)
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|id| match heap.get(id) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                            _ => None,
+                        });
+                    let colors = args
+                        .get(10)
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|id| match heap.get(id) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => Some(v.clone()),
+                            _ => None,
+                        });
+
+                    if let Some(v_arr) = verts {
+                        let scale = 1.0f32 / 256.0;
+                        let mvp = crate::m3d::Mat4::identity();
+                        let make_v = |idx: usize, col: u32| -> crate::m3d::Vertex3D {
+                            let x = v_arr.get(idx * 3).copied().unwrap_or(0) as f32 * scale;
+                            let y = v_arr.get(idx * 3 + 1).copied().unwrap_or(0) as f32 * scale;
+                            let z = (v_arr.get(idx * 3 + 2).copied().unwrap_or(0) as f32 * scale)
+                                .clamp(-0.99, 0.99);
+                            crate::m3d::Vertex3D {
+                                pos: [x, y, z],
+                                uv: [0.0, 0.0],
+                                color: col,
+                            }
+                        };
+                        let prim_color = |p: usize| -> u32 {
+                            let rgb = colors
+                                .as_ref()
+                                .and_then(|c| c.get(p).or_else(|| c.first()))
+                                .copied()
+                                .unwrap_or(0x00FF_FFFF) as u32;
+                            let r_c = ((rgb >> 16) & 0xFF) as u8;
+                            let g_c = ((rgb >> 8) & 0xFF) as u8;
+                            let b_c = (rgb & 0xFF) as u8;
+                            make_rgba(r_c, g_c, b_c, 255)
+                        };
+
+                        if prim_type == 5 {
+                            // PRIMITVE_QUADS: 4 vertices per quad -> 2 triangles
+                            for p in 0..num_prims {
+                                let base = p * 4;
+                                if (base + 3) * 3 + 2 >= v_arr.len() {
+                                    break;
+                                }
+                                let col = prim_color(p);
+                                let v0 = make_v(base, col);
+                                let v1 = make_v(base + 1, col);
+                                let v2 = make_v(base + 2, col);
+                                let v3 = make_v(base + 3, col);
+                                context.renderer_3d.draw_triangle(
+                                    &mut context.framebuffer,
+                                    &v0,
+                                    &v1,
+                                    &v2,
+                                    &mvp,
+                                    None,
+                                    false,
+                                    false,
+                                    162,
+                                    false,
+                                );
+                                context.renderer_3d.draw_triangle(
+                                    &mut context.framebuffer,
+                                    &v0,
+                                    &v2,
+                                    &v3,
+                                    &mvp,
+                                    None,
+                                    false,
+                                    false,
+                                    162,
+                                    false,
+                                );
+                            }
+                        } else {
+                            // PRIMITVE_TRIANGLES (default): 3 vertices per triangle
+                            for p in 0..num_prims {
+                                let base = p * 3;
+                                if (base + 2) * 3 + 2 >= v_arr.len() {
+                                    break;
+                                }
+                                let col = prim_color(p);
+                                let v0 = make_v(base, col);
+                                let v1 = make_v(base + 1, col);
+                                let v2 = make_v(base + 2, col);
+                                context.renderer_3d.draw_triangle(
+                                    &mut context.framebuffer,
+                                    &v0,
+                                    &v1,
+                                    &v2,
+                                    &mvp,
+                                    None,
+                                    false,
+                                    false,
+                                    162,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    context.screen_dirty = true;
+                    return Ok(None);
+                }
+                "renderFigure" | "drawFigure" | "drawCommandList" => {
                     context.screen_dirty = true;
                     return Ok(None);
                 }
@@ -14691,8 +14866,43 @@ impl NativeBridge {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => {
-                    heap.set_field(r, "numActions", JavaValue::Int(1));
-                    heap.set_field(r, "numFrames", JavaValue::Int(65536));
+                    let mut num_actions = 1i32;
+                    let mut frame_counts: Vec<i32> = vec![65536];
+                    if let Some(arg0) = args.first().and_then(|v| v.as_object().ok()).flatten() {
+                        let raw: Option<Vec<u8>> = match heap.get(arg0) {
+                            Some(ObjectData::Array(ArrayData::Byte(b))) => {
+                                Some(b.iter().map(|&x| x as u8).collect())
+                            }
+                            Some(ObjectData::String(path)) => context
+                                .jar
+                                .as_ref()
+                                .and_then(|j| j.get_entry(path.trim_start_matches('/')))
+                                .map(|b| b.to_vec()),
+                            _ => None,
+                        };
+                        if let Some(bytes) = raw {
+                            if bytes.len() >= 6 && &bytes[0..2] == b"MT" {
+                                let na = u16::from_le_bytes([bytes[4], bytes[5]]) as i32;
+                                if na > 0 && na <= 512 {
+                                    num_actions = na;
+                                    let mut fc = Vec::with_capacity(na as usize);
+                                    for i in 0..(na as usize) {
+                                        let off = 6 + i * 2;
+                                        let frames = if off + 1 < bytes.len() {
+                                            u16::from_le_bytes([bytes[off], bytes[off + 1]]) as i32
+                                        } else {
+                                            16
+                                        };
+                                        fc.push(frames.max(1) * 65536);
+                                    }
+                                    frame_counts = fc;
+                                }
+                            }
+                        }
+                    }
+                    let fc_arr = heap.alloc_array(ArrayData::Int(frame_counts));
+                    heap.set_field(r, "numActions", JavaValue::Int(num_actions));
+                    heap.set_field(r, "frameCounts", JavaValue::Object(Some(fc_arr)));
                     return Ok(None);
                 }
                 "getNumActions" => {
@@ -14701,9 +14911,18 @@ impl NativeBridge {
                     )));
                 }
                 "getNumFrames" => {
-                    return Ok(Some(JavaValue::Int(
-                        heap.get_field(r, "numFrames").as_int().unwrap_or(65536),
-                    )));
+                    let idx = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0).max(0) as usize;
+                    let frames = heap
+                        .get_field(r, "frameCounts")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|aid| match heap.get(aid) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => v.get(idx).copied(),
+                            _ => None,
+                        })
+                        .unwrap_or(65536);
+                    return Ok(Some(JavaValue::Int(frames)));
                 }
                 "dispose" => return Ok(None),
                 _ => {}

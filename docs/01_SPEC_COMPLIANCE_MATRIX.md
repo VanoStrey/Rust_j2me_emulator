@@ -9,7 +9,7 @@
 
 | Subsystem Metric | Live Code Value | Omega Target | Status |
 |---|---|---|---|
-| **Target Profile Classes Audited** | `129` classes (`REAL`: `113`, `PARTIAL`: `5`, `STUB`: `11`, `MISSING`: `0`) | `REAL` on JP-8 + Nokia S40/S60 (`0 STUB` fallbacks) | IN PROGRESS |
+| **Target Profile Classes Audited** | `129` classes (`REAL`: `115`, `PARTIAL`: `3`, `STUB`: `11`, `MISSING`: `0`) | `REAL` on JP-8 + Nokia S40/S60 (`0 STUB` fallbacks) | IN PROGRESS |
 | **JVM Bytecode Opcodes Decoded** (`instruction.rs`) | `201` opcodes; unknown -> `DecodeError` | All CLDC 1.1 opcodes; unknown -> `VerifyError`/`VirtualMachineError` | PASS |
 | **Guest-Path `.unwrap()` in `interpreter.rs`** | `0` sites | `0` sites (`Result` propagation only) | PASS |
 | **WASM C-ABI Pointer Hygiene** (`j2me-wasm/src/lib.rs`) | `67` exports (`12` ptr-taking; unvalidated: none) | `0` unvalidated raw pointer exports + `emu_set_sound` (`present`) | PASS |
@@ -35,12 +35,12 @@
 | Vendor (`Siemens`/`Motorola`) | 2 | 0 | 0 | 2 | 0 |
 | JSR-135 (`media`) | 2 | 2 | 0 | 0 | 0 |
 | JSR-135 (`media.control`) | 2 | 2 | 0 | 0 | 0 |
-| JSR-184 (`m3g`) | 30 | 28 | 2 | 0 | 0 |
+| JSR-184 (`m3g`) | 30 | 30 | 0 | 0 | 0 |
 | MascotCapsule v3 | 10 | 10 | 0 | 0 | 0 |
 | JSR-75 (`io.file`) | 2 | 2 | 0 | 0 | 0 |
 | JSR-82 (`bluetooth`) | 3 | 0 | 0 | 3 | 0 |
 | JSR-120 (`wma`) | 2 | 0 | 0 | 2 | 0 |
-| **TOTAL** | **129** | **113** | **5** | **11** | **0** |
+| **TOTAL** | **129** | **115** | **3** | **11** | **0** |
 
 ### Status Definitions
 - **`REAL`**: Backed by genuine VM/native state, graphics rasterization, audio synthesis, or persistence with `>= 70%` standard method coverage and no silent semantic falsification.
@@ -71,7 +71,7 @@
 | CLDC 1.1 (`java.lang`) | `java/lang/Byte` | No | L3512–L3607 | `6/6` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.lang`) | `java/lang/Short` | No | L3512–L3607 | `6/6` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.lang`) | `java/lang/Character` | No | L3512–L3607 | `9/9` | **REAL** | Implemented & backed by native state |
-| CLDC 1.1 (`java.lang.ref`) | `java/lang/ref/WeakReference` | No | L14452–L14469 | `3/3` | **REAL** | Implemented & backed by native state |
+| CLDC 1.1 (`java.lang.ref`) | `java/lang/ref/WeakReference` | No | L14509–L14526 | `3/3` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.io`) | `java/io/InputStream` | Yes | L1455–L1594 | `8/8` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.io`) | `java/io/ByteArrayInputStream` | No | L1455–L1594 | `8/8` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.io`) | `java/io/DataInputStream` | No | L1597–L1806 | `18/18` | **REAL** | Implemented & backed by native state |
@@ -81,7 +81,7 @@
 | CLDC 1.1 (`java.io`) | `java/io/PrintStream` | No | L384–L416 | `7/7` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.io`) | `java/io/Reader` | Yes | L2063–L2284 | `5/8` | **PARTIAL** | Covers 5/8 standard methods |
 | CLDC 1.1 (`java.io`) | `java/io/InputStreamReader` | Yes | L2063–L2284 | `5/6` | **REAL** | Implemented & backed by native state |
-| CLDC 1.1 (`java.io`) | `java/io/OutputStreamWriter` | No | L14471–L14562 | `4/4` | **REAL** | Implemented & backed by native state |
+| CLDC 1.1 (`java.io`) | `java/io/OutputStreamWriter` | No | L14528–L14619 | `4/4` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.util`) | `java/util/Vector` | No | L4233–L4652 | `22/22` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.util`) | `java/util/Stack` | Yes | L4233–L4652 | `6/6` | **REAL** | Implemented & backed by native state |
 | CLDC 1.1 (`java.util`) | `java/util/Hashtable` | No | L4655–L4859 | `12/12` | **REAL** | Implemented & backed by native state |
@@ -112,7 +112,7 @@
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Gauge` | No | L5906–L5964 | `6/6` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/ChoiceGroup` | No | L6114–L6386 | `14/14` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/DateField` | No | L6648–L6682 | `5/5` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/CustomItem` | No | L14564–L14600 | `9/9` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/CustomItem` | No | L14621–L14657 | `9/9` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Spacer` | No | L6624–L6646 | `2/2` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Ticker` | No | L5762–L5775 | `3/3` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/GameCanvas` | No | L5391–L5760 | `5/5` | **REAL** | Implemented & backed by native state |
@@ -136,48 +136,48 @@
 | JSR-135 (`media`) | `javax/microedition/media/Player` | No | L10444–L10620 | `16/16` | **REAL** | Implemented & backed by native state |
 | JSR-135 (`media.control`) | `javax/microedition/media/control/VolumeControl` | No | L10622–L10677 | `4/4` | **REAL** | Implemented & backed by native state |
 | JSR-135 (`media.control`) | `javax/microedition/media/control/ToneControl` | No | L10679–L10723 | `1/1` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Graphics3D` | Yes | L11909–L11920, L13137–L13597 | `9/10` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Graphics3D` | Yes | L11909–L11920, L13194–L13654 | `9/10` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Loader` | Yes | L11922–L12066 | `1/1` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Object3D` | Yes | L13836–L14149 | `12/12` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Transformable` | No | L13836–L14149 | `12/13` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Node` | No | L13836–L14149 | `9/10` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Object3D` | Yes | L13893–L14206 | `12/12` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Transformable` | No | L13893–L14206 | `12/13` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Node` | No | L13893–L14206 | `9/10` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Group` | No | L12068–L12142 | `6/6` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/World` | No | L12068–L12142 | `5/5` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Camera` | No | L12286–L12355 | `5/5` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Light` | No | L12966–L13044 | `10/10` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Light` | No | L13023–L13101 | `10/10` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Transform` | No | L12144–L12284 | `11/11` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/VertexArray` | No | L12357–L12416 | `5/6` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/VertexBuffer` | No | L12418–L12496 | `12/12` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/IndexBuffer` | No | L12498–L12541 | `1/2` | **PARTIAL** | Covers 1/2 standard methods |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/TriangleStripArray` | No | L12498–L12541 | `2/3` | **PARTIAL** | Covers 2/3 standard methods |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Mesh` | Yes | L13046–L13135 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/SkinnedMesh` | No | L11377–L11523, L14296–L14336 | `5/5` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/MorphingMesh` | No | L11377–L11523, L14220–L14294 | `5/5` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/IndexBuffer` | No | L12498–L12598 | `2/2` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/TriangleStripArray` | No | L12498–L12598 | `3/3` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Mesh` | Yes | L13103–L13192 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/SkinnedMesh` | No | L11377–L11523, L14353–L14393 | `5/5` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/MorphingMesh` | No | L11377–L11523, L14277–L14351 | `5/5` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Sprite3D` | No | L11780–L11861 | `7/7` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Appearance` | No | L12651–L12727 | `13/13` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Material` | No | L12919–L12964 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/PolygonMode` | No | L12729–L12811 | `8/8` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/CompositingMode` | No | L12813–L12917 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Fog` | No | L14151–L14218 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Image2D` | No | L12543–L12581 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Texture2D` | No | L12583–L12649 | `7/7` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Appearance` | No | L12708–L12784 | `13/13` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Material` | No | L12976–L13021 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/PolygonMode` | No | L12786–L12868 | `8/8` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/CompositingMode` | No | L12870–L12974 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Fog` | No | L14208–L14275 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Image2D` | No | L12600–L12638 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Texture2D` | No | L12640–L12706 | `7/7` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Background` | No | L11653–L11778 | `9/9` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/RayIntersection` | Yes | L11863–L11872 | `10/10` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/AnimationController` | No | L11377–L11523, L14338–L14416 | `6/6` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/AnimationTrack` | No | L11377–L11523, L14418–L14449 | `5/5` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/AnimationController` | No | L11377–L11523, L14395–L14473 | `6/6` | **REAL** | Implemented & backed by native state |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/AnimationTrack` | No | L11377–L11523, L14475–L14506 | `5/5` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/KeyframeSequence` | No | L11874–L11907 | `5/5` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Graphics3D` | No | L14603–L14644 | `8/8` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Figure` | No | L14646–L14688 | `6/6` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/ActionTable` | No | L14690–L14711 | `4/4` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/FigureLayout` | No | L14713–L14767 | `6/6` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Effect3D` | No | L14769–L14815 | `5/5` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Texture` | No | L14817–L14829 | `2/2` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Light` | No | L14831–L14874 | `4/4` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Vector3D` | No | L13618–L13741 | `11/11` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/AffineTrans` | No | L13743–L13834 | `7/10` | **REAL** | Implemented & backed by native state |
-| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Util3D` | No | L13600–L13616 | `3/3` | **REAL** | Implemented & backed by native state |
-| JSR-75 (`io.file`) | `javax/microedition/io/file/FileSystemRegistry` | No | L14877–L14892 | `3/3` | **REAL** | Implemented & backed by native state |
-| JSR-75 (`io.file`) | `javax/microedition/io/file/FileConnection` | No | L14894–L15020 | `15/15` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Graphics3D` | No | L14660–L14819 | `8/8` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Figure` | No | L14821–L14863 | `6/6` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/ActionTable` | No | L14865–L14930 | `4/4` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/FigureLayout` | No | L14932–L14986 | `6/6` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Effect3D` | No | L14988–L15034 | `5/5` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Texture` | No | L15036–L15048 | `2/2` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Light` | No | L15050–L15093 | `4/4` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Vector3D` | No | L13675–L13798 | `11/11` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/AffineTrans` | No | L13800–L13891 | `7/10` | **REAL** | Implemented & backed by native state |
+| MascotCapsule v3 | `com/mascotcapsule/micro3d/v3/Util3D` | No | L13657–L13673 | `3/3` | **REAL** | Implemented & backed by native state |
+| JSR-75 (`io.file`) | `javax/microedition/io/file/FileSystemRegistry` | No | L15096–L15111 | `3/3` | **REAL** | Implemented & backed by native state |
+| JSR-75 (`io.file`) | `javax/microedition/io/file/FileConnection` | No | L15113–L15239 | `15/15` | **REAL** | Implemented & backed by native state |
 | JSR-82 (`bluetooth`) | `javax/bluetooth/LocalDevice` | No | L11377–L11523 | `5/5` | **STUB** | Offline synthetic stub responses (no transport/bridge) |
 | JSR-82 (`bluetooth`) | `javax/bluetooth/DiscoveryAgent` | No | L11377–L11523 | `5/5` | **STUB** | Offline synthetic stub responses (no transport/bridge) |
 | JSR-82 (`bluetooth`) | `javax/bluetooth/RemoteDevice` | No | L11377–L11523 | `6/6` | **STUB** | Offline synthetic stub responses (no transport/bridge) |

@@ -311,6 +311,15 @@ pub struct Vertex3D {
 }
 
 /// Software Z-buffer and triangle rasterizer shared by M3G and MascotCapsule v3.
+#[derive(Debug, Clone, Copy)]
+pub struct FogParams {
+    pub mode: i32, // 80 = EXPONENTIAL, 81 = LINEAR
+    pub color: u32, // RGBA8888
+    pub near: f32,
+    pub far: f32,
+    pub density: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SoftwareRenderer3D {
     pub width: i32,
@@ -322,6 +331,7 @@ pub struct SoftwareRenderer3D {
     pub depth_buffer: Vec<f32>,
     pub camera_proj: Mat4,
     pub camera_view: Mat4,
+    pub fog: Option<FogParams>,
 }
 
 impl Default for SoftwareRenderer3D {
@@ -344,6 +354,7 @@ impl SoftwareRenderer3D {
             depth_buffer: vec![1.0; (w * h) as usize],
             camera_proj: Mat4::perspective(60.0, w as f32 / h as f32, 0.1, 1000.0),
             camera_view: Mat4::identity(),
+            fog: None,
         }
     }
 
@@ -729,6 +740,22 @@ impl SoftwareRenderer3D {
 
                 if va == 0 {
                     continue;
+                }
+
+                if let Some(fog) = self.fog {
+                    let f = if fog.mode == 80 {
+                        // EXPONENTIAL: f = exp(-density * z)
+                        (-fog.density.max(0.0) * z).exp().clamp(0.0, 1.0)
+                    } else {
+                        // LINEAR: f = (far - z) / (far - near)
+                        let span = (fog.far - fog.near).max(1e-5);
+                        ((fog.far - z) / span).clamp(0.0, 1.0)
+                    };
+                    let (fr, fg, fb_c, _) = unpack_rgba(fog.color);
+                    let inv_f = 1.0 - f;
+                    vr = (vr as f32 * f + fr as f32 * inv_f).round().clamp(0.0, 255.0) as u8;
+                    vg = (vg as f32 * f + fg as f32 * inv_f).round().clamp(0.0, 255.0) as u8;
+                    vb = (vb as f32 * f + fb_c as f32 * inv_f).round().clamp(0.0, 255.0) as u8;
                 }
 
                 if depth_write {
