@@ -11,9 +11,21 @@ pub struct WavDecoder {
     pub samples: Vec<f32>, // Normalized mono samples (-1.0 .. 1.0)
 }
 
-/// RIFF `fmt ` format tag for linear PCM. ADPCM (2), IEEE float (3) and
-/// others are deliberately rejected instead of decoded as noise.
+/// RIFF `fmt ` format tags supported by the pure-Rust WAV decoder.
 const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
+
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
 
 impl WavDecoder {
     pub fn parse(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
@@ -29,6 +41,7 @@ impl WavDecoder {
         let mut audio_format: u16 = 1;
         let mut channels: u16 = 1;
         let mut sample_rate: u32 = 44100;
+        let mut block_align: u16 = 0;
         let mut bits_per_sample: u16 = 16;
         let mut raw_data: Option<&[u8]> = None;
 
@@ -62,6 +75,7 @@ impl WavDecoder {
                     data[offset + 6],
                     data[offset + 7],
                 ]);
+                block_align = u16::from_le_bytes([data[offset + 12], data[offset + 13]]);
                 bits_per_sample = u16::from_le_bytes([data[offset + 14], data[offset + 15]]);
             } else if chunk_id == b"data" {
                 raw_data = Some(&data[offset..chunk_end]);
@@ -78,7 +92,13 @@ impl WavDecoder {
         let pcm_bytes = raw_data.ok_or_else(|| "WAV missing 'data' chunk".to_string())?;
 
         // Decode raw bytes into source mono f32 samples
-        let src_samples = Self::decode_pcm(pcm_bytes, audio_format, channels, bits_per_sample)?;
+        let src_samples = Self::decode_pcm(
+            pcm_bytes,
+            audio_format,
+            channels,
+            bits_per_sample,
+            block_align,
+        )?;
 
         // Resample to target sample rate if needed
         let resampled = if sample_rate != target_sample_rate && !src_samples.is_empty() {
@@ -95,14 +115,134 @@ impl WavDecoder {
         })
     }
 
-    fn decode_pcm(data: &[u8], format: u16, channels: u16, bits: u16) -> Result<Vec<f32>, String> {
+    #[inline]
+    fn ima_decode_nibble(nibble: u8, predictor: &mut i32, step_index: &mut i32) -> f32 {
+        let step = IMA_STEP_TABLE[(*step_index).clamp(0, 88) as usize];
+        let mut diff = step >> 3;
+        if (nibble & 1) != 0 {
+            diff += step >> 2;
+        }
+        if (nibble & 2) != 0 {
+            diff += step >> 1;
+        }
+        if (nibble & 4) != 0 {
+            diff += step;
+        }
+        if (nibble & 8) != 0 {
+            *predictor = (*predictor - diff).clamp(-32768, 32767);
+        } else {
+            *predictor = (*predictor + diff).clamp(-32768, 32767);
+        }
+        *step_index = (*step_index + IMA_INDEX_TABLE[(nibble & 0x0F) as usize]).clamp(0, 88);
+        (*predictor as f32 / 32768.0).clamp(-1.0, 1.0)
+    }
+
+    fn decode_ima_adpcm(data: &[u8], channels: usize, block_align: u16) -> Result<Vec<f32>, String> {
+        let ch = channels.clamp(1, 2);
+        let blk = if block_align as usize >= ch * 4 {
+            block_align as usize
+        } else {
+            data.len()
+        };
+        if blk < ch * 4 || data.len() < ch * 4 {
+            return Err("IMA-ADPCM block too short for predictor header".to_string());
+        }
+
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + ch * 4 <= data.len() {
+            let end = (pos + blk).min(data.len());
+            let block = &data[pos..end];
+            pos += blk;
+
+            if ch == 1 {
+                let mut predictor = i16::from_le_bytes([block[0], block[1]]) as i32;
+                let mut step_index = (block[2] as i32).clamp(0, 88);
+                out.push((predictor as f32 / 32768.0).clamp(-1.0, 1.0));
+                for &byte in &block[4..] {
+                    let lo = byte & 0x0F;
+                    let hi = (byte >> 4) & 0x0F;
+                    out.push(Self::ima_decode_nibble(lo, &mut predictor, &mut step_index));
+                    out.push(Self::ima_decode_nibble(hi, &mut predictor, &mut step_index));
+                }
+            } else {
+                // Stereo IMA-ADPCM: 4-byte header L, 4-byte header R, then 4 bytes L (8 nibbles) + 4 bytes R (8 nibbles)
+                let mut pred_l = i16::from_le_bytes([block[0], block[1]]) as i32;
+                let mut idx_l = (block[2] as i32).clamp(0, 88);
+                let mut pred_r = i16::from_le_bytes([block[4], block[5]]) as i32;
+                let mut idx_r = (block[6] as i32).clamp(0, 88);
+                out.push((((pred_l + pred_r) as f32) / 65536.0).clamp(-1.0, 1.0));
+
+                let mut off = 8usize;
+                while off + 8 <= block.len() {
+                    let mut l_s = [0.0f32; 8];
+                    let mut r_s = [0.0f32; 8];
+                    for i in 0..4 {
+                        let bl = block[off + i];
+                        l_s[i * 2] = Self::ima_decode_nibble(bl & 0x0F, &mut pred_l, &mut idx_l);
+                        l_s[i * 2 + 1] =
+                            Self::ima_decode_nibble((bl >> 4) & 0x0F, &mut pred_l, &mut idx_l);
+                    }
+                    for i in 0..4 {
+                        let br = block[off + 4 + i];
+                        r_s[i * 2] = Self::ima_decode_nibble(br & 0x0F, &mut pred_r, &mut idx_r);
+                        r_s[i * 2 + 1] =
+                            Self::ima_decode_nibble((br >> 4) & 0x0F, &mut pred_r, &mut idx_r);
+                    }
+                    for i in 0..8 {
+                        out.push(((l_s[i] + r_s[i]) * 0.5).clamp(-1.0, 1.0));
+                    }
+                    off += 8;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_pcm(
+        data: &[u8],
+        format: u16,
+        channels: u16,
+        bits: u16,
+        block_align: u16,
+    ) -> Result<Vec<f32>, String> {
+        let ch = channels.max(1) as usize;
+        if format == WAVE_FORMAT_IMA_ADPCM {
+            return Self::decode_ima_adpcm(data, ch, block_align);
+        }
+        if format == WAVE_FORMAT_IEEE_FLOAT {
+            if bits != 32 {
+                return Err(format!(
+                    "unsupported IEEE float bit depth {}: only 32-bit float is decoded",
+                    bits
+                ));
+            }
+            let frame_size = ch * 4;
+            let num_frames = data.len() / frame_size;
+            let mut mono_samples = Vec::with_capacity(num_frames);
+            for frame in 0..num_frames {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let base = frame * frame_size + c * 4;
+                    let s = f32::from_le_bytes([
+                        data[base],
+                        data[base + 1],
+                        data[base + 2],
+                        data[base + 3],
+                    ]);
+                    let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                    sum += clean;
+                }
+                mono_samples.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            return Ok(mono_samples);
+        }
         if format != WAVE_FORMAT_PCM {
             return Err(format!(
-                "unsupported WAV encoding (format tag {}), only PCM is decoded",
+                "unsupported WAV encoding (format tag {}), only PCM, IEEE Float, and IMA-ADPCM are decoded",
                 format
             ));
         }
-        let ch = channels.max(1) as usize;
         let mut mono_samples = Vec::new();
 
         match bits {

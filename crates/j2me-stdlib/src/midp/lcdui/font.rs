@@ -49,27 +49,40 @@ impl FontSpec {
         }
     }
 
-    pub fn char_width(&self, _c: char) -> i32 {
+    pub fn char_width(&self, c: char) -> i32 {
         let base_w = match self.size {
             SIZE_SMALL => 6,
             SIZE_LARGE => 10,
             _ => 8,
         };
-        if self.style & STYLE_BOLD != 0 {
-            base_w + 1
-        } else {
+        let w = if self.face == FACE_MONOSPACE {
             base_w
+        } else {
+            match c {
+                'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|' | '`' => {
+                    (base_w / 2).max(3)
+                }
+                ' ' | '1' | 'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '/' | '\\' | '"' => {
+                    ((base_w * 3) / 4).max(4)
+                }
+                'M' | 'W' | 'm' | 'w' | '@' | '%' | 'Ж' | 'Ш' | 'Щ' | 'Ю' | 'Ф' | 'ж' | 'ш'
+                | 'щ' | 'ю' | 'ф' => base_w + 1,
+                _ => base_w,
+            }
+        };
+        if self.style & STYLE_BOLD != 0 {
+            w + 1
+        } else {
+            w
         }
     }
 
     pub fn string_width(&self, s: &str) -> i32 {
-        let w = self.char_width(' ');
-        (s.chars().count() as i32) * w
+        s.chars().map(|c| self.char_width(c)).sum()
     }
 
     pub fn substring_width(&self, s: &str, offset: usize, len: usize) -> i32 {
-        let count = s.chars().skip(offset).take(len).count() as i32;
-        count * self.char_width(' ')
+        s.chars().skip(offset).take(len).map(|c| self.char_width(c)).sum()
     }
 
     /// Rasterize string into RGBA buffer
@@ -87,12 +100,12 @@ impl FontSpec {
     ) {
         let (cx, cy, cw, ch) = clip;
         let font_h = self.get_height();
-        let char_w = self.char_width(' ');
         let is_bold = self.style & STYLE_BOLD != 0;
         let is_italic = self.style & STYLE_ITALIC != 0;
         let is_underline = self.style & STYLE_UNDERLINED != 0;
 
         for char_glyph in text.chars() {
+            let char_w = self.char_width(char_glyph).max(1);
             let glyph = get_glyph_8x8(char_glyph);
             for dy in 0..font_h {
                 let py = y + dy;

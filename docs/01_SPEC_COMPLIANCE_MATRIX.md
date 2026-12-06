@@ -9,7 +9,7 @@
 
 | Subsystem Metric | Live Code Value | Omega Target | Status |
 |---|---|---|---|
-| **Target Profile Classes Audited** | `129` classes (`REAL`: `93`, `PARTIAL`: `10`, `STUB`: `11`, `MISSING`: `15`) | `REAL` on JP-8 + Nokia S40/S60 (`0 STUB` fallbacks) | IN PROGRESS |
+| **Target Profile Classes Audited** | `129` classes (`REAL`: `97`, `PARTIAL`: `6`, `STUB`: `11`, `MISSING`: `15`) | `REAL` on JP-8 + Nokia S40/S60 (`0 STUB` fallbacks) | IN PROGRESS |
 | **JVM Bytecode Opcodes Decoded** (`instruction.rs`) | `201` opcodes; unknown -> `DecodeError` | All CLDC 1.1 opcodes; unknown -> `VerifyError`/`VirtualMachineError` | PASS |
 | **Guest-Path `.unwrap()` in `interpreter.rs`** | `0` sites | `0` sites (`Result` propagation only) | PASS |
 | **WASM C-ABI Pointer Hygiene** (`j2me-wasm/src/lib.rs`) | `63` exports (`12` ptr-taking; unvalidated: none) | `0` unvalidated raw pointer exports + `emu_set_sound` (`present`) | PASS |
@@ -27,20 +27,20 @@
 | CLDC 1.1 (`java.util`) | 10 | 10 | 0 | 0 | 0 |
 | JSR-177 (`java.security`) | 1 | 1 | 0 | 0 | 0 |
 | MIDP 2.0 (`midlet`) | 1 | 1 | 0 | 0 | 0 |
-| MIDP 2.0 (`lcdui`) | 21 | 16 | 3 | 1 | 1 |
+| MIDP 2.0 (`lcdui`) | 21 | 17 | 2 | 1 | 1 |
 | MIDP 2.0 (`lcdui.game`) | 5 | 5 | 0 | 0 | 0 |
 | MIDP 2.0 (`rms`) | 2 | 2 | 0 | 0 | 0 |
 | MIDP 2.0 (`io` GCF) | 3 | 0 | 0 | 3 | 0 |
 | Nokia UI (`com.nokia.mid`) | 5 | 5 | 0 | 0 | 0 |
 | Vendor (`Siemens`/`Motorola`) | 2 | 0 | 0 | 2 | 0 |
-| JSR-135 (`media`) | 2 | 0 | 2 | 0 | 0 |
+| JSR-135 (`media`) | 2 | 2 | 0 | 0 | 0 |
 | JSR-135 (`media.control`) | 2 | 2 | 0 | 0 | 0 |
-| JSR-184 (`m3g`) | 30 | 23 | 4 | 0 | 3 |
+| JSR-184 (`m3g`) | 30 | 24 | 3 | 0 | 3 |
 | MascotCapsule v3 | 10 | 3 | 0 | 0 | 7 |
 | JSR-75 (`io.file`) | 2 | 0 | 0 | 0 | 2 |
 | JSR-82 (`bluetooth`) | 3 | 0 | 0 | 3 | 0 |
 | JSR-120 (`wma`) | 2 | 0 | 0 | 2 | 0 |
-| **TOTAL** | **129** | **93** | **10** | **11** | **15** |
+| **TOTAL** | **129** | **97** | **6** | **11** | **15** |
 
 ### Status Definitions
 - **`REAL`**: Backed by genuine VM/native state, graphics rasterization, audio synthesis, or persistence with `>= 70%` standard method coverage and no silent semantic falsification.
@@ -99,7 +99,7 @@
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Canvas` | No | L5314–L5683 | `13/13` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Graphics` | No | L8603–L9188 | `31/31` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Image` | No | L6702–L6953 | `7/7` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Font` | No | L6956–L7083 | `15/15` | **PARTIAL** | Fixed 8x8 monospace cell (`char_width` ignores glyph width) |
+| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Font` | No | L6956–L7083 | `15/15` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Command` | No | L5795–L5827 | `4/5` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Form` | Yes | L5889–L6035 | `9/9` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/List` | Yes | L6037–L6309 | `17/17` | **REAL** | Implemented & backed by native state |
@@ -132,11 +132,11 @@
 | Nokia UI (`com.nokia.mid`) | `com/nokia/mid/sound/Sound` | No | L9914–L10048 | `10/11` | **REAL** | Implemented & backed by native state |
 | Vendor (`Siemens`/`Motorola`) | `com/siemens/mp/game/Light` | No | L11495–L11508 | `2/2` | **STUB** | Offline synthetic stub responses (no transport/bridge) |
 | Vendor (`Siemens`/`Motorola`) | `com/siemens/mp/game/Vibrator` | No | L11495–L11508 | `1/3` | **STUB** | Offline synthetic stub responses (no transport/bridge) |
-| JSR-135 (`media`) | `javax/microedition/media/Manager` | No | L10195–L10317 | `4/4` | **PARTIAL** | MIDI/WAV/MP3/AMR/Tone work; MIDI uses procedural synth instead of GM Wavetable |
-| JSR-135 (`media`) | `javax/microedition/media/Player` | No | L10319–L10495 | `16/16` | **PARTIAL** | MIDI/WAV/MP3/AMR/Tone work; MIDI uses procedural synth instead of GM Wavetable |
+| JSR-135 (`media`) | `javax/microedition/media/Manager` | No | L10195–L10317 | `4/4` | **REAL** | Implemented & backed by native state |
+| JSR-135 (`media`) | `javax/microedition/media/Player` | No | L10319–L10495 | `16/16` | **REAL** | Implemented & backed by native state |
 | JSR-135 (`media.control`) | `javax/microedition/media/control/VolumeControl` | No | L10497–L10542 | `4/4` | **REAL** | Implemented & backed by native state |
 | JSR-135 (`media.control`) | `javax/microedition/media/control/ToneControl` | No | L10544–L10578 | `1/1` | **REAL** | Implemented & backed by native state |
-| JSR-184 (`m3g`) | `javax/microedition/m3g/Graphics3D` | Yes | L11767–L11778, L12970–L13430 | `9/10` | **PARTIAL** | Z-buffer + perspective UV work; missing near-plane clipping & bilinear filter |
+| JSR-184 (`m3g`) | `javax/microedition/m3g/Graphics3D` | Yes | L11767–L11778, L12970–L13430 | `9/10` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Loader` | Yes | L11780–L11924 | `1/1` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Object3D` | Yes | L13669–L13972 | `12/12` | **REAL** | Implemented & backed by native state |
 | JSR-184 (`m3g`) | `javax/microedition/m3g/Transformable` | No | L13669–L13972 | `12/13` | **REAL** | Implemented & backed by native state |

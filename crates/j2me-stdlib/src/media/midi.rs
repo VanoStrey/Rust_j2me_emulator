@@ -289,6 +289,77 @@ fn get_sine_table() -> &'static [f32; SINE_TABLE_SIZE] {
     })
 }
 
+const WAVETABLE_SIZE: usize = 256;
+const GM_BANK_FAMILIES: usize = 16;
+
+/// Deterministic band-limited General MIDI 16-family wavetable bank.
+/// Initialized once on first use (`OnceLock`), zero allocations on the audio hot path.
+struct GmWavetable {
+    tables: [[f32; WAVETABLE_SIZE]; GM_BANK_FAMILIES],
+}
+
+impl GmWavetable {
+    fn global() -> &'static Self {
+        static BANK: OnceLock<GmWavetable> = OnceLock::new();
+        BANK.get_or_init(|| {
+            // Harmonic amplitude profiles for the 16 General MIDI instrument families
+            // (0: Piano, 1: Chromatic Perc, 2: Organ, 3: Guitar, 4: Bass, 5: Strings,
+            //  6: Ensemble, 7: Brass, 8: Reed, 9: Pipe, 10: Synth Lead, 11: Synth Pad,
+            //  12: Synth FX, 13: Ethnic, 14: Percussive, 15: SFX)
+            const HARMONICS: [[f32; 8]; GM_BANK_FAMILIES] = [
+                [1.00, 0.35, 0.14, 0.06, 0.03, 0.01, 0.0, 0.0], // 0: Piano
+                [1.00, 0.18, 0.02, 0.12, 0.0, 0.05, 0.0, 0.0],  // 1: Chromatic Perc
+                [1.00, 0.55, 0.35, 0.20, 0.12, 0.08, 0.05, 0.03], // 2: Organ
+                [1.00, 0.50, 0.33, 0.22, 0.15, 0.10, 0.06, 0.03], // 3: Guitar
+                [1.00, 0.42, 0.15, 0.05, 0.02, 0.0, 0.0, 0.0],  // 4: Bass
+                [1.00, 0.52, 0.34, 0.25, 0.19, 0.14, 0.10, 0.07], // 5: Strings
+                [1.00, 0.48, 0.28, 0.18, 0.12, 0.08, 0.05, 0.03], // 6: Ensemble
+                [1.00, 0.72, 0.55, 0.38, 0.26, 0.16, 0.10, 0.05], // 7: Brass
+                [1.00, 0.15, 0.45, 0.10, 0.25, 0.06, 0.12, 0.04], // 8: Reed
+                [1.00, 0.12, 0.08, 0.03, 0.02, 0.0, 0.0, 0.0],  // 9: Pipe
+                [1.00, 0.08, 0.36, 0.05, 0.22, 0.04, 0.14, 0.03], // 10: Synth Lead
+                [1.00, 0.30, 0.18, 0.08, 0.04, 0.02, 0.0, 0.0], // 11: Synth Pad
+                [1.00, 0.40, 0.25, 0.30, 0.15, 0.20, 0.10, 0.08], // 12: Synth FX
+                [1.00, 0.60, 0.40, 0.20, 0.18, 0.10, 0.06, 0.04], // 13: Ethnic
+                [1.00, 0.25, 0.15, 0.10, 0.05, 0.03, 0.0, 0.0], // 14: Percussive
+                [1.00, 0.35, 0.25, 0.20, 0.15, 0.12, 0.08, 0.05], // 15: SFX
+            ];
+            let mut tables = [[0.0f32; WAVETABLE_SIZE]; GM_BANK_FAMILIES];
+            for (fam, coeffs) in HARMONICS.iter().enumerate() {
+                let mut peak = 0.0f32;
+                for (i, slot) in tables[fam].iter_mut().enumerate() {
+                    let t = (i as f32) / (WAVETABLE_SIZE as f32);
+                    let mut sum = 0.0f32;
+                    for (h, &amp) in coeffs.iter().enumerate() {
+                        if amp != 0.0 {
+                            let angle = std::f32::consts::TAU * ((h + 1) as f32) * t;
+                            sum += angle.sin() * amp;
+                        }
+                    }
+                    *slot = sum;
+                    peak = peak.max(sum.abs());
+                }
+                let inv = if peak > 1e-6 { 0.85 / peak } else { 1.0 };
+                for s in &mut tables[fam] {
+                    *s *= inv;
+                }
+            }
+            GmWavetable { tables }
+        })
+    }
+
+    #[inline(always)]
+    fn sample(&self, program: u8, phase: f32) -> f32 {
+        let family = ((program as usize) >> 3).min(GM_BANK_FAMILIES - 1);
+        let table = &self.tables[family];
+        let p = (phase - phase.floor()) * (WAVETABLE_SIZE as f32);
+        let i0 = (p as usize) & (WAVETABLE_SIZE - 1);
+        let i1 = (i0 + 1) & (WAVETABLE_SIZE - 1);
+        let frac = p - (p as usize as f32);
+        table[i0] + (table[i1] - table[i0]) * frac
+    }
+}
+
 #[inline(always)]
 fn fast_sin(phase: f32) -> f32 {
     let table = get_sine_table();
@@ -563,78 +634,7 @@ impl Voice {
         if self.phase >= 1.0 {
             self.phase -= 1.0;
         }
-
-        match self.program {
-            0..=7 => {
-                // Acoustic Pianos: Sine + warm harmonic
-                let h1 = fast_sin(self.phase);
-                let h2 = fast_sin(self.phase * 2.0) * 0.25;
-                h1 * 0.75 + h2
-            }
-            16..=23 => {
-                // Organs: Hammond drawbar combination (1st, 2nd, 3rd harmonics)
-                let h1 = fast_sin(self.phase);
-                let h2 = fast_sin(self.phase * 2.0) * 0.35;
-                let h3 = fast_sin(self.phase * 3.0) * 0.18;
-                (h1 + h2 + h3) * 0.55
-            }
-            24..=31 => {
-                // Guitars: Plucked waveform (sawtooth blend)
-                let saw = 2.0 * self.phase - 1.0;
-                let sine = fast_sin(self.phase);
-                saw * 0.5 + sine * 0.5
-            }
-            32..=39 => {
-                // Bass: Warm Triangle / Low Sine
-                let tri = if self.phase < 0.5 {
-                    4.0 * self.phase - 1.0
-                } else {
-                    3.0 - 4.0 * self.phase
-                };
-                let sine = fast_sin(self.phase);
-                tri * 0.65 + sine * 0.35
-            }
-            40..=55 => {
-                // Strings & Ensemble: Rich Sawtooth
-                let saw1 = 2.0 * self.phase - 1.0;
-                saw1 * 0.65
-            }
-            56..=63 => {
-                // Brass: 35% duty cycle pulse with zero-mean DC balanced
-                // High for 0.35 of period (0.65), low for 0.65 of period (-0.35): DC offset = 0.35 * 0.65 - 0.65 * 0.35 = 0.0
-                let raw_pulse = if self.phase < 0.35 { 0.65 } else { -0.35 };
-                let sine = fast_sin(self.phase) * 0.25;
-                raw_pulse + sine
-            }
-            64..=71 => {
-                // Reed: Square + gentle sawtooth
-                let sq = if self.phase < 0.5 { 0.5 } else { -0.5 };
-                let saw = (2.0 * self.phase - 1.0) * 0.25;
-                sq + saw
-            }
-            72..=79 => {
-                // Pipe: Pure sine with breathy triangle
-                let sine = fast_sin(self.phase);
-                let tri = if self.phase < 0.5 {
-                    4.0 * self.phase - 1.0
-                } else {
-                    3.0 - 4.0 * self.phase
-                };
-                sine * 0.75 + tri * 0.2
-            }
-            80..=95 => {
-                // Synth Lead: Bandlimited odd harmonics instead of raw aliased square
-                let s1 = fast_sin(self.phase);
-                let s3 = fast_sin(self.phase * 3.0) * (1.0 / 3.0);
-                let s5 = fast_sin(self.phase * 5.0) * (1.0 / 5.0);
-                (s1 + s3 + s5) * 0.6
-            }
-            _ => {
-                // Default: Triangle + sine
-                let sine = fast_sin(self.phase);
-                sine * 0.8
-            }
-        }
+        GmWavetable::global().sample(self.program, self.phase)
     }
 }
 

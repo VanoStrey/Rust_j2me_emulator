@@ -389,9 +389,128 @@ impl SoftwareRenderer3D {
             }
         }
     }
+}
 
-    /// Rasterizes a single 3D triangle with MVP transformation, near-plane check,
-    /// perspective-correct UV and color interpolation, depth test, and optional texture.
+#[derive(Debug, Clone, Copy)]
+struct ClipVertex {
+    clip: [f32; 4],
+    uv: [f32; 2],
+    rgba: [f32; 4],
+}
+
+impl ClipVertex {
+    #[inline]
+    fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        Self {
+            clip: [
+                a.clip[0] + (b.clip[0] - a.clip[0]) * t,
+                a.clip[1] + (b.clip[1] - a.clip[1]) * t,
+                a.clip[2] + (b.clip[2] - a.clip[2]) * t,
+                a.clip[3] + (b.clip[3] - a.clip[3]) * t,
+            ],
+            uv: [
+                a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+                a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+            ],
+            rgba: [
+                a.rgba[0] + (b.rgba[0] - a.rgba[0]) * t,
+                a.rgba[1] + (b.rgba[1] - a.rgba[1]) * t,
+                a.rgba[2] + (b.rgba[2] - a.rgba[2]) * t,
+                a.rgba[3] + (b.rgba[3] - a.rgba[3]) * t,
+            ],
+        }
+    }
+}
+
+/// Sutherland-Hodgman near-plane clipper in homogeneous clip space (`w >= NEAR_W`).
+/// Produces 0, 3, or 4 vertices (0, 1, or 2 triangles) with zero heap allocations.
+fn clip_triangle_near(
+    v0: ClipVertex,
+    v1: ClipVertex,
+    v2: ClipVertex,
+) -> ([ClipVertex; 4], usize) {
+    const NEAR_W: f32 = 0.001;
+    let input = [v0, v1, v2];
+    let mut out = [v0; 4];
+    let mut count = 0usize;
+
+    for i in 0..3 {
+        let cur = input[i];
+        let next = input[(i + 1) % 3];
+        let cur_in = cur.clip[3] >= NEAR_W;
+        let next_in = next.clip[3] >= NEAR_W;
+
+        if cur_in && count < 4 {
+            out[count] = cur;
+            count += 1;
+        }
+        if cur_in != next_in && count < 4 {
+            let denom = next.clip[3] - cur.clip[3];
+            if denom.abs() > 1e-8 {
+                let t = ((NEAR_W - cur.clip[3]) / denom).clamp(0.0, 1.0);
+                out[count] = ClipVertex::lerp(&cur, &next, t);
+                count += 1;
+            }
+        }
+    }
+
+    (out, count)
+}
+
+/// 4-tap bilinear texture sampler with wrap addressing.
+#[inline]
+fn sample_texture_bilinear(tex: &Image, u: f32, v: f32) -> (u8, u8, u8, u8) {
+    let w = tex.width;
+    let h = tex.height;
+    if w <= 0 || h <= 0 || tex.pixels.is_empty() {
+        return (255, 255, 255, 255);
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let fx = u.rem_euclid(1.0) * wf - 0.5;
+    let fy = v.rem_euclid(1.0) * hf - 0.5;
+
+    let x0 = (fx.floor() as i32).rem_euclid(w);
+    let y0 = (fy.floor() as i32).rem_euclid(h);
+    let x1 = (x0 + 1) % w;
+    let y1 = (y0 + 1) % h;
+
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+
+    let p00 = tex.pixels.get((y0 * w + x0) as usize).copied().unwrap_or(0xFFFF_FFFF);
+    let p10 = tex.pixels.get((y0 * w + x1) as usize).copied().unwrap_or(0xFFFF_FFFF);
+    let p01 = tex.pixels.get((y1 * w + x0) as usize).copied().unwrap_or(0xFFFF_FFFF);
+    let p11 = tex.pixels.get((y1 * w + x1) as usize).copied().unwrap_or(0xFFFF_FFFF);
+
+    let (r00, g00, b00, a00) = unpack_rgba(p00);
+    let (r10, g10, b10, a10) = unpack_rgba(p10);
+    let (r01, g01, b01, a01) = unpack_rgba(p01);
+    let (r11, g11, b11, a11) = unpack_rgba(p11);
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let r = (r00 as f32 * w00 + r10 as f32 * w10 + r01 as f32 * w01 + r11 as f32 * w11)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (g00 as f32 * w00 + g10 as f32 * w10 + g01 as f32 * w01 + g11 as f32 * w11)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (b00 as f32 * w00 + b10 as f32 * w10 + b01 as f32 * w01 + b11 as f32 * w11)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let a = (a00 as f32 * w00 + a10 as f32 * w10 + a01 as f32 * w01 + a11 as f32 * w11)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    (r, g, b, a)
+}
+
+impl SoftwareRenderer3D {
+    /// Rasterizes a single 3D triangle with MVP transformation, Sutherland-Hodgman near-plane
+    /// clipping, perspective-correct UV and color interpolation, depth test, and bilinear texture sampling.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_triangle(
         &mut self,
@@ -406,12 +525,75 @@ impl SoftwareRenderer3D {
         cull_mode: i32, // 160=CULL_BACK, 161=CULL_FRONT, 162=CULL_NONE
         alpha_blend: bool,
     ) {
-        let c0 = mvp.transform_vec4([v0.pos[0], v0.pos[1], v0.pos[2], 1.0]);
-        let c1 = mvp.transform_vec4([v1.pos[0], v1.pos[1], v1.pos[2], 1.0]);
-        let c2 = mvp.transform_vec4([v2.pos[0], v2.pos[1], v2.pos[2], 1.0]);
+        let (r0, g0, b0, a0) = unpack_rgba(v0.color);
+        let (r1, g1, b1, a1) = unpack_rgba(v1.color);
+        let (r2, g2, b2, a2) = unpack_rgba(v2.color);
 
-        // Reject triangles behind near plane
-        if c0[3] <= 0.001 || c1[3] <= 0.001 || c2[3] <= 0.001 {
+        let cv0 = ClipVertex {
+            clip: mvp.transform_vec4([v0.pos[0], v0.pos[1], v0.pos[2], 1.0]),
+            uv: v0.uv,
+            rgba: [r0 as f32, g0 as f32, b0 as f32, a0 as f32],
+        };
+        let cv1 = ClipVertex {
+            clip: mvp.transform_vec4([v1.pos[0], v1.pos[1], v1.pos[2], 1.0]),
+            uv: v1.uv,
+            rgba: [r1 as f32, g1 as f32, b1 as f32, a1 as f32],
+        };
+        let cv2 = ClipVertex {
+            clip: mvp.transform_vec4([v2.pos[0], v2.pos[1], v2.pos[2], 1.0]),
+            uv: v2.uv,
+            rgba: [r2 as f32, g2 as f32, b2 as f32, a2 as f32],
+        };
+
+        let (clipped, count) = clip_triangle_near(cv0, cv1, cv2);
+        if count < 3 {
+            return;
+        }
+
+        self.rasterize_clipped_triangle(
+            framebuffer,
+            &clipped[0],
+            &clipped[1],
+            &clipped[2],
+            texture,
+            depth_test,
+            depth_write,
+            cull_mode,
+            alpha_blend,
+        );
+        if count == 4 {
+            self.rasterize_clipped_triangle(
+                framebuffer,
+                &clipped[0],
+                &clipped[2],
+                &clipped[3],
+                texture,
+                depth_test,
+                depth_write,
+                cull_mode,
+                alpha_blend,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_clipped_triangle(
+        &mut self,
+        framebuffer: &mut [u32],
+        v0: &ClipVertex,
+        v1: &ClipVertex,
+        v2: &ClipVertex,
+        texture: Option<&Image>,
+        depth_test: bool,
+        depth_write: bool,
+        cull_mode: i32,
+        alpha_blend: bool,
+    ) {
+        let c0 = v0.clip;
+        let c1 = v1.clip;
+        let c2 = v2.clip;
+
+        if c0[3] <= 1e-6 || c1[3] <= 1e-6 || c2[3] <= 1e-6 {
             return;
         }
 
@@ -482,9 +664,6 @@ impl SoftwareRenderer3D {
         }
 
         let inv_area = 1.0 / area;
-        let (r0, g0, b0, a0) = unpack_rgba(v0.color);
-        let (r1, g1, b1, a1) = unpack_rgba(v1.color);
-        let (r2, g2, b2, a2) = unpack_rgba(v2.color);
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
@@ -521,14 +700,14 @@ impl SoftwareRenderer3D {
                     1.0
                 };
 
-                let mut vr = ((w0 * (r0 as f32) + w1 * (r1 as f32) + w2 * (r2 as f32))
-                    .clamp(0.0, 255.0)) as u8;
-                let mut vg = ((w0 * (g0 as f32) + w1 * (g1 as f32) + w2 * (g2 as f32))
-                    .clamp(0.0, 255.0)) as u8;
-                let mut vb = ((w0 * (b0 as f32) + w1 * (b1 as f32) + w2 * (b2 as f32))
-                    .clamp(0.0, 255.0)) as u8;
-                let mut va = ((w0 * (a0 as f32) + w1 * (a1 as f32) + w2 * (a2 as f32))
-                    .clamp(0.0, 255.0)) as u8;
+                let mut vr = (w0 * v0.rgba[0] + w1 * v1.rgba[0] + w2 * v2.rgba[0])
+                    .clamp(0.0, 255.0) as u8;
+                let mut vg = (w0 * v0.rgba[1] + w1 * v1.rgba[1] + w2 * v2.rgba[1])
+                    .clamp(0.0, 255.0) as u8;
+                let mut vb = (w0 * v0.rgba[2] + w1 * v1.rgba[2] + w2 * v2.rgba[2])
+                    .clamp(0.0, 255.0) as u8;
+                let mut va = (w0 * v0.rgba[3] + w1 * v1.rgba[3] + w2 * v2.rgba[3])
+                    .clamp(0.0, 255.0) as u8;
 
                 if let Some(tex) = texture {
                     if tex.width > 0 && tex.height > 0 {
@@ -540,12 +719,7 @@ impl SoftwareRenderer3D {
                             + w1 * v1.uv[1] * inv_w1
                             + w2 * v2.uv[1] * inv_w2)
                             * persp_w;
-                        let tu = (u.rem_euclid(1.0) * (tex.width as f32)) as i32;
-                        let tv = (v.rem_euclid(1.0) * (tex.height as f32)) as i32;
-                        let tx = tu.clamp(0, tex.width - 1);
-                        let ty = tv.clamp(0, tex.height - 1);
-                        let tex_px = tex.pixels[(ty * tex.width + tx) as usize];
-                        let (tr, tg, tb, ta) = unpack_rgba(tex_px);
+                        let (tr, tg, tb, ta) = sample_texture_bilinear(tex, u, v);
                         vr = ((vr as u32 * tr as u32 + 128) / 255) as u8;
                         vg = ((vg as u32 * tg as u32 + 128) / 255) as u8;
                         vb = ((vb as u32 * tb as u32 + 128) / 255) as u8;

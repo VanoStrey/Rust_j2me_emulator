@@ -4644,7 +4644,7 @@ fn test_phase511_font_and_sprite_no_horizontal_scanline_gaps() {
                 0xFFFFFFFF,
             );
 
-            let char_w = font.char_width(' ');
+            let char_w = font.char_width(ch);
             let glyph = j2me_stdlib::midp::lcdui::font::get_glyph_8x8(ch);
 
             // Verify that for every column and every scanline, pixels match source sampling perfectly
