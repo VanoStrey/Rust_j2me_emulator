@@ -163,6 +163,15 @@ impl NativeBridge {
                     if let Some(r) = receiver {
                         heap.set_field(r, "x", JavaValue::Int(x));
                         heap.set_field(r, "y", JavaValue::Int(y));
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::SpritePosition,
+                                r.0,
+                                x,
+                                y,
+                                0,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -172,8 +181,19 @@ impl NativeBridge {
                     if let Some(r) = receiver {
                         let x = heap.get_field(r, "x").as_int().unwrap_or(0);
                         let y = heap.get_field(r, "y").as_int().unwrap_or(0);
-                        heap.set_field(r, "x", JavaValue::Int(x + dx));
-                        heap.set_field(r, "y", JavaValue::Int(y + dy));
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        heap.set_field(r, "x", JavaValue::Int(nx));
+                        heap.set_field(r, "y", JavaValue::Int(ny));
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::SpritePosition,
+                                r.0,
+                                nx,
+                                ny,
+                                0,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -372,6 +392,15 @@ impl NativeBridge {
                             idx
                         };
                         heap.set_field(r, "frame", JavaValue::Int(real_frame));
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::SpriteFrame,
+                                r.0,
+                                0,
+                                0,
+                                real_frame,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -401,6 +430,15 @@ impl NativeBridge {
                             spr.sequence_index as i32
                         };
                         heap.set_field(r, "frame", JavaValue::Int(real_frame));
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::SpriteFrame,
+                                r.0,
+                                0,
+                                0,
+                                real_frame,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -429,6 +467,15 @@ impl NativeBridge {
                             spr.sequence_index as i32
                         };
                         heap.set_field(r, "frame", JavaValue::Int(real_frame));
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::SpriteFrame,
+                                r.0,
+                                0,
+                                0,
+                                real_frame,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -1204,6 +1251,15 @@ impl NativeBridge {
 
                     if let Some(tl) = context.tiled_layers.get_mut(&tl_id) {
                         tl.cells[(row * cols + col) as usize] = tile_idx;
+                        if let Some(wb) = context.whitebox.as_mut() {
+                            wb.record_canvas_event(
+                                crate::bridge::whitebox::CanvasObsKind::TiledCell,
+                                tl_id.0,
+                                col,
+                                row,
+                                tile_idx,
+                            );
+                        }
                     }
                     return Some(Ok(None));
                 }
@@ -1470,6 +1526,15 @@ impl NativeBridge {
                     let y = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     heap.set_field(tl_id, "x", JavaValue::Int(x));
                     heap.set_field(tl_id, "y", JavaValue::Int(y));
+                    if let Some(wb) = context.whitebox.as_mut() {
+                        wb.record_canvas_event(
+                            crate::bridge::whitebox::CanvasObsKind::LayerPosition,
+                            tl_id.0,
+                            x,
+                            y,
+                            0,
+                        );
+                    }
                     return Some(Ok(None));
                 }
                 "move" => {
@@ -1477,8 +1542,19 @@ impl NativeBridge {
                     let dy = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                     let x = heap.get_field(tl_id, "x").as_int().unwrap_or(0);
                     let y = heap.get_field(tl_id, "y").as_int().unwrap_or(0);
-                    heap.set_field(tl_id, "x", JavaValue::Int(x + dx));
-                    heap.set_field(tl_id, "y", JavaValue::Int(y + dy));
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    heap.set_field(tl_id, "x", JavaValue::Int(nx));
+                    heap.set_field(tl_id, "y", JavaValue::Int(ny));
+                    if let Some(wb) = context.whitebox.as_mut() {
+                        wb.record_canvas_event(
+                            crate::bridge::whitebox::CanvasObsKind::LayerPosition,
+                            tl_id.0,
+                            nx,
+                            ny,
+                            0,
+                        );
+                    }
                     return Some(Ok(None));
                 }
                 "setVisible" => {
@@ -1794,9 +1870,25 @@ impl NativeBridge {
                         };
                         if let Some(gc) = context.graphics_contexts.get(&g_id) {
                             let g_copy = gc.graphics.clone();
+                            let tx = g_copy.trans_x;
+                            let ty = g_copy.trans_y;
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_image(buf, &src_img, x, y, anchor);
                             });
+                            if matches!(
+                                target,
+                                GraphicsTarget::Display | GraphicsTarget::GameCanvas(_)
+                            ) {
+                                if let Some(wb) = context.whitebox.as_mut() {
+                                    wb.record_canvas_event(
+                                        crate::bridge::whitebox::CanvasObsKind::DrawImage,
+                                        src_id.0,
+                                        x + tx,
+                                        y + ty,
+                                        anchor,
+                                    );
+                                }
+                            }
                         }
                     }
                     return Some(Ok(None));
@@ -1821,12 +1913,28 @@ impl NativeBridge {
                         };
                         if let Some(gc) = context.graphics_contexts.get(&g_id) {
                             let g_copy = gc.graphics.clone();
+                            let tx = g_copy.trans_x;
+                            let ty = g_copy.trans_y;
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_region(
                                     buf, &src_img, src_x, src_y, w, h, transform, dst_x, dst_y,
                                     anchor,
                                 );
                             });
+                            if matches!(
+                                target,
+                                GraphicsTarget::Display | GraphicsTarget::GameCanvas(_)
+                            ) {
+                                if let Some(wb) = context.whitebox.as_mut() {
+                                    wb.record_canvas_event(
+                                        crate::bridge::whitebox::CanvasObsKind::DrawRegion,
+                                        src_id.0,
+                                        dst_x + tx,
+                                        dst_y + ty,
+                                        (src_x << 16) ^ src_y,
+                                    );
+                                }
+                            }
                         }
                     }
                     return Some(Ok(None));

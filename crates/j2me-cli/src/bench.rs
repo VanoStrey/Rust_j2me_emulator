@@ -15,7 +15,7 @@ use crate::fuzzer::menu_driver::WhiteBoxMenuDriver;
 use crate::fuzzer::replay_recorder::{ReplayLog, ReplayRecorder};
 use crate::market::sha256_digest;
 use j2me_stdlib::midp::rms::record_store::RmsManager;
-use j2me_stdlib::J2meEmulator;
+use j2me_stdlib::{CanvasObsEvent, CanvasObsKind, J2meEmulator};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -50,6 +50,7 @@ pub enum WitnessType {
     ScoreChange,
     LevelTransition,
     DisplayableTransition,
+    GameplayProgression,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +165,12 @@ pub struct BenchRecord {
     #[serde(default)]
     pub progression_witness: Option<ProgressionWitness>,
     #[serde(default)]
+    pub progression_steps: usize,
+    #[serde(default)]
+    pub gameplay_entered: bool,
+    #[serde(default)]
+    pub canvas_evidence: Vec<CanvasObsEvent>,
+    #[serde(default)]
     pub invoked_apis: Vec<String>,
     #[serde(default)]
     pub replay_path: Option<String>,
@@ -185,6 +192,8 @@ struct StageEvalInput {
     swallowed_critical_exceptions: usize,
     verdict: SentinelVerdict,
     control_diverged: bool,
+    ctrl_ticks_matched: bool,
+    progression_steps: usize,
     progression_witness: Option<ProgressionWitness>,
     audio_api_invoked: bool,
     audio_energy: f64,
@@ -196,10 +205,12 @@ struct StageEvalInput {
 }
 
 fn evaluate_stage_vector(input: &StageEvalInput) -> (String, String, String) {
-    let witness_valid = input
-        .progression_witness
-        .as_ref()
-        .is_some_and(|w| w.caused_by_input && w.control_diverged);
+    // DisplayableTransition alone is only GAMEPLAY_ENTRY, never PROVEN_GAMEPLAY (L6).
+    let witness_valid = input.progression_witness.as_ref().is_some_and(|w| {
+        w.caused_by_input
+            && w.control_diverged
+            && w.witness_type != WitnessType::DisplayableTransition
+    });
 
     let stage = if input.instructions == 0
         || input.fb_publishes == 0
@@ -219,6 +230,8 @@ fn evaluate_stage_vector(input: &StageEvalInput) -> (String, String, String) {
     } else if input.verdict == SentinelVerdict::FullGameplayPass
         && !input.geometry_anomaly
         && input.control_diverged
+        && input.ctrl_ticks_matched
+        && input.progression_steps >= 2
         && witness_valid
     {
         "L6"
@@ -655,6 +668,9 @@ fn make_fallback_record(
         rms_roundtrip_ok: false,
         control_diverged: false,
         progression_witness: None,
+        progression_steps: 0,
+        gameplay_entered: false,
+        canvas_evidence: Vec::new(),
         invoked_apis: Vec::new(),
         replay_path: None,
         trace_path: None,
@@ -671,10 +687,23 @@ fn make_fallback_record(
 #[derive(Debug, Clone, Default)]
 struct NegativeControlBaseline {
     valid: bool,
+    ticks_executed: usize,
     state_seq: Vec<(u64, String, usize)>,
     displayable_seq: Vec<String>,
     seen_texts: HashSet<String>,
+    canvas_signatures: HashSet<(u8, u32, i32, i32, i32)>,
     coverage_edges: usize,
+}
+
+fn canvas_kind_tag(k: &CanvasObsKind) -> u8 {
+    match k {
+        CanvasObsKind::DrawImage => 1,
+        CanvasObsKind::DrawRegion => 2,
+        CanvasObsKind::SpritePosition => 3,
+        CanvasObsKind::SpriteFrame => 4,
+        CanvasObsKind::TiledCell => 5,
+        CanvasObsKind::LayerPosition => 6,
+    }
 }
 
 fn run_negative_control(
@@ -693,6 +722,7 @@ fn run_negative_control(
     let mut state_seq = Vec::new();
     let mut displayable_seq = Vec::new();
     let mut seen_texts = HashSet::new();
+    let mut canvas_signatures = HashSet::new();
     let mut executed = 0usize;
 
     for tick in 1..=ticks {
@@ -704,6 +734,15 @@ fn run_negative_control(
                 if !s.is_empty() {
                     seen_texts.insert(s.to_string());
                 }
+            }
+            for ev in &wb.last_frame_canvas_events {
+                canvas_signatures.insert((
+                    canvas_kind_tag(&ev.kind),
+                    ev.object_id,
+                    ev.x,
+                    ev.y,
+                    ev.value,
+                ));
             }
         }
         if tick % 25 == 0 || tick == ticks {
@@ -743,9 +782,11 @@ fn run_negative_control(
 
     NegativeControlBaseline {
         valid: executed >= 20,
+        ticks_executed: executed,
         state_seq,
         displayable_seq,
         seen_texts,
+        canvas_signatures,
         coverage_edges,
     }
 }
@@ -773,11 +814,31 @@ fn looks_like_score_text(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_digit())
 }
 
+type ObjectStateKey = (u8, u32);
+type ObjectStateVal = (i32, i32, i32);
+
+struct WitnessObs<'a> {
+    tick: usize,
+    displayable_kind: &'a str,
+    displayable_class: &'a str,
+    fb_hash: u64,
+    texts: &'a [String],
+    canvas_events: &'a [CanvasObsEvent],
+    causal_reactions: usize,
+}
+
 struct WitnessTracker {
     initial_displayable: Option<String>,
     last_displayable: Option<String>,
     last_hud_snapshot: Vec<String>,
     last_input_tick: Option<usize>,
+    pre_input_fb_hash: u64,
+    gameplay_entered: bool,
+    progression_steps: usize,
+    last_progress_tick: usize,
+    object_states: HashMap<ObjectStateKey, Vec<ObjectStateVal>>,
+    canvas_evidence: Vec<CanvasObsEvent>,
+    entry_witness: Option<ProgressionWitness>,
     candidate: Option<ProgressionWitness>,
 }
 
@@ -788,23 +849,30 @@ impl WitnessTracker {
             last_displayable: None,
             last_hud_snapshot: Vec::new(),
             last_input_tick: None,
+            pre_input_fb_hash: 0,
+            gameplay_entered: false,
+            progression_steps: 0,
+            last_progress_tick: 0,
+            object_states: HashMap::new(),
+            canvas_evidence: Vec::new(),
+            entry_witness: None,
             candidate: None,
         }
     }
 
-    fn note_input(&mut self, tick: usize) {
+    fn note_input(&mut self, tick: usize, fb_hash: u64) {
         self.last_input_tick = Some(tick);
+        self.pre_input_fb_hash = fb_hash;
     }
 
-    fn observe(
-        &mut self,
-        tick: usize,
-        displayable_kind: &str,
-        displayable_class: &str,
-        texts: &[String],
-        causal_reactions: usize,
-        ctrl: &NegativeControlBaseline,
-    ) {
+    fn observe(&mut self, obs: WitnessObs<'_>, ctrl: &NegativeControlBaseline) {
+        let tick = obs.tick;
+        let displayable_kind = obs.displayable_kind;
+        let displayable_class = obs.displayable_class;
+        let fb_hash = obs.fb_hash;
+        let texts = obs.texts;
+        let canvas_events = obs.canvas_events;
+        let causal_reactions = obs.causal_reactions;
         if self.initial_displayable.is_none() && !displayable_class.is_empty() {
             self.initial_displayable = Some(displayable_class.to_string());
             self.last_displayable = Some(displayable_class.to_string());
@@ -812,21 +880,19 @@ impl WitnessTracker {
 
         let caused_by_input = self
             .last_input_tick
-            .is_some_and(|t| tick >= t && tick - t <= 45)
-            && causal_reactions > 0;
+            .is_some_and(|t| tick >= t && tick - t <= 35)
+            && causal_reactions > 0
+            && fb_hash != self.pre_input_fb_hash;
 
-        if !caused_by_input {
-            self.last_displayable = Some(displayable_class.to_string());
-            return;
-        }
-
-        // 1. Displayable transition (excluding idle/ctrl-observed transitions)
+        // 1. GAMEPLAY_ENTRY: transition from LCDUI menu or intro Displayable into Canvas
         if let Some(ref prev_cls) = self.last_displayable {
             if !displayable_class.is_empty()
                 && prev_cls != displayable_class
+                && caused_by_input
                 && !ctrl.displayable_seq.contains(&displayable_class.to_string())
             {
-                self.candidate = Some(ProgressionWitness {
+                self.gameplay_entered = true;
+                self.entry_witness = Some(ProgressionWitness {
                     witness_type: WitnessType::DisplayableTransition,
                     before: prev_cls.clone(),
                     after: displayable_class.to_string(),
@@ -836,50 +902,94 @@ impl WitnessTracker {
                 });
             }
         }
+        if displayable_kind == "Canvas" && tick >= 60 {
+            self.gameplay_entered = true;
+        }
         self.last_displayable = Some(displayable_class.to_string());
 
-        // Only inspect HUD/Level/Score changes on Canvas after initial menu phase
-        if displayable_kind == "Canvas" && tick >= 60 && !texts.is_empty() {
+        if !caused_by_input || !self.gameplay_entered {
+            return;
+        }
+
+        // 2. GAMEPLAY_PROGRESS via HUD/Level/Score texts
+        if displayable_kind == "Canvas" && !texts.is_empty() {
             let novel_texts: Vec<String> = texts
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && !ctrl.seen_texts.contains(s))
                 .collect();
 
-            if !novel_texts.is_empty() && !self.last_hud_snapshot.is_empty() && novel_texts != self.last_hud_snapshot {
+            if !novel_texts.is_empty()
+                && !self.last_hud_snapshot.is_empty()
+                && novel_texts != self.last_hud_snapshot
+                && tick > self.last_progress_tick + 3
+            {
                 let before_joined = self.last_hud_snapshot.join(" | ");
                 let after_joined = novel_texts.join(" | ");
-                if novel_texts.iter().any(|t| looks_like_level_text(t)) {
-                    self.candidate = Some(ProgressionWitness {
-                        witness_type: WitnessType::LevelTransition,
-                        before: before_joined,
-                        after: after_joined,
-                        tick,
-                        caused_by_input: true,
-                        control_diverged: false,
-                    });
+                self.progression_steps += 1;
+                self.last_progress_tick = tick;
+                let wtype = if novel_texts.iter().any(|t| looks_like_level_text(t)) {
+                    WitnessType::LevelTransition
                 } else if novel_texts.iter().any(|t| looks_like_score_text(t)) {
-                    self.candidate = Some(ProgressionWitness {
-                        witness_type: WitnessType::ScoreChange,
-                        before: before_joined,
-                        after: after_joined,
-                        tick,
-                        caused_by_input: true,
-                        control_diverged: false,
-                    });
-                } else if self.candidate.is_none() {
-                    self.candidate = Some(ProgressionWitness {
-                        witness_type: WitnessType::HudChange,
-                        before: before_joined,
-                        after: after_joined,
-                        tick,
-                        caused_by_input: true,
-                        control_diverged: false,
-                    });
-                }
+                    WitnessType::ScoreChange
+                } else {
+                    WitnessType::HudChange
+                };
+                self.candidate = Some(ProgressionWitness {
+                    witness_type: wtype,
+                    before: before_joined,
+                    after: after_joined,
+                    tick,
+                    caused_by_input: true,
+                    control_diverged: false,
+                });
             }
             if !novel_texts.is_empty() {
                 self.last_hud_snapshot = novel_texts;
+            }
+        }
+
+        // 3. GAMEPLAY_PROGRESS via filtered Canvas object/sprite/tile events
+        // Rejects: (a) any state seen in zero-input control, (b) 2-state blinking/cyclic loops
+        if displayable_kind == "Canvas" && !canvas_events.is_empty() && tick > self.last_progress_tick + 4 {
+            for ev in canvas_events {
+                let tag = canvas_kind_tag(&ev.kind);
+                let sig = (tag, ev.object_id, ev.x, ev.y, ev.value);
+                if ctrl.canvas_signatures.contains(&sig) {
+                    continue;
+                }
+                let state = (ev.x, ev.y, ev.value);
+                let hist = self.object_states.entry((tag, ev.object_id)).or_default();
+                if hist.last() == Some(&state) {
+                    continue;
+                }
+                // Filter blinking/cyclic 2-state oscillation (A -> B -> A)
+                let is_cyclic_repeat = hist.len() >= 2 && hist[hist.len() - 2] == state;
+                let unique_states_before: HashSet<(i32, i32, i32)> = hist.iter().copied().collect();
+                let is_novel_state = !unique_states_before.contains(&state);
+                hist.push(state);
+                if hist.len() > 16 {
+                    hist.remove(0);
+                }
+                if !is_cyclic_repeat && is_novel_state && hist.len() >= 2 {
+                    self.progression_steps += 1;
+                    self.last_progress_tick = tick;
+                    if self.canvas_evidence.len() < 32 {
+                        self.canvas_evidence.push(ev.clone());
+                    }
+                    let prev = hist[hist.len() - 2];
+                    if self.candidate.is_none() {
+                        self.candidate = Some(ProgressionWitness {
+                            witness_type: WitnessType::GameplayProgression,
+                            before: format!("{:?}#{}@({},{},{})", ev.kind, ev.object_id, prev.0, prev.1, prev.2),
+                            after: format!("{:?}#{}@({},{},{})", ev.kind, ev.object_id, state.0, state.1, state.2),
+                            tick,
+                            caused_by_input: true,
+                            control_diverged: false,
+                        });
+                    }
+                    break;
+                }
             }
         }
     }
@@ -981,6 +1091,9 @@ pub fn run_bench_worker(
                 rms_roundtrip_ok: false,
                 control_diverged: false,
                 progression_witness: None,
+                progression_steps: 0,
+                gameplay_entered: false,
+                canvas_evidence: Vec::new(),
                 invoked_apis: Vec::new(),
                 replay_path: None,
                 trace_path: None,
@@ -1058,6 +1171,9 @@ pub fn run_bench_worker(
             rms_roundtrip_ok: false,
             control_diverged: false,
             progression_witness: None,
+            progression_steps: 0,
+            gameplay_entered: false,
+            canvas_evidence: Vec::new(),
             invoked_apis: Vec::new(),
             replay_path: None,
             trace_path: None,
@@ -1093,7 +1209,7 @@ pub fn run_bench_worker(
             chaos_agent.step_with_sentinel(tick, &mut emu, &mut recorder, &mut sentinel);
         }
         if recorder.events.len() > prev_events {
-            witness_tracker.note_input(tick);
+            witness_tracker.note_input(tick, emu.context.last_framebuffer_hash);
         }
 
         let _ = emu.tick(16.666_666);
@@ -1111,13 +1227,23 @@ pub fn run_bench_worker(
             .as_ref()
             .map(|wb| wb.last_frame_texts.iter().map(|t| t.text.clone()).collect())
             .unwrap_or_default();
+        let canvas_events: Vec<CanvasObsEvent> = emu
+            .context
+            .whitebox
+            .as_ref()
+            .map(|wb| wb.last_frame_canvas_events.clone())
+            .unwrap_or_default();
         let disp_cls = ui.displayable_class.unwrap_or_default();
         witness_tracker.observe(
-            tick,
-            &ui.displayable_kind,
-            &disp_cls,
-            &texts,
-            sentinel.causal_input_reactions,
+            WitnessObs {
+                tick,
+                displayable_kind: &ui.displayable_kind,
+                displayable_class: &disp_cls,
+                fb_hash: emu.context.last_framebuffer_hash,
+                texts: &texts,
+                canvas_events: &canvas_events,
+                causal_reactions: sentinel.causal_input_reactions,
+            },
             &ctrl,
         );
         if tick % 25 == 0 || tick == ticks {
@@ -1229,13 +1355,20 @@ pub fn run_bench_worker(
         emu.context.screen_width as usize,
         emu.context.screen_height as usize,
     );
-    let control_diverged = ctrl.valid
+    let ctrl_ticks_matched = ctrl.valid && ctrl.ticks_executed == ticks_executed;
+    let control_diverged = ctrl_ticks_matched
         && act_state_seq != ctrl.state_seq
         && (coverage_edges > ctrl.coverage_edges || act_displayable_seq != ctrl.displayable_seq);
-    let progression_witness = witness_tracker.candidate.map(|mut w| {
-        w.control_diverged = control_diverged;
-        w
-    });
+    let progression_steps = witness_tracker.progression_steps;
+    let gameplay_entered = witness_tracker.gameplay_entered;
+    let canvas_evidence = witness_tracker.canvas_evidence;
+    let progression_witness = witness_tracker
+        .candidate
+        .or(witness_tracker.entry_witness)
+        .map(|mut w| {
+            w.control_diverged = control_diverged;
+            w
+        });
     let rms_reads = emu.context.rms_reads_count;
     let rms_roundtrip_ok = if emu.context.rms_writes_count > 0 {
         verify_rms_roundtrip(&emu.context.rms)
@@ -1259,6 +1392,8 @@ pub fn run_bench_worker(
         swallowed_critical_exceptions: obs.swallowed_exceptions_count,
         verdict,
         control_diverged,
+        ctrl_ticks_matched,
+        progression_steps,
         progression_witness: progression_witness.clone(),
         audio_api_invoked,
         audio_energy,
@@ -1309,6 +1444,7 @@ pub fn run_bench_worker(
                     "last_uncaught_exception": last_uncaught_cls,
                     "guest_call_stack": obs.guest_call_stack,
                     "last_frame_texts": emu.context.whitebox.as_ref().map(|wb| &wb.last_frame_texts),
+                    "canvas_evidence": canvas_evidence,
                     "recent_exceptions": emu.context.whitebox.as_ref().map(|wb| &wb.recent_exceptions),
                 });
                 if let Ok(t_json) = serde_json::to_string_pretty(&wb_trace) {
@@ -1360,6 +1496,9 @@ pub fn run_bench_worker(
         rms_roundtrip_ok,
         control_diverged,
         progression_witness,
+        progression_steps,
+        gameplay_entered,
+        canvas_evidence,
         invoked_apis,
         replay_path,
         trace_path,
@@ -1420,6 +1559,8 @@ mod tests {
             swallowed_critical_exceptions: 0,
             verdict: SentinelVerdict::FullGameplayPass,
             control_diverged: true,
+            ctrl_ticks_matched: true,
+            progression_steps: 2,
             progression_witness: Some(ProgressionWitness {
                 witness_type: WitnessType::ScoreChange,
                 before: "Score: 0".to_string(),
@@ -1467,51 +1608,161 @@ mod tests {
             control_diverged: true,
         });
         assert_eq!(evaluate_stage_vector(&idle_anim).0, "L5");
+
+        // 5. DisplayableTransition alone (GAMEPLAY_ENTRY only) => capped at L5
+        let mut entry_only = base_stage_input();
+        entry_only.progression_witness = Some(ProgressionWitness {
+            witness_type: WitnessType::DisplayableTransition,
+            before: "MenuCanvas".to_string(),
+            after: "GameCanvas".to_string(),
+            tick: 80,
+            caused_by_input: true,
+            control_diverged: true,
+        });
+        assert_eq!(evaluate_stage_vector(&entry_only).0, "L5");
+
+        // 6. Fewer than 2 progression steps => capped at L5
+        let mut single_step = base_stage_input();
+        single_step.progression_steps = 1;
+        assert_eq!(evaluate_stage_vector(&single_step).0, "L5");
+
+        // 7. Mismatched zero-input control tick duration => capped at L5
+        let mut mismatched_ctrl = base_stage_input();
+        mismatched_ctrl.ctrl_ticks_matched = false;
+        assert_eq!(evaluate_stage_vector(&mismatched_ctrl).0, "L5");
     }
 
     #[test]
     fn test_witness_tracker_types_and_false_positive_rejection() {
         let mut ctrl = NegativeControlBaseline {
             valid: true,
+            ticks_executed: 200,
             ..Default::default()
         };
         ctrl.seen_texts.insert("IdleSplash".to_string());
         ctrl.displayable_seq.push("SplashCanvas".to_string());
+        ctrl.canvas_signatures
+            .insert((canvas_kind_tag(&CanvasObsKind::SpritePosition), 7, 10, 10, 0));
 
         // Without input, changes must NOT produce a witness
         let mut tracker = WitnessTracker::new();
         tracker.observe(
-            70,
-            "Canvas",
-            "GameCanvas",
-            &["Score: 10".to_string()],
-            0,
+            WitnessObs {
+                tick: 70,
+                displayable_kind: "Canvas",
+                displayable_class: "GameCanvas",
+                fb_hash: 100,
+                texts: &["Score: 10".to_string()],
+                canvas_events: &[],
+                causal_reactions: 0,
+            },
             &ctrl,
         );
         assert!(tracker.candidate.is_none());
 
-        // With input + causal reaction: DisplayableTransition, ScoreChange, LevelTransition
-        tracker.note_input(75);
+        // With input + causal reaction: DisplayableTransition is recorded as entry_witness, NOT L6 candidate
+        tracker.note_input(75, 100);
         tracker.observe(
-            80,
-            "Canvas",
-            "PlayCanvas",
-            &["Score: 0".to_string()],
-            1,
+            WitnessObs {
+                tick: 80,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 101,
+                texts: &["Score: 0".to_string()],
+                canvas_events: &[],
+                causal_reactions: 1,
+            },
+            &ctrl,
+        );
+        assert!(tracker.gameplay_entered);
+        assert_eq!(
+            tracker.entry_witness.as_ref().map(|w| &w.witness_type),
+            Some(&WitnessType::DisplayableTransition)
+        );
+        assert!(tracker.candidate.is_none());
+
+        // Cyclic 2-state blinking/idle animation on Sprite#99 (A -> B -> A) must be filtered out
+        let ev_a = CanvasObsEvent {
+            tick: 85,
+            kind: CanvasObsKind::SpriteFrame,
+            object_id: 99,
+            x: 0,
+            y: 0,
+            value: 0,
+        };
+        let ev_b = CanvasObsEvent {
+            tick: 92,
+            kind: CanvasObsKind::SpriteFrame,
+            object_id: 99,
+            x: 0,
+            y: 0,
+            value: 1,
+        };
+        tracker.note_input(84, 101);
+        tracker.observe(
+            WitnessObs {
+                tick: 85,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 102,
+                texts: &[],
+                canvas_events: std::slice::from_ref(&ev_a),
+                causal_reactions: 2,
+            },
+            &ctrl,
+        );
+        tracker.note_input(90, 102);
+        tracker.observe(
+            WitnessObs {
+                tick: 92,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 103,
+                texts: &[],
+                canvas_events: &[ev_b],
+                causal_reactions: 2,
+            },
+            &ctrl,
+        );
+        let steps_before_repeat = tracker.progression_steps;
+        tracker.note_input(98, 103);
+        tracker.observe(
+            WitnessObs {
+                tick: 99,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 104,
+                texts: &[],
+                canvas_events: std::slice::from_ref(&ev_a),
+                causal_reactions: 2,
+            },
             &ctrl,
         );
         assert_eq!(
-            tracker.candidate.as_ref().map(|w| &w.witness_type),
-            Some(&WitnessType::DisplayableTransition)
+            tracker.progression_steps, steps_before_repeat,
+            "Cyclic A->B->A animation must not increment progression_steps"
         );
 
-        tracker.note_input(90);
+        // Novel Canvas sprite movement (not in ctrl, non-cyclic) + ScoreChange + LevelTransition
+        let move_ev = CanvasObsEvent {
+            tick: 105,
+            kind: CanvasObsKind::SpritePosition,
+            object_id: 7,
+            x: 24,
+            y: 10,
+            value: 0,
+        };
+        tracker.note_input(103, 104);
         tracker.observe(
-            95,
-            "Canvas",
-            "PlayCanvas",
-            &["Score: 50".to_string()],
-            2,
+            WitnessObs {
+                tick: 105,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 105,
+                texts: &["Score: 50".to_string()],
+                canvas_events: &[move_ev],
+                causal_reactions: 3,
+            },
             &ctrl,
         );
         assert_eq!(
@@ -1519,19 +1770,24 @@ mod tests {
             Some(&WitnessType::ScoreChange)
         );
 
-        tracker.note_input(110);
+        tracker.note_input(110, 105);
         tracker.observe(
-            115,
-            "Canvas",
-            "PlayCanvas",
-            &["Level 2".to_string()],
-            3,
+            WitnessObs {
+                tick: 115,
+                displayable_kind: "Canvas",
+                displayable_class: "PlayCanvas",
+                fb_hash: 106,
+                texts: &["Level 2".to_string()],
+                canvas_events: &[],
+                causal_reactions: 4,
+            },
             &ctrl,
         );
         assert_eq!(
             tracker.candidate.as_ref().map(|w| &w.witness_type),
             Some(&WitnessType::LevelTransition)
         );
+        assert!(tracker.progression_steps >= 2);
     }
 
     #[test]

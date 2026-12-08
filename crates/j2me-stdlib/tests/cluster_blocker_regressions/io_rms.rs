@@ -667,6 +667,157 @@ fn test_record_store_set_record_non_next_id_on_empty_store_throws_invalid_id() {
 }
 
 #[test]
+fn test_record_store_public_api_full_roundtrip_and_reopen() {
+    let mut heap = Heap::new();
+    let mut cl = ClassLoader::new();
+    let mut scheduler = Scheduler::new(1000);
+    let mut context = VmContext::new(240, 320, 44100);
+
+    let store_name = "PublicApiRoundtrip";
+    let name_id = heap.alloc_string(store_name);
+
+    // 1. openRecordStore(name, true)
+    let rs1 = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "openRecordStore",
+        "(Ljava/lang/String;Z)Ljavax/microedition/rms/RecordStore;",
+        None,
+        &[JavaValue::Object(Some(name_id)), JavaValue::Int(1)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap();
+
+    // 2. addRecord([10, 20, 30, 40]) -> id 1
+    let initial = vec![10i8, 20, 30, 40];
+    let arr1 = heap.alloc_array(ArrayData::Byte(initial.clone()));
+    let rid = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "addRecord",
+        "([BII)I",
+        rs1,
+        &[
+            JavaValue::Object(Some(arr1)),
+            JavaValue::Int(0),
+            JavaValue::Int(4),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_int()
+    .unwrap();
+    assert_eq!(rid, 1);
+
+    // 3. setRecord(1, [99, 88, 77])
+    let updated = vec![99i8, 88, 77];
+    let arr2 = heap.alloc_array(ArrayData::Byte(updated.clone()));
+    NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "setRecord",
+        "(I[BII)V",
+        rs1,
+        &[
+            JavaValue::Int(rid),
+            JavaValue::Object(Some(arr2)),
+            JavaValue::Int(0),
+            JavaValue::Int(3),
+        ],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+
+    // 4. closeRecordStore() and verify closing twice throws RecordStoreNotOpenException
+    NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "closeRecordStore",
+        "()V",
+        rs1,
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap();
+    let double_close = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "closeRecordStore",
+        "()V",
+        rs1,
+        &[],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    );
+    assert!(double_close
+        .unwrap_err()
+        .contains("RecordStoreNotOpenException"));
+
+    // 5. Reopen openRecordStore(name, false) and getRecord(1) -> byte-for-byte match
+    let rs2 = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "openRecordStore",
+        "(Ljava/lang/String;Z)Ljavax/microedition/rms/RecordStore;",
+        None,
+        &[JavaValue::Object(Some(name_id)), JavaValue::Int(0)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap();
+
+    let got_id = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "getRecord",
+        "(I)[B",
+        rs2,
+        &[JavaValue::Int(rid)],
+        &mut heap,
+        &mut cl,
+        &mut scheduler,
+        &mut context,
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .as_object()
+    .unwrap()
+    .unwrap();
+
+    let bytes = match heap.get(got_id).unwrap() {
+        ObjectData::Array(ArrayData::Byte(b)) => b.clone(),
+        _ => panic!("Expected byte array"),
+    };
+    assert_eq!(bytes, updated);
+    assert_eq!(context.rms_writes_count, 2);
+    assert_eq!(context.rms_reads_count, 1);
+    assert_eq!(context.rms_errors_count, 0);
+}
+
+#[test]
 fn test_resource_lookup_case_insensitive_and_slash_normalization() {
     let mut heap = Heap::new();
     let mut cl = ClassLoader::new();

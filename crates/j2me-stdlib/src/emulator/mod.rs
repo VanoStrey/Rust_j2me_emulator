@@ -1474,8 +1474,10 @@ impl J2meEmulator {
         self.context.rasterizer_time_us += t_rast.elapsed_micros();
 
         if self.context.screen_dirty {
+            let tick_count = self.context.tick_count;
             if let Some(wb) = self.context.whitebox.as_mut() {
                 wb.commit_frame_texts();
+                wb.commit_frame_canvas_events(tick_count);
             }
             self.context.fb_publishes_count += 1;
             let new_hash = crate::bridge::context::hash_framebuffer(&self.context.framebuffer);

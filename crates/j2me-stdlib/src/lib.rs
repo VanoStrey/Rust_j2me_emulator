@@ -12,8 +12,8 @@ pub mod ui;
 pub use bridge::context::VmContext;
 pub use bridge::native_bridge::NativeBridge;
 pub use bridge::whitebox::{
-    CommandInfo, EdgeCoverageBitmap, ExceptionRecord, FrameTextEntry, ThreadSnapshot, UiSnapshot,
-    UnhandledApiRecord, WhiteBoxSnapshot, WhiteBoxState,
+    CanvasObsEvent, CanvasObsKind, CommandInfo, EdgeCoverageBitmap, ExceptionRecord, FrameTextEntry,
+    ThreadSnapshot, UiSnapshot, UnhandledApiRecord, WhiteBoxSnapshot, WhiteBoxState,
 };
 pub use emulator::J2meEmulator;
 pub use input::{KeyAction, KeyEvent, KeyInput};

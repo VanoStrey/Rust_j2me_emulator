@@ -254,6 +254,8 @@ impl J2meEmulator {
             alert_text,
             textbox_text,
             form_items,
+            command_menu_open: self.context.command_menu_open,
+            command_menu_index: self.context.command_menu_index,
         }
     }
 

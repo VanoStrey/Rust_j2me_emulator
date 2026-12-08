@@ -128,6 +128,54 @@ impl WhiteBoxMenuDriver {
     }
 
     fn choose_action(&mut self, tick: usize, ui: &UiSnapshot, texts: &[String]) -> (i32, usize) {
+        // 0. Active MIDP system Command Menu overlay -> navigate safely to best non-exit command
+        if ui.command_menu_open {
+            let menu_items: Vec<&CommandInfo> = ui
+                .commands
+                .iter()
+                .filter(|c| !matches!(c.command_type, 2 | 3 | 6 | 7))
+                .collect();
+            let items = if menu_items.is_empty() {
+                ui.commands.iter().collect::<Vec<_>>()
+            } else {
+                menu_items
+            };
+            if let Some((target_idx, _)) = items
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !is_exit_label(&c.label) && !matches!(c.command_type, 2 | 3 | 6 | 7))
+                .max_by_key(|(_, c)| {
+                    if is_positive_label(&c.label) {
+                        2i32
+                    } else if !c.label.to_ascii_lowercase().contains("help")
+                        && !c.label.to_ascii_lowercase().contains("spravka")
+                        && !c.label.to_ascii_lowercase().contains("high")
+                    {
+                        1i32
+                    } else {
+                        0i32
+                    }
+                })
+            {
+                if ui.command_menu_index < target_idx {
+                    return (KEY_DOWN, 2);
+                } else if ui.command_menu_index > target_idx {
+                    return (KEY_UP, 2);
+                }
+                return (KEY_FIRE, 3);
+            }
+            return (KEY_SOFT2, 2);
+        }
+
+        // 0b. Displayable with > 2 commands (system "Menu" on Soft1) and a positive command -> open Menu
+        if ui.commands.len() > 2
+            && ui.has_command_listener
+            && ui.commands.iter().any(|c| is_positive_label(&c.label))
+            && (tick < 90 || self.stagnant_ticks >= 12)
+        {
+            return (KEY_SOFT1, 3);
+        }
+
         let soft1_safe = is_softkey_safe(ui.soft1.as_ref(), texts, true);
         let soft2_safe = is_softkey_safe(ui.soft2.as_ref(), texts, false);
 

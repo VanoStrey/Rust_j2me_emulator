@@ -97,7 +97,7 @@
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Display` | No | lcdui.rs:L95–L267 | `14/14` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Displayable` | Yes | lcdui.rs:L304–L756 | `10/10` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Canvas` | No | lcdui.rs:L304–L756 | `13/13` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Graphics` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L1565–L2150 | `31/31` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Graphics` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L1641–L2258 | `31/31` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Image` | No | native_bridge.rs:L356–L378, lcdui.rs:L1883–L2144 | `7/7` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Font` | No | native_bridge.rs:L356–L378, lcdui.rs:L2147–L2274 | `15/15` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Command` | No | lcdui.rs:L868–L900 | `4/5` | **REAL** | Implemented & backed by native state |
@@ -116,10 +116,10 @@
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Spacer` | No | lcdui.rs:L1728–L1750 | `2/2` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui`) | `javax/microedition/lcdui/Ticker` | No | lcdui.rs:L758–L771 | `3/3` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/GameCanvas` | No | lcdui.rs:L304–L756 | `5/5` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/Layer` | Yes | native_bridge.rs:L356–L378, lcdui_graphics.rs:L55–L872 | `9/9` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/Sprite` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L55–L872 | `17/17` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/TiledLayer` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L1112–L1562 | `13/13` | **REAL** | Implemented & backed by native state |
-| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/LayerManager` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L875–L1109 | `8/8` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/Layer` | Yes | native_bridge.rs:L356–L378, lcdui_graphics.rs:L55–L919 | `9/9` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/Sprite` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L55–L919 | `17/17` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/TiledLayer` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L1159–L1638 | `13/13` | **REAL** | Implemented & backed by native state |
+| MIDP 2.0 (`lcdui.game`) | `javax/microedition/lcdui/game/LayerManager` | No | native_bridge.rs:L356–L378, lcdui_graphics.rs:L922–L1156 | `8/8` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`rms`) | `javax/microedition/rms/RecordStore` | No | rms_io_extra.rs:L73–L468 | `19/19` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`rms`) | `javax/microedition/rms/RecordEnumeration` | No | rms_io_extra.rs:L471–L651 | `12/12` | **REAL** | Implemented & backed by native state |
 | MIDP 2.0 (`io` GCF) | `javax/microedition/io/Connector` | No | rms_io_extra.rs:L654–L718 | `5/5` | **STUB** | Offline synthetic stub responses (no transport/bridge) |

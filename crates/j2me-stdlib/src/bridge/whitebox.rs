@@ -12,6 +12,28 @@ use std::collections::{HashMap, VecDeque};
 
 pub const WHITEBOX_RING_CAPACITY: usize = 64;
 pub const MAX_FRAME_TEXTS_PER_RENDER: usize = 256;
+pub const MAX_CANVAS_EVENTS_PER_RENDER: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CanvasObsKind {
+    DrawImage,
+    DrawRegion,
+    SpritePosition,
+    SpriteFrame,
+    TiledCell,
+    LayerPosition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanvasObsEvent {
+    pub tick: u64,
+    pub kind: CanvasObsKind,
+    pub object_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub value: i32,
+}
 
 /// Single text draw call captured during the latest rendered frame ("zero-ms OCR").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +97,10 @@ pub struct UiSnapshot {
     pub alert_text: Option<String>,
     pub textbox_text: Option<String>,
     pub form_items: Vec<String>,
+    #[serde(default)]
+    pub command_menu_open: bool,
+    #[serde(default)]
+    pub command_menu_index: usize,
 }
 
 /// Caught or uncaught guest exception entry in the white-box ring buffer.
@@ -227,6 +253,8 @@ pub struct WhiteBoxState {
     pub staging_frame_texts: Vec<FrameTextEntry>,
     /// Texts belonging to the most recently published (`screen_dirty`) frame.
     pub last_frame_texts: Vec<FrameTextEntry>,
+    pub staging_canvas_events: Vec<CanvasObsEvent>,
+    pub last_frame_canvas_events: Vec<CanvasObsEvent>,
     pub coverage: EdgeCoverageBitmap,
     pub recent_exceptions: VecDeque<ExceptionRecord>,
     pub unhandled_api_counts: HashMap<String, UnhandledApiRecord>,
@@ -238,6 +266,8 @@ impl WhiteBoxState {
         Self {
             staging_frame_texts: Vec::with_capacity(32),
             last_frame_texts: Vec::with_capacity(32),
+            staging_canvas_events: Vec::with_capacity(32),
+            last_frame_canvas_events: Vec::with_capacity(32),
             coverage: EdgeCoverageBitmap::new(),
             recent_exceptions: VecDeque::with_capacity(WHITEBOX_RING_CAPACITY),
             unhandled_api_counts: HashMap::new(),
@@ -265,6 +295,39 @@ impl WhiteBoxState {
         if !self.staging_frame_texts.is_empty() {
             self.last_frame_texts.clear();
             self.last_frame_texts.append(&mut self.staging_frame_texts);
+        }
+    }
+
+    #[inline]
+    pub fn record_canvas_event(
+        &mut self,
+        kind: CanvasObsKind,
+        object_id: u32,
+        x: i32,
+        y: i32,
+        value: i32,
+    ) {
+        if self.staging_canvas_events.len() >= MAX_CANVAS_EVENTS_PER_RENDER {
+            return;
+        }
+        self.staging_canvas_events.push(CanvasObsEvent {
+            tick: 0,
+            kind,
+            object_id,
+            x,
+            y,
+            value,
+        });
+    }
+
+    #[inline]
+    pub fn commit_frame_canvas_events(&mut self, tick: u64) {
+        if !self.staging_canvas_events.is_empty() {
+            self.last_frame_canvas_events.clear();
+            for mut ev in self.staging_canvas_events.drain(..) {
+                ev.tick = tick;
+                self.last_frame_canvas_events.push(ev);
+            }
         }
     }
 
