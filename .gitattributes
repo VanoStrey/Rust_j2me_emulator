@@ -1,0 +1,9 @@
+# Keep GitHub Linguist focused on the Rust emulator crates
+web/freej2me/** linguist-vendored
+web/j2me_wasm.wasm binary
+experiments/** linguist-vendored
+testing/** linguist-vendored
+decompiled_bounce/** linguist-vendored
+dumps/** linguist-vendored
+scripts/archive/** linguist-vendored
+docs/01_SPEC_COMPLIANCE_MATRIX.md linguist-generated=true
