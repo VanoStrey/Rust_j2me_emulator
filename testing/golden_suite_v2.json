@@ -1,0 +1,189 @@
+{
+  "schema_version": 2,
+  "generated_at_unix": 1796593752,
+  "ticks": 200,
+  "seed": 42,
+  "total_roms": 36,
+  "roms": [
+    {
+      "game_id": "bounce_tales",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/bounce_tales.jar",
+      "category": "2d_platformer"
+    },
+    {
+      "game_id": "prince_sands",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/prince_sands.jar",
+      "category": "2d_action"
+    },
+    {
+      "game_id": "castlevania",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/castlevania.jar",
+      "category": "2d_action"
+    },
+    {
+      "game_id": "gravity_defied",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/gravity_defied.jar",
+      "category": "2d_physics"
+    },
+    {
+      "game_id": "cyberpunk",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/cyberpunk.jar",
+      "category": "nokia_audio"
+    },
+    {
+      "game_id": "doom_rpg",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/doom_rpg.jar",
+      "category": "3d_raycast_rms"
+    },
+    {
+      "game_id": "heroes_lore",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/heroes_lore.jar",
+      "category": "rpg_rms"
+    },
+    {
+      "game_id": "allods",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/allods.jar",
+      "category": "nokia_rpg"
+    },
+    {
+      "game_id": "spyro",
+      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/spyro.jar",
+      "category": "2d_platformer"
+    },
+    {
+      "game_id": "BrickBubbleRev",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BrickBubbleRev.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "HeroesLore-320x240",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/HeroesLore-320x240.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "LOC",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LOC.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "FlynnsAdventures-DE-176",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FlynnsAdventures-DE-176.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "CaliforniaCircus",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CaliforniaCircus.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "3DCrystal",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/3DCrystal.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "StarWarsBattleForTheRepublic-240",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/StarWarsBattleForTheRepublic-240.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "CreepIs",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CreepIs.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "LegendOfChiyanHeroicSoul-240",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LegendOfChiyanHeroicSoul-240.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "Mr.RacoonsTightropeAct",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mr.RacoonsTightropeAct.jar",
+      "category": "golden100_audio"
+    },
+    {
+      "game_id": "BecherCave-cz-se",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BecherCave-cz-se.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "Argon-240",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Argon-240.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "BabeWatch",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BabeWatch.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "BunnyShot-240",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BunnyShot-240.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "CasinoWar",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CasinoWar.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "Chuzzle-N5200-160",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Chuzzle-N5200-160.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "DiamondRush-240-v1.0.3",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DiamondRush-240-v1.0.3.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "DominateDeluxe",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DominateDeluxe.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "FruitFactory2",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FruitFactory2.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "Heroesof3Kingdoms",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Heroesof3Kingdoms.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "JWeichiango",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JWeichiango.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "M-Type-1.0",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/M-Type-1.0.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "Mina3",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mina3.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "MonstersvsAliens",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MonstersvsAliens.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "Pioo",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Pioo.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "RealFootball2008",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealFootball2008.jar",
+      "category": "golden100_gameplay"
+    },
+    {
+      "game_id": "RealMadridFootball2010",
+      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealMadridFootball2010.jar",
+      "category": "golden100_gameplay"
+    }
+  ]
+}

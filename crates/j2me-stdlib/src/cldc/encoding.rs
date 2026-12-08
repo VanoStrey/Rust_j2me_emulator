@@ -55,11 +55,29 @@ pub fn decode_bytes(bytes: &[u8], encoding: &str) -> String {
             String::from_utf16_lossy(&u16s)
         }
         _ => {
-            // Try strict/modified UTF-8 first; if invalid UTF-8 and high bytes look like CP1251, decode as CP1251
+            // Try strict UTF-8 first; if invalid UTF-8, distinguish CP1251 (runs of >=3
+            // Cyrillic bytes 0xC0..=0xFF) from ISO-8859-1 (isolated accented Latin-1 bytes).
             if let Ok(s) = std::str::from_utf8(bytes) {
                 s.to_string()
             } else {
-                decode_cp1251(bytes)
+                let mut run = 0usize;
+                let mut looks_cp1251 = false;
+                for &b in bytes {
+                    if b >= 0xC0 {
+                        run += 1;
+                        if run >= 3 {
+                            looks_cp1251 = true;
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                if looks_cp1251 {
+                    decode_cp1251(bytes)
+                } else {
+                    bytes.iter().map(|&b| b as char).collect()
+                }
             }
         }
     }

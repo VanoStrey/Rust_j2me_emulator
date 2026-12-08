@@ -51,9 +51,9 @@ impl FontSpec {
 
     pub fn char_width(&self, c: char) -> i32 {
         let base_w = match self.size {
-            SIZE_SMALL => 6,
-            SIZE_LARGE => 10,
-            _ => 8,
+            SIZE_SMALL => 5,
+            SIZE_LARGE => 8,
+            _ => 6,
         };
         let w = if self.face == FACE_MONOSPACE {
             base_w

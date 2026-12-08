@@ -31,6 +31,7 @@ pub enum ResolutionSource {
     Manifest,
     FileName,
     AssetInspection,
+    BytecodeInspection,
     FallbackDefault,
 }
 
@@ -40,6 +41,7 @@ impl std::fmt::Display for ResolutionSource {
             ResolutionSource::Manifest => write!(f, "MANIFEST"),
             ResolutionSource::FileName => write!(f, "FILENAME"),
             ResolutionSource::AssetInspection => write!(f, "ASSET_INSPECTION"),
+            ResolutionSource::BytecodeInspection => write!(f, "BYTECODE_INSPECTION"),
             ResolutionSource::FallbackDefault => write!(f, "FALLBACK_DEFAULT"),
         }
     }
@@ -71,9 +73,20 @@ impl ResolutionDetector {
             };
         }
 
-        // Priority 2: File Name Heuristics
+        // Priority 2: File Name Heuristics (refined by PNG assets when shorthand width matches)
         if let Some(name) = file_name {
             if let Some((w, h)) = Self::detect_from_file_name(name) {
+                if let Some(archive) = jar {
+                    if let Some((aw, ah)) = Self::detect_from_assets(archive) {
+                        if aw == w && ah != h {
+                            return DetectedResolution {
+                                width: aw,
+                                height: ah,
+                                source: ResolutionSource::AssetInspection,
+                            };
+                        }
+                    }
+                }
                 return DetectedResolution {
                     width: w,
                     height: h,
@@ -91,9 +104,18 @@ impl ResolutionDetector {
                     source: ResolutionSource::AssetInspection,
                 };
             }
+            // Priority 4: Inspection of hardcoded full-screen bytecode dimensions
+            // (e.g., fillRect(0,0,W,H) / setClip(0,0,W,H) / Image.createImage(W,H))
+            if let Some((w, h)) = Self::detect_from_bytecode(archive) {
+                return DetectedResolution {
+                    width: w,
+                    height: h,
+                    source: ResolutionSource::BytecodeInspection,
+                };
+            }
         }
 
-        // Priority 4: Fallback Default (240x320 QVGA)
+        // Priority 5: Fallback Default (240x320 QVGA)
         DetectedResolution {
             width: 240,
             height: 320,
@@ -224,15 +246,18 @@ impl ResolutionDetector {
 
                 // Typical width is 3 or 4 digits (e.g. 128, 176, 240, 320, 480, 800)
                 if (3..=4).contains(&w_digits) {
+                    let preceded_by_alpha = start_w > 0 && chars[start_w - 1].is_ascii_alphabetic();
                     let w = chars[start_w..end_w]
                         .iter()
                         .fold(0u32, |acc, &c| acc * 10 + (c as u32 - b'0' as u32));
                     // Check separator: 'x', 'X', '×', '*', '_', '-'
                     if i < len {
                         let sep = chars[i];
-                        let is_sep =
-                            sep == 'x' || sep == 'X' || sep == '×' || sep == '*' || sep == '_' || sep == '-';
-                        if is_sep {
+                        let is_explicit_mul =
+                            sep == 'x' || sep == 'X' || sep == '×' || sep == '*';
+                        let is_sep = is_explicit_mul || sep == '_' || sep == '-';
+                        // Do not glue model numbers like "i900-400" or "W900-240" into WxH
+                        if is_sep && !(sep == '-' && preceded_by_alpha) {
                             i += 1; // skip separator
                             let start_h = i;
                             while i < len && chars[i].is_ascii_digit() {
@@ -240,12 +265,23 @@ impl ResolutionDetector {
                             }
                             let end_h = i;
                             let h_digits = end_h - start_h;
-                            if (3..=4).contains(&h_digits) {
+                            let valid_h_digits = if is_explicit_mul {
+                                (2..=4).contains(&h_digits)
+                            } else {
+                                (3..=4).contains(&h_digits)
+                            };
+                            if valid_h_digits {
                                 let h = chars[start_h..end_h]
                                     .iter()
                                     .fold(0u32, |acc, &c| acc * 10 + (c as u32 - b'0' as u32));
-                                // Validate dimensions: either in standard table or valid aspect range
-                                if Self::is_plausible_resolution(w, h) {
+                                let valid_dims = if sep == '-' {
+                                    STANDARD_RESOLUTIONS
+                                        .iter()
+                                        .any(|&(sw, sh)| sw == w && sh == h)
+                                } else {
+                                    Self::is_plausible_resolution(w, h)
+                                };
+                                if valid_dims {
                                     return Some((w, h));
                                 }
                             }
@@ -266,16 +302,21 @@ impl ResolutionDetector {
 
         // Shorthand rules ordered by specificity
         let shorthand_rules: &[(&[&str], u32, u32)] = &[
-            (&["-208", "_208", " 208"], 176, 208), // Nokia Series 60 v1/v2
-            (&["-128", "_128", " 128"], 128, 128), // Nokia Series 40 v1
-            (&["-160", "_160", " 160"], 128, 160), // Nokia Series 40 v2
-            (&["-220", "_220", " 220"], 176, 220), // Sony Ericsson / Motorola
-            (&["-176", "_176", " 176"], 176, 220), // Mid-range default
-            (&["-320", "_320", " 320"], 240, 320), // QVGA Portrait
-            (&["-240", "_240", " 240"], 240, 320), // QVGA
-            (&["-416", "_416", " 416"], 352, 416), // High-res Nokia
-            (&["-640", "_640", " 640"], 360, 640), // Symbian Touch
-            (&["-800", "_800", " 800"], 480, 800), // WVGA
+            (&["e6-00", "e6_00", "e600"], 640, 480), // Nokia E6-00 QWERTY Landscape VGA
+            (&["-208", "_208", " 208"], 176, 208),   // Nokia Series 60 v1/v2
+            (&["-128", "_128", " 128", "7210"], 128, 128),   // Nokia Series 40 v1 (incl. 7210)
+            (&["-160", "_160", " 160"], 128, 160),   // Nokia Series 40 v2
+            (&["-220", "_220", " 220"], 176, 220),   // Sony Ericsson / Motorola
+            (&["-176", "_176", " 176"], 176, 220),   // Mid-range default
+            (&["-320", "_320", " 320"], 240, 320),   // QVGA Portrait
+            (&["-240", "_240", " 240"], 240, 320),   // QVGA
+            (&["-352", "_352", " 352"], 352, 416),   // Nokia S60v3 high-res
+            (&["-400", "_400", " 400", "i900"], 240, 400), // WQVGA (Samsung SGH-i900 / Star)
+            (&["-416", "_416", " 416"], 352, 416),   // High-res Nokia
+            (&["-480", "_480", " 480"], 480, 800),   // WVGA
+            (&["-640", "_640", " 640"], 360, 640),   // Symbian Touch
+            (&["-800", "_800", " 800"], 480, 800),   // WVGA
+            (&["s40v2"], 128, 160),                  // Nokia S40v2
         ];
 
         for (markers, w, h) in shorthand_rules {
@@ -300,9 +341,21 @@ impl ResolutionDetector {
         // Collect PNG dimensions, prioritizing background/splash images
         let mut prioritized_dims: Vec<(u32, u32)> = Vec::new();
         let mut general_dims: Vec<(u32, u32)> = Vec::new();
+        let mut max_raw_w = 0u32;
+        let mut max_raw_h = 0u32;
+        let mut png_count = 0u32;
+        let has_m3g = jar
+            .entries
+            .keys()
+            .any(|k| k.to_ascii_lowercase().ends_with(".m3g"));
 
         for (name, data) in &jar.entries {
             let l_name = name.to_lowercase();
+            let base_name = l_name.rsplit('/').next().unwrap_or(&l_name);
+            let is_mbp = base_name.ends_with(".mbp");
+            if !is_mbp && !base_name.ends_with(".png") && base_name.contains('.') {
+                continue;
+            }
             let is_priority_name = l_name.contains("splash")
                 || l_name.contains("bg")
                 || l_name.contains("title")
@@ -310,10 +363,21 @@ impl ResolutionDetector {
                 || l_name.contains("intro")
                 || l_name.contains("background")
                 || l_name.contains("screen")
-                || l_name.contains("main");
+                || l_name.contains("main")
+                || l_name.contains("karma");
 
-            // Inspect PNG IHDR
-            if let Some((w, h)) = Self::extract_png_ihdr_dimensions(data) {
+            // Inspect PNG IHDR or Karma .mbp little-endian header
+            let dims = if is_mbp {
+                Self::extract_mbp_dimensions(data)
+            } else {
+                Self::extract_png_ihdr_dimensions(data)
+            };
+            if let Some((w, h)) = dims {
+                if !is_mbp && base_name.ends_with(".png") && w <= 640 && h <= 640 {
+                    png_count += 1;
+                    max_raw_w = max_raw_w.max(w);
+                    max_raw_h = max_raw_h.max(h);
+                }
                 if Self::is_plausible_resolution(w, h) {
                     if is_priority_name {
                         prioritized_dims.push((w, h));
@@ -324,8 +388,16 @@ impl ResolutionDetector {
             }
         }
 
+        // In 3D/M3G or multi-asset games, 128x128 is very commonly a square texture
+        // (e.g. street_128X128.png / fen.png). Avoid misclassifying as 128x128 when
+        // wider UI images or M3G models with wider assets exist.
+        let ignore_128_texture = (has_m3g && max_raw_w > 128) || max_raw_w >= 176;
+
         // 1. Check exact match in prioritized images with standard resolutions
         for &(sw, sh) in STANDARD_RESOLUTIONS {
+            if sw == 128 && sh == 128 && ignore_128_texture {
+                continue;
+            }
             if prioritized_dims.iter().any(|&(w, h)| w == sw && h == sh) {
                 return Some((sw, sh));
             }
@@ -333,9 +405,215 @@ impl ResolutionDetector {
 
         // 2. Check exact match in general images with standard resolutions
         for &(sw, sh) in STANDARD_RESOLUTIONS {
+            if sw == 128 && sh == 128 && ignore_128_texture {
+                continue;
+            }
             if general_dims.iter().any(|&(w, h)| w == sw && h == sh) {
                 return Some((sw, sh));
             }
+        }
+
+        // 3. Compact MIDP-1.0 / S40 128x128 asset envelope with no wider dimensions in bytecode
+        if png_count >= 10 && (88..=128).contains(&max_raw_w) && max_raw_h <= 128 {
+            let mut has_larger_dim_const = false;
+            for (name, bytes) in &jar.entries {
+                if !name.ends_with(".class") || bytes.len() < 4 {
+                    continue;
+                }
+                for i in 0..=bytes.len() - 3 {
+                    if bytes[i] == 0x11 {
+                        let v = u16::from_be_bytes([bytes[i + 1], bytes[i + 2]]) as u32;
+                        if matches!(v, 160 | 176 | 208 | 220 | 240 | 320 | 352 | 416) {
+                            has_larger_dim_const = true;
+                            break;
+                        }
+                    }
+                }
+                if has_larger_dim_const {
+                    break;
+                }
+            }
+            if !has_larger_dim_const {
+                return Some((128, 128));
+            }
+        }
+
+        None
+    }
+
+    /// Priority 4: Inspect `.class` bytecode for dominant hardcoded full-screen
+    /// standard resolution calls (`fillRect(0, 0, W, H)`, `setClip(0, 0, W, H)`,
+    /// `Image.createImage(W, H)`). Used when manifest, filename, and loose PNGs
+    /// do not declare a resolution (common in packed-asset MIDP 1.0/2.0 games).
+    pub fn detect_from_bytecode(jar: &JarArchive) -> Option<(u32, u32)> {
+        let mut scores = [0u32; STANDARD_RESOLUTIONS.len()];
+
+        for (name, bytes) in &jar.entries {
+            if !name.ends_with(".class") || bytes.len() < 8 {
+                continue;
+            }
+            let n = bytes.len();
+
+            // Pattern A: iconst_0 (0x03), iconst_0 (0x03), sipush W (0x11 hi lo),
+            // sipush H (0x11 hi lo), invokevirtual (0xB6) -> fillRect/setClip(0,0,W,H)
+            if n >= 9 {
+                for i in 0..=n - 9 {
+                    if bytes[i] == 0x03
+                        && bytes[i + 1] == 0x03
+                        && bytes[i + 2] == 0x11
+                        && bytes[i + 5] == 0x11
+                        && bytes[i + 8] == 0xB6
+                    {
+                        let w = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                        let h = u16::from_be_bytes([bytes[i + 6], bytes[i + 7]]) as u32;
+                        if let Some(idx) = STANDARD_RESOLUTIONS
+                            .iter()
+                            .position(|&(sw, sh)| sw == w && sh == h)
+                        {
+                            scores[idx] = scores[idx].saturating_add(3);
+                        }
+                    }
+                }
+            }
+
+            // Pattern B: sipush W (0x11 hi lo), sipush H (0x11 hi lo), invokestatic (0xB8)
+            // -> Image.createImage(W, H)
+            for i in 0..=n - 7 {
+                if bytes[i] == 0x11 && bytes[i + 3] == 0x11 && bytes[i + 6] == 0xB8 {
+                    let w = u16::from_be_bytes([bytes[i + 1], bytes[i + 2]]) as u32;
+                    let h = u16::from_be_bytes([bytes[i + 4], bytes[i + 5]]) as u32;
+                    if let Some(idx) = STANDARD_RESOLUTIONS
+                        .iter()
+                        .position(|&(sw, sh)| sw == w && sh == h)
+                    {
+                        scores[idx] = scores[idx].saturating_add(2);
+                    }
+                }
+            }
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_score = 0u32;
+        let mut second_score = 0u32;
+        for (idx, &score) in scores.iter().enumerate() {
+            if score > best_score {
+                second_score = best_score;
+                best_score = score;
+                best_idx = idx;
+            } else if score > second_score {
+                second_score = score;
+            }
+        }
+
+        // Require a clear dominant hardcoded resolution (multi-res games stay at default 240x320)
+        if best_score >= 3 && best_score >= second_score.saturating_mul(2) {
+            return Some(STANDARD_RESOLUTIONS[best_idx]);
+        }
+
+        // Tie-breaker: if bytecode ties at `best_score >= 3`, check if priority PNG assets (bg/splash/title/menu)
+        // cap width at <= 128 and match one of the tied standard resolutions (e.g. Zapper 128x53 bg.png).
+        if best_score >= 3 {
+            let mut max_png_w = 0u32;
+            let mut has_128_priority_png = false;
+            for (name, data) in &jar.entries {
+                if let Some((pw, ph)) = Self::extract_png_ihdr_dimensions(data) {
+                    if Self::is_plausible_resolution(pw, ph) || pw == 128 {
+                        max_png_w = max_png_w.max(pw);
+                        let l_name = name.to_lowercase();
+                        if pw == 128
+                            && (l_name.contains("bg")
+                                || l_name.contains("splash")
+                                || l_name.contains("title")
+                                || l_name.contains("menu"))
+                        {
+                            has_128_priority_png = true;
+                        }
+                    }
+                }
+            }
+            if has_128_priority_png && max_png_w <= 128 && scores[0] == best_score {
+                return Some(STANDARD_RESOLUTIONS[0]); // (128, 128)
+            }
+        }
+
+        // Pattern C: Dominant `if_icmp*` / `sipush` dimension checks (e.g. `if (w == 176)` + `if (h == 208)`)
+        let mut cmp_128 = 0u32;
+        let mut all_128 = 0u32;
+        let mut cmp_160 = 0u32;
+        let mut all_160 = 0u32;
+        let mut cmp_176 = 0u32;
+        let mut all_176 = 0u32;
+        let mut cmp_208 = 0u32;
+        let mut all_208 = 0u32;
+        let mut cmp_240 = 0u32;
+        let mut all_240 = 0u32;
+        let mut all_320 = 0u32;
+        for (name, bytes) in &jar.entries {
+            if !name.ends_with(".class") || bytes.len() < 4 {
+                continue;
+            }
+            for i in 0..=bytes.len() - 3 {
+                if bytes[i] == 0x11 {
+                    let v = u16::from_be_bytes([bytes[i + 1], bytes[i + 2]]) as u32;
+                    let is_cmp = i + 3 < bytes.len() && (0x9F..=0xA4).contains(&bytes[i + 3]);
+                    match v {
+                        128 => {
+                            all_128 += 1;
+                            if is_cmp {
+                                cmp_128 += 1;
+                            }
+                        }
+                        160 => {
+                            all_160 += 1;
+                            if is_cmp {
+                                cmp_160 += 1;
+                            }
+                        }
+                        176 => {
+                            all_176 += 1;
+                            if is_cmp {
+                                cmp_176 += 1;
+                            }
+                        }
+                        208 => {
+                            all_208 += 1;
+                            if is_cmp {
+                                cmp_208 += 1;
+                            }
+                        }
+                        240 => {
+                            all_240 += 1;
+                            if is_cmp {
+                                cmp_240 += 1;
+                            }
+                        }
+                        320 => {
+                            all_320 += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Clear 176x208 layout dominance over 240x320
+        if ((cmp_176 >= 3 && all_208 >= 2) || (all_176 >= 2 && all_208 >= 1))
+            && all_240 == 0
+            && all_320 == 0
+        {
+            return Some((176, 208));
+        }
+        if cmp_176 >= 10 && cmp_208 >= 2 && cmp_176 >= cmp_240.saturating_mul(4) && all_320 <= 2 {
+            return Some((176, 208));
+        }
+        if all_176 >= 4 && all_208 >= 10 && all_320 == 0 {
+            return Some((176, 208));
+        }
+        if cmp_128 >= 2 && all_128 >= 10 && all_240 == 0 && all_320 == 0 && all_208 == 0 {
+            return Some(if cmp_160 >= 1 || all_160 >= 2 {
+                (128, 160)
+            } else {
+                (128, 128)
+            });
         }
 
         None
@@ -364,6 +642,19 @@ impl ResolutionDetector {
             }
         }
         None
+    }
+
+    /// Extract width and height from Karma Studios `.mbp` bitmap header (LE u16 width, height).
+    fn extract_mbp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+        if data.len() < 8 {
+            return None;
+        }
+        let w = u16::from_le_bytes([data[0], data[1]]) as u32;
+        let h = u16::from_le_bytes([data[2], data[3]]) as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some((w, h))
     }
 
     /// Extract width and height from PNG IHDR chunk without fully decoding image.
@@ -484,6 +775,11 @@ mod tests {
             ("Castlevania_160.jar", 128, 160),
             ("PrinceOfPersia_220.jar", 176, 220),
             ("Racing_320.jar", 240, 320),
+            ("MiniOWars-E6-00-640.jar", 640, 480),
+            ("TempleRush-SGH-i900-400.jar", 240, 400),
+            ("MonsterLand-IT-128x96.jar", 128, 96),
+            ("snakesio2-352.jar", 352, 416),
+            ("QBlox_s40v2.jar", 128, 160),
         ];
 
         for (filename, exp_w, exp_h) in test_cases {
@@ -503,6 +799,43 @@ mod tests {
         let res = ResolutionDetector::detect(None, None, Some("UnknownGame.jar"), None);
         assert_eq!(res.width, 240);
         assert_eq!(res.height, 320);
+        assert_eq!(res.source, ResolutionSource::FallbackDefault);
+    }
+
+    #[test]
+    fn test_bytecode_inspection_detects_hardcoded_s60_resolution() {
+        let mut entries = std::collections::HashMap::new();
+        // fillRect(0, 0, 176, 208) => 03 03 11 00 B0 11 00 D0 B6
+        entries.insert(
+            "a.class".to_string(),
+            vec![0x00, 0x03, 0x03, 0x11, 0x00, 0xB0, 0x11, 0x00, 0xD0, 0xB6, 0x00],
+        );
+        let jar = JarArchive {
+            entries,
+            manifest: None,
+        };
+        let res = ResolutionDetector::detect(None, None, Some("PangCapcom.jar"), Some(&jar));
+        assert_eq!((res.width, res.height), (176, 208));
+        assert_eq!(res.source, ResolutionSource::BytecodeInspection);
+    }
+
+    #[test]
+    fn test_bytecode_inspection_ignores_ambiguous_multires() {
+        let mut entries = std::collections::HashMap::new();
+        // Both 176x208 and 240x320 appear once each -> ambiguous multi-res -> fallback 240x320
+        entries.insert(
+            "Multi.class".to_string(),
+            vec![
+                0x03, 0x03, 0x11, 0x00, 0xB0, 0x11, 0x00, 0xD0, 0xB6,
+                0x03, 0x03, 0x11, 0x00, 0xF0, 0x11, 0x01, 0x40, 0xB6,
+            ],
+        );
+        let jar = JarArchive {
+            entries,
+            manifest: None,
+        };
+        let res = ResolutionDetector::detect(None, None, Some("MultiRes.jar"), Some(&jar));
+        assert_eq!((res.width, res.height), (240, 320));
         assert_eq!(res.source, ResolutionSource::FallbackDefault);
     }
 }

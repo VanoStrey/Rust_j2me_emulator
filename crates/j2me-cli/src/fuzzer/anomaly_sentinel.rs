@@ -309,7 +309,13 @@ impl AnomalySentinel {
                         }
                 )
             });
-            let all_waiting_forever = !has_blocked && all_stuck && emu.context.timers.active_tasks_count() == 0;
+            let awaiting_user_input = !has_blocked
+                && emu.context.current_displayable.is_some()
+                && (emu.context.paint_calls_count > 0 || self.max_non_black_pixels > 0);
+            let all_waiting_forever = !has_blocked
+                && all_stuck
+                && emu.context.timers.active_tasks_count() == 0
+                && !awaiting_user_input;
             if (has_blocked || all_waiting_forever) && all_stuck && emu.context.ui_queue.is_empty() {
                 self.consecutive_deadlock_ticks += 1;
                 if self.consecutive_deadlock_ticks >= 180 {
@@ -506,7 +512,12 @@ impl AnomalySentinel {
             if self.heap_history.len() > 6 {
                 self.heap_history.remove(0);
                 let strictly_growing = self.heap_history.windows(2).all(|w| w[1] > w[0]);
-                let total_growth = self.heap_history.last().unwrap() - self.heap_history.first().unwrap();
+                let total_growth = self
+                    .heap_history
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(self.heap_history.first().copied().unwrap_or(0));
                 if strictly_growing && total_growth > 600 {
                     let freed = emu.force_gc();
                     if freed == 0 {

@@ -406,7 +406,10 @@ impl Image {
         let mut height = 0i32;
         let mut bit_depth = 8u8;
         let mut color_type = 6u8;
+        let mut interlace_method = 0u8;
         let mut palette: Vec<(u8, u8, u8, u8)> = Vec::new();
+        let mut trns_rgb: Option<(u16, u16, u16)> = None;
+        let mut trns_gray: Option<u16> = None;
         let mut idat_data = Vec::new();
 
         while pos + 8 <= bytes.len() {
@@ -441,6 +444,7 @@ impl Image {
                     ]) as i32;
                     bit_depth = chunk_data[8];
                     color_type = chunk_data[9];
+                    interlace_method = chunk_data[12];
                 }
                 b"PLTE" => {
                     let count = chunk_data.len() / 3;
@@ -452,14 +456,29 @@ impl Image {
                         palette.push((r, g, b, 255));
                     }
                 }
-                b"tRNS" if color_type == 3 => {
-                    // Palette transparency
-                    for (i, &alpha) in chunk_data.iter().enumerate() {
-                        if i < palette.len() {
-                            palette[i].3 = alpha;
+                b"tRNS" => match color_type {
+                    3 => {
+                        // Palette transparency
+                        for (i, &alpha) in chunk_data.iter().enumerate() {
+                            if i < palette.len() {
+                                palette[i].3 = alpha;
+                            }
                         }
                     }
-                }
+                    2 if chunk_data.len() >= 6 => {
+                        // Truecolor single transparent RGB sample
+                        trns_rgb = Some((
+                            u16::from_be_bytes([chunk_data[0], chunk_data[1]]),
+                            u16::from_be_bytes([chunk_data[2], chunk_data[3]]),
+                            u16::from_be_bytes([chunk_data[4], chunk_data[5]]),
+                        ));
+                    }
+                    0 if chunk_data.len() >= 2 => {
+                        // Grayscale single transparent sample
+                        trns_gray = Some(u16::from_be_bytes([chunk_data[0], chunk_data[1]]));
+                    }
+                    _ => {}
+                },
                 b"IDAT" => {
                     idat_data.extend_from_slice(chunk_data);
                 }
@@ -487,8 +506,8 @@ impl Image {
             }
         };
 
-        // Determine bytes per pixel in raw scanlines
-        let bpp = match color_type {
+        // Determine channels and PNG filter byte-step (per PNG spec: ceil(channels * bit_depth / 8))
+        let channels: usize = match color_type {
             0 => 1, // Grayscale
             2 => 3, // RGB
             3 => 1, // Indexed
@@ -496,173 +515,265 @@ impl Image {
             6 => 4, // RGBA
             _ => 1,
         };
+        let bpp = (channels * bit_depth as usize).div_ceil(8).max(1);
 
-        let stride = (width as usize * bpp * bit_depth as usize).div_ceil(8);
-        let mut pixels = vec![0u32; (width * height) as usize];
-        let mut prev_row = vec![0u8; stride];
-        let mut cur_row = vec![0u8; stride];
+        let width_u = width as usize;
+        let height_u = height as usize;
+        let mut pixels = vec![0u32; width_u * height_u];
         let mut dec_pos = 0;
 
-        for y in 0..height as usize {
-            if dec_pos >= decompressed.len() {
-                break;
-            }
-            let filter_type = decompressed[dec_pos];
-            dec_pos += 1;
+        const NON_INTERLACED: [(usize, usize, usize, usize); 1] = [(0, 0, 1, 1)];
+        const ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let passes: &[(usize, usize, usize, usize)] = if interlace_method == 1 {
+            &ADAM7_PASSES
+        } else {
+            &NON_INTERLACED
+        };
 
-            if dec_pos + stride > decompressed.len() {
-                break;
+        for &(x0, y0, xs, ys) in passes {
+            let pass_w = width_u.saturating_sub(x0).div_ceil(xs);
+            let pass_h = height_u.saturating_sub(y0).div_ceil(ys);
+            if pass_w == 0 || pass_h == 0 {
+                continue;
             }
-            let row_bytes = &decompressed[dec_pos..dec_pos + stride];
-            dec_pos += stride;
+            let stride = (pass_w * channels * bit_depth as usize).div_ceil(8);
+            let mut prev_row = vec![0u8; stride];
+            let mut cur_row = vec![0u8; stride];
 
-            // Unfilter row
-            match filter_type {
-                0 => cur_row.copy_from_slice(row_bytes),
-                1 => {
-                    // Sub
-                    for i in 0..stride {
-                        let a = if i >= bpp { cur_row[i - bpp] } else { 0 };
-                        cur_row[i] = row_bytes[i].wrapping_add(a);
-                    }
+            for py in 0..pass_h {
+                if dec_pos >= decompressed.len() {
+                    break;
                 }
-                2 => {
-                    // Up
-                    for i in 0..stride {
-                        cur_row[i] = row_bytes[i].wrapping_add(prev_row[i]);
-                    }
-                }
-                3 => {
-                    // Average
-                    for i in 0..stride {
-                        let a = if i >= bpp { cur_row[i - bpp] as u16 } else { 0 };
-                        let b = prev_row[i] as u16;
-                        cur_row[i] = row_bytes[i].wrapping_add(((a + b) / 2) as u8);
-                    }
-                }
-                4 => {
-                    // Paeth
-                    for i in 0..stride {
-                        let a = if i >= bpp { cur_row[i - bpp] as i32 } else { 0 };
-                        let b = prev_row[i] as i32;
-                        let c = if i >= bpp {
-                            prev_row[i - bpp] as i32
-                        } else {
-                            0
-                        };
-                        let p = a + b - c;
-                        let pa = (p - a).abs();
-                        let pb = (p - b).abs();
-                        let pc = (p - c).abs();
-                        let pr = if pa <= pb && pa <= pc {
-                            a
-                        } else if pb <= pc {
-                            b
-                        } else {
-                            c
-                        };
-                        cur_row[i] = row_bytes[i].wrapping_add(pr as u8);
-                    }
-                }
-                _ => cur_row.copy_from_slice(row_bytes),
-            }
+                let filter_type = decompressed[dec_pos];
+                dec_pos += 1;
 
-            // Convert uncompressed scanline to RGBA pixels
-            for x in 0..width as usize {
-                let px_idx = y * width as usize + x;
-                let color = match color_type {
-                    3 => {
-                        // Indexed
-                        let idx = match bit_depth {
-                            8 => cur_row.get(x).copied().unwrap_or(0) as usize,
-                            4 => {
-                                let b = cur_row.get(x / 2).copied().unwrap_or(0);
-                                let shift = (1 - (x % 2)) * 4;
-                                ((b >> shift) & 0x0F) as usize
-                            }
-                            2 => {
-                                let b = cur_row.get(x / 4).copied().unwrap_or(0);
-                                let shift = (3 - (x % 4)) * 2;
-                                ((b >> shift) & 0x03) as usize
-                            }
-                            1 => {
-                                let b = cur_row.get(x / 8).copied().unwrap_or(0);
-                                let shift = 7 - (x % 8);
-                                ((b >> shift) & 0x01) as usize
-                            }
-                            _ => cur_row.get(x).copied().unwrap_or(0) as usize,
-                        };
-                        if let Some(&(r, g, b, a)) = palette.get(idx) {
-                            make_rgba(r, g, b, a)
-                        } else {
-                            0
-                        }
-                    }
-                    6 => {
-                        // RGBA
-                        let off = x * 4;
-                        if off + 3 < cur_row.len() {
-                            make_rgba(
-                                cur_row[off],
-                                cur_row[off + 1],
-                                cur_row[off + 2],
-                                cur_row[off + 3],
-                            )
-                        } else {
-                            0
+                if dec_pos + stride > decompressed.len() {
+                    break;
+                }
+                let row_bytes = &decompressed[dec_pos..dec_pos + stride];
+                dec_pos += stride;
+
+                // Unfilter row
+                match filter_type {
+                    0 => cur_row.copy_from_slice(row_bytes),
+                    1 => {
+                        // Sub
+                        for i in 0..stride {
+                            let a = if i >= bpp { cur_row[i - bpp] } else { 0 };
+                            cur_row[i] = row_bytes[i].wrapping_add(a);
                         }
                     }
                     2 => {
-                        // RGB
-                        let off = x * 3;
-                        if off + 2 < cur_row.len() {
-                            make_rgba(cur_row[off], cur_row[off + 1], cur_row[off + 2], 255)
-                        } else {
-                            0
+                        // Up
+                        for i in 0..stride {
+                            cur_row[i] = row_bytes[i].wrapping_add(prev_row[i]);
                         }
                     }
-                    0 => {
-                        // Grayscale
-                        let g = match bit_depth {
-                            8 => cur_row.get(x).copied().unwrap_or(0),
-                            4 => {
-                                let b = cur_row.get(x / 2).copied().unwrap_or(0);
-                                let shift = (1 - (x % 2)) * 4;
-                                (((b >> shift) & 0x0F) * 17) as u8
-                            }
-                            2 => {
-                                let b = cur_row.get(x / 4).copied().unwrap_or(0);
-                                let shift = (3 - (x % 4)) * 2;
-                                (((b >> shift) & 0x03) * 85) as u8
-                            }
-                            1 => {
-                                let b = cur_row.get(x / 8).copied().unwrap_or(0);
-                                let shift = 7 - (x % 8);
-                                (((b >> shift) & 0x01) * 255) as u8
-                            }
-                            _ => cur_row.get(x).copied().unwrap_or(0),
-                        };
-                        make_rgba(g, g, g, 255)
+                    3 => {
+                        // Average
+                        for i in 0..stride {
+                            let a = if i >= bpp { cur_row[i - bpp] as u16 } else { 0 };
+                            let b = prev_row[i] as u16;
+                            cur_row[i] = row_bytes[i].wrapping_add(((a + b) / 2) as u8);
+                        }
                     }
                     4 => {
-                        // Grayscale + Alpha
-                        let off = x * 2;
-                        if off + 1 < cur_row.len() {
-                            let g = cur_row[off];
-                            let a = cur_row[off + 1];
-                            make_rgba(g, g, g, a)
-                        } else {
-                            0
+                        // Paeth
+                        for i in 0..stride {
+                            let a = if i >= bpp { cur_row[i - bpp] as i32 } else { 0 };
+                            let b = prev_row[i] as i32;
+                            let c = if i >= bpp {
+                                prev_row[i - bpp] as i32
+                            } else {
+                                0
+                            };
+                            let p = a + b - c;
+                            let pa = (p - a).abs();
+                            let pb = (p - b).abs();
+                            let pc = (p - c).abs();
+                            let pr = if pa <= pb && pa <= pc {
+                                a
+                            } else if pb <= pc {
+                                b
+                            } else {
+                                c
+                            };
+                            cur_row[i] = row_bytes[i].wrapping_add(pr as u8);
                         }
                     }
-                    _ => 0,
-                };
-                if px_idx < pixels.len() {
-                    pixels[px_idx] = color;
+                    _ => cur_row.copy_from_slice(row_bytes),
                 }
-            }
 
-            prev_row.copy_from_slice(&cur_row);
+                let dst_y = y0 + py * ys;
+                // Convert uncompressed scanline to RGBA pixels
+                for px in 0..pass_w {
+                    let dst_x = x0 + px * xs;
+                    let px_idx = dst_y * width_u + dst_x;
+                    let color = match color_type {
+                        3 => {
+                            // Indexed
+                            let idx = match bit_depth {
+                                8 => cur_row.get(px).copied().unwrap_or(0) as usize,
+                                4 => {
+                                    let b = cur_row.get(px / 2).copied().unwrap_or(0);
+                                    let shift = (1 - (px % 2)) * 4;
+                                    ((b >> shift) & 0x0F) as usize
+                                }
+                                2 => {
+                                    let b = cur_row.get(px / 4).copied().unwrap_or(0);
+                                    let shift = (3 - (px % 4)) * 2;
+                                    ((b >> shift) & 0x03) as usize
+                                }
+                                1 => {
+                                    let b = cur_row.get(px / 8).copied().unwrap_or(0);
+                                    let shift = 7 - (px % 8);
+                                    ((b >> shift) & 0x01) as usize
+                                }
+                                _ => cur_row.get(px).copied().unwrap_or(0) as usize,
+                            };
+                            if let Some(&(r, g, b, a)) = palette.get(idx) {
+                                make_rgba(r, g, b, a)
+                            } else {
+                                0
+                            }
+                        }
+                        6 => {
+                            // RGBA (8-bit or 16-bit)
+                            if bit_depth == 16 {
+                                let off = px * 8;
+                                if off + 7 < cur_row.len() {
+                                    make_rgba(
+                                        cur_row[off],
+                                        cur_row[off + 2],
+                                        cur_row[off + 4],
+                                        cur_row[off + 6],
+                                    )
+                                } else {
+                                    0
+                                }
+                            } else {
+                                let off = px * 4;
+                                if off + 3 < cur_row.len() {
+                                    make_rgba(
+                                        cur_row[off],
+                                        cur_row[off + 1],
+                                        cur_row[off + 2],
+                                        cur_row[off + 3],
+                                    )
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                        2 => {
+                            // RGB (8-bit or 16-bit) + optional tRNS transparency
+                            if bit_depth == 16 {
+                                let off = px * 6;
+                                if off + 5 < cur_row.len() {
+                                    let r16 = u16::from_be_bytes([cur_row[off], cur_row[off + 1]]);
+                                    let g16 = u16::from_be_bytes([cur_row[off + 2], cur_row[off + 3]]);
+                                    let b16 = u16::from_be_bytes([cur_row[off + 4], cur_row[off + 5]]);
+                                    let a = if trns_rgb == Some((r16, g16, b16)) { 0 } else { 255 };
+                                    make_rgba(cur_row[off], cur_row[off + 2], cur_row[off + 4], a)
+                                } else {
+                                    0
+                                }
+                            } else {
+                                let off = px * 3;
+                                if off + 2 < cur_row.len() {
+                                    let r = cur_row[off];
+                                    let g = cur_row[off + 1];
+                                    let b = cur_row[off + 2];
+                                    let a = if trns_rgb == Some((r as u16, g as u16, b as u16)) {
+                                        0
+                                    } else {
+                                        255
+                                    };
+                                    make_rgba(r, g, b, a)
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                        0 => {
+                            // Grayscale (1/2/4/8/16-bit) + optional tRNS transparency
+                            let (raw_sample, g) = match bit_depth {
+                                16 => {
+                                    let off = px * 2;
+                                    if off + 1 < cur_row.len() {
+                                        let s = u16::from_be_bytes([cur_row[off], cur_row[off + 1]]);
+                                        (s, cur_row[off])
+                                    } else {
+                                        (0, 0)
+                                    }
+                                }
+                                8 => {
+                                    let v = cur_row.get(px).copied().unwrap_or(0);
+                                    (v as u16, v)
+                                }
+                                4 => {
+                                    let b = cur_row.get(px / 2).copied().unwrap_or(0);
+                                    let shift = (1 - (px % 2)) * 4;
+                                    let s = (b >> shift) & 0x0F;
+                                    (s as u16, s * 17)
+                                }
+                                2 => {
+                                    let b = cur_row.get(px / 4).copied().unwrap_or(0);
+                                    let shift = (3 - (px % 4)) * 2;
+                                    let s = (b >> shift) & 0x03;
+                                    (s as u16, s * 85)
+                                }
+                                1 => {
+                                    let b = cur_row.get(px / 8).copied().unwrap_or(0);
+                                    let shift = 7 - (px % 8);
+                                    let s = (b >> shift) & 0x01;
+                                    (s as u16, s * 255)
+                                }
+                                _ => {
+                                    let v = cur_row.get(px).copied().unwrap_or(0);
+                                    (v as u16, v)
+                                }
+                            };
+                            let a = if trns_gray == Some(raw_sample) { 0 } else { 255 };
+                            make_rgba(g, g, g, a)
+                        }
+                        4 => {
+                            // Grayscale + Alpha (8-bit or 16-bit)
+                            if bit_depth == 16 {
+                                let off = px * 4;
+                                if off + 3 < cur_row.len() {
+                                    make_rgba(cur_row[off], cur_row[off], cur_row[off], cur_row[off + 2])
+                                } else {
+                                    0
+                                }
+                            } else {
+                                let off = px * 2;
+                                if off + 1 < cur_row.len() {
+                                    let g = cur_row[off];
+                                    let a = cur_row[off + 1];
+                                    make_rgba(g, g, g, a)
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                        _ => 0,
+                    };
+                    if px_idx < pixels.len() {
+                        pixels[px_idx] = color;
+                    }
+                }
+
+                prev_row.copy_from_slice(&cur_row);
+            }
         }
 
         Ok(Self::new_immutable(width, height, pixels))
@@ -958,5 +1069,116 @@ mod tests {
     fn test_decode_gif_truncated_returns_err_no_panic() {
         assert!(Image::from_bytes(b"GIF89a").is_err());
         assert!(Image::from_bytes(b"GIF87a\x01\x00\x01\x00\x80\x00\x00").is_err());
+    }
+
+    #[test]
+    fn test_decode_png_adam7_interlaced_4x4_rgba() {
+        // Build a valid 4x4 Adam7 interlaced RGBA PNG with distinct pixels per (x,y).
+        let w = 4usize;
+        let h = 4usize;
+        let mut expected = vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                expected[y * w + x] = make_rgba((x * 60) as u8, (y * 60) as u8, 200, 255);
+            }
+        }
+        let passes = [
+            (0usize, 0usize, 8usize, 8usize),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut raw = Vec::new();
+        for &(x0, y0, xs, ys) in &passes {
+            let pw = w.saturating_sub(x0).div_ceil(xs);
+            let ph = h.saturating_sub(y0).div_ceil(ys);
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            for py in 0..ph {
+                raw.push(0u8); // filter None
+                let dst_y = y0 + py * ys;
+                for px in 0..pw {
+                    let dst_x = x0 + px * xs;
+                    let (r, g, b, a) = unpack_rgba(expected[dst_y * w + dst_x]);
+                    raw.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        // IHDR
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 1]); // 8-bit RGBA, interlace=1 (Adam7)
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        // IDAT
+        png.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&compressed);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        // IEND
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        let decoded = Image::from_bytes(&png).expect("Adam7 PNG must decode");
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 4);
+        assert_eq!(decoded.pixels.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn test_decode_png_rgb_trns_and_16bit() {
+        let make_png = |w: u32, h: u32, bd: u8, ct: u8, trns: Option<&[u8]>, raw: &[u8]| {
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[bd, ct, 0, 0, 0]);
+            for (tag, data) in [
+                (b"IHDR", ihdr.as_slice()),
+                (b"tRNS", trns.unwrap_or(&[])),
+                (b"IDAT", compressed.as_slice()),
+                (b"IEND", &[]),
+            ] {
+                if tag == b"tRNS" && trns.is_none() {
+                    continue;
+                }
+                png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                png.extend_from_slice(tag);
+                png.extend_from_slice(data);
+                png.extend_from_slice(&0u32.to_be_bytes());
+            }
+            png
+        };
+
+        // 1. 2x1 8-bit RGB with magenta (255, 0, 255) tRNS color-key
+        let trns_magenta = [0u8, 255, 0, 0, 0, 255];
+        let raw_rgb = [0u8, 255, 0, 255, 10, 20, 30];
+        let png_rgb = make_png(2, 1, 8, 2, Some(&trns_magenta), &raw_rgb);
+        let img = Image::from_bytes(&png_rgb).expect("RGB tRNS PNG must decode");
+        assert_eq!(unpack_rgba(img.pixels[0]).3, 0, "Color-key pixel must be transparent");
+        assert_eq!(unpack_rgba(img.pixels[1]), (10, 20, 30, 255));
+
+        // 2. 2x1 16-bit RGBA PNG
+        let raw_16 = [
+            0u8,
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0x00,
+            0xAA, 0x00, 0xBB, 0x00, 0xCC, 0x00, 0x80, 0x00,
+        ];
+        let png_16 = make_png(2, 1, 16, 6, None, &raw_16);
+        let img16 = Image::from_bytes(&png_16).expect("16-bit RGBA PNG must decode");
+        assert_eq!(unpack_rgba(img16.pixels[0]), (0x12, 0x56, 0x9A, 0xFF));
+        assert_eq!(unpack_rgba(img16.pixels[1]), (0xAA, 0xBB, 0xCC, 0x80));
     }
 }

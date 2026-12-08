@@ -28,4 +28,6 @@ Thumbs.db
 dumps/frame_*.png
 dumps/frame_*.raw
 /reports/
+/artifacts/
+/rms/
 

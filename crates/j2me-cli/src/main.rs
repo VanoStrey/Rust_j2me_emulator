@@ -19,6 +19,7 @@ use std::env;
 use std::fs;
 use std::time::Instant;
 
+mod bench;
 mod fuzzer;
 mod gui_server;
 mod market;
@@ -31,6 +32,172 @@ fn main() {
     if matches!(args.get(1).map(|s| s.as_str()), Some("--mcp" | "mcp")) {
         if let Err(e) = mcp::McpServer::new().run_stdio() {
             eprintln!("[MCP FATAL] {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Internal isolated worker for `j2me-cli bench`
+    if args.len() > 2 && args[1] == "--bench-worker" {
+        let jar_path = std::path::PathBuf::from(&args[2]);
+        let mut ticks: usize = 300;
+        let mut seed: u64 = 42;
+        let mut strict_mode = false;
+        let mut use_menu_driver = true;
+        let mut idx = 3;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--ticks" => {
+                    if idx + 1 < args.len() {
+                        ticks = args[idx + 1].parse().unwrap_or(300);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--seed" => {
+                    if idx + 1 < args.len() {
+                        seed = args[idx + 1].parse().unwrap_or(42);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--strict" => {
+                    strict_mode = true;
+                    idx += 1;
+                }
+                "--driver" => {
+                    if idx + 1 < args.len() {
+                        use_menu_driver = args[idx + 1] != "chaos";
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                _ => idx += 1,
+            }
+        }
+        bench::run_bench_worker(&jar_path, ticks, seed, strict_mode, use_menu_driver);
+        return;
+    }
+
+    // Process-isolated parallel corpus benchmark runner (`j2me-cli bench`)
+    if args.len() > 1 && (args[1] == "bench" || args[1] == "--bench") {
+        let mut opts = bench::BenchOptions {
+            roms_dir: Some(std::path::PathBuf::from(
+                "/Users/foolvan/Desktop/j2me_market/roms/Games",
+            )),
+            manifest_path: None,
+            out_jsonl: std::path::PathBuf::from("artifacts/bench_results.jsonl"),
+            jobs: 8,
+            limit: None,
+            offset: 0,
+            ticks: 300,
+            seed: 42,
+            timeout_ms: 5000,
+            strict_mode: false,
+            resume: false,
+            use_menu_driver: true,
+        };
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--dir" => {
+                    if idx + 1 < args.len() {
+                        opts.roms_dir = Some(std::path::PathBuf::from(&args[idx + 1]));
+                        opts.manifest_path = None;
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--manifest" => {
+                    if idx + 1 < args.len() {
+                        opts.manifest_path = Some(std::path::PathBuf::from(&args[idx + 1]));
+                        opts.roms_dir = None;
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--out" => {
+                    if idx + 1 < args.len() {
+                        opts.out_jsonl = std::path::PathBuf::from(&args[idx + 1]);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--jobs" | "-j" => {
+                    if idx + 1 < args.len() {
+                        opts.jobs = args[idx + 1].parse().unwrap_or(8).max(1);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--limit" | "--count" => {
+                    if idx + 1 < args.len() {
+                        opts.limit = args[idx + 1].parse().ok();
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--offset" => {
+                    if idx + 1 < args.len() {
+                        opts.offset = args[idx + 1].parse().unwrap_or(0);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--ticks" => {
+                    if idx + 1 < args.len() {
+                        opts.ticks = args[idx + 1].parse().unwrap_or(300).max(1);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--seed" => {
+                    if idx + 1 < args.len() {
+                        opts.seed = args[idx + 1].parse().unwrap_or(42);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--timeout-ms" => {
+                    if idx + 1 < args.len() {
+                        opts.timeout_ms = args[idx + 1].parse().unwrap_or(5000).max(500);
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                "--strict" => {
+                    opts.strict_mode = true;
+                    idx += 1;
+                }
+                "--resume" => {
+                    opts.resume = true;
+                    idx += 1;
+                }
+                "--driver" => {
+                    if idx + 1 < args.len() {
+                        opts.use_menu_driver = args[idx + 1] != "chaos";
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                _ => idx += 1,
+            }
+        }
+        if let Err(e) = bench::run_bench(&opts) {
+            eprintln!("[BENCH ERROR] {}", e);
             std::process::exit(1);
         }
         return;

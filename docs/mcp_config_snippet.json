@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "j2me-emulator": {
-      "command": "/Users/foolvan/Desktop/Rust_j2me_emulator/target/release/j2me-cli",
+      "command": "${workspaceFolder}/target/release/j2me-cli",
       "args": ["--mcp"],
       "env": {
         "RUST_BACKTRACE": "1"

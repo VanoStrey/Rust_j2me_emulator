@@ -4,7 +4,9 @@ pub mod anomaly_sentinel;
 pub mod api_scanner;
 pub mod batch;
 pub mod chaos_agent;
+pub mod clustering;
 pub mod explorer;
+pub mod menu_driver;
 pub mod replay_recorder;
 pub mod triage;
 

@@ -260,6 +260,13 @@ impl UiEventQueue {
         }
     }
 
+    /// Returns true if a paint event is currently pending for `displayable_id`.
+    pub fn has_pending_paint(&self, displayable_id: ObjectId) -> bool {
+        self.events
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::Paint(id) if *id == displayable_id))
+    }
+
     /// Cancels any pending paint events for the given displayable (e.g. when serviced synchronously).
     pub fn cancel_repaints_for(&mut self, displayable_id: ObjectId) {
         let before = self.events.len();

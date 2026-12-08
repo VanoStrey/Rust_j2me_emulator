@@ -1,4 +1,5 @@
 pub mod context;
+mod dispatch;
 pub mod native_bridge;
 pub mod whitebox;
 

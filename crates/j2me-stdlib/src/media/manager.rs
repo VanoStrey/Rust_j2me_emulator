@@ -354,6 +354,16 @@ impl Player {
         }
     }
 
+    /// Transitions `STARTED` or `PREFETCHED` back to `REALIZED` per JSR-135 `Player.deallocate()`.
+    pub fn deallocate(&mut self) {
+        if self.state == STATE_STARTED {
+            self.stop();
+        }
+        if self.state == STATE_PREFETCHED {
+            self.state = STATE_REALIZED;
+        }
+    }
+
     pub fn close(&mut self) {
         self.stop();
         self.state = STATE_CLOSED;

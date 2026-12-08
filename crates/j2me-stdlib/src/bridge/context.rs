@@ -51,13 +51,14 @@ pub struct VmContext {
     pub renderer_3d: crate::m3d::SoftwareRenderer3D,
     pub m3g_bound_target: Option<GraphicsTarget>,
     pub m3g_transforms: HashMap<ObjectId, crate::m3d::Mat4>,
+    pub m3g_camera_projections: HashMap<ObjectId, crate::m3d::Mat4>,
     pub message_digests: HashMap<ObjectId, MessageDigestState>,
     pub layer_managers: HashMap<ObjectId, LayerManagerState>,
     pub rms: RmsManager,
     pub virtual_fs: HashMap<String, VirtualFsEntry>,
     pub audio: AudioRingBuffer,
     pub audio_api_invoked: bool,
-    pub players: HashMap<ObjectId, Player>,
+    pub players: std::collections::BTreeMap<ObjectId, Player>,
     pub current_displayable: Option<ObjectId>,
     pub is_app_paused: bool,
     pub is_destroyed: bool,
@@ -71,19 +72,26 @@ pub struct VmContext {
     pub fb_publishes_count: u64,
     pub last_framebuffer_hash: u64,
     pub framebuffer_changes_count: u64,
+    pub viewport_autofit_pending: bool,
+    pub viewport_autofit_max_x: u32,
+    pub viewport_autofit_max_y: u32,
+    pub viewport_autofit_frames: u32,
     pub input_delivered_count: u64,
     pub input_affected_game_state: bool,
     pub rms_accessed_ok: bool,
     pub rms_round_trip_verified: bool,
     pub rms_writes_count: u64,
     pub rms_reads_count: u64,
+    pub rms_errors_count: u64,
     pub last_input_event: Option<String>,
     pub last_native_call: Option<String>,
     pub strict_mode: bool,
     pub repaints_this_tick: u32,
     pub max_repaints_per_tick: u32,
     pub tick_budget_exhausted: bool,
+    pub time_polls_this_tick: u32,
     pub target_fps: u32,
+    pub platform_name: String,
     pub ui_queue: crate::ui::UiEventQueue,
     pub call_serially_executed_this_tick: std::collections::HashSet<ObjectId>,
     pub deferred_call_serially: Vec<ObjectId>,
@@ -95,6 +103,8 @@ pub struct VmContext {
     pub jar_filename: Option<String>,
     pub rng_seed: u64,
     pub displayable_commands: HashMap<ObjectId, DisplayableCommands>,
+    pub command_menu_open: bool,
+    pub command_menu_index: usize,
     pub native_calls_count: u64,
     pub exceptions_count: u64,
     pub exception_telemetry: ExceptionTelemetry,
@@ -257,6 +267,12 @@ pub struct RuntimeObservabilityReport {
     pub active_displayable_class: Option<String>,
     #[serde(default)]
     pub guest_call_stack: Vec<String>,
+    #[serde(default)]
+    pub unhandled_native_calls: u64,
+    #[serde(default)]
+    pub unhandled_natives: Vec<String>,
+    #[serde(default)]
+    pub rms_errors_count: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -409,6 +425,7 @@ impl VmContext {
             renderer_3d: crate::m3d::SoftwareRenderer3D::new(width as i32, height as i32),
             m3g_bound_target: None,
             m3g_transforms: HashMap::new(),
+            m3g_camera_projections: HashMap::new(),
             message_digests: HashMap::new(),
             layer_managers: HashMap::new(),
             rms: RmsManager::new(),
@@ -419,7 +436,7 @@ impl VmContext {
             },
             audio: AudioRingBuffer::new(sample_rate),
             audio_api_invoked: false,
-            players: HashMap::new(),
+            players: std::collections::BTreeMap::new(),
             current_displayable: None,
             is_app_paused: false,
             is_destroyed: false,
@@ -433,19 +450,28 @@ impl VmContext {
             fb_publishes_count: 0,
             last_framebuffer_hash: 0,
             framebuffer_changes_count: 0,
+            viewport_autofit_pending: false,
+            viewport_autofit_max_x: 0,
+            viewport_autofit_max_y: 0,
+            viewport_autofit_frames: 0,
             input_delivered_count: 0,
             input_affected_game_state: false,
             rms_accessed_ok: false,
             rms_round_trip_verified: false,
             rms_writes_count: 0,
             rms_reads_count: 0,
+            rms_errors_count: 0,
             last_input_event: None,
             last_native_call: None,
             strict_mode: true,
             repaints_this_tick: 0,
             max_repaints_per_tick: 1,
             tick_budget_exhausted: false,
+            time_polls_this_tick: 0,
             target_fps: 30,
+            platform_name: crate::emulator::DeviceProfile::default()
+                .platform_name()
+                .to_string(),
             ui_queue: crate::ui::UiEventQueue::new(),
             call_serially_executed_this_tick: std::collections::HashSet::new(),
             deferred_call_serially: Vec::new(),
@@ -457,6 +483,8 @@ impl VmContext {
             jar_filename: None,
             rng_seed: 0x123456789ABCDEF0,
             displayable_commands: HashMap::new(),
+            command_menu_open: false,
+            command_menu_index: 0,
             native_calls_count: 0,
             exceptions_count: 0,
             exception_telemetry: ExceptionTelemetry::default(),
@@ -583,6 +611,27 @@ impl VmContext {
         } else {
             (None, None)
         }
+    }
+
+    /// Returns true when a Displayable has more than 2 commands and requires a system "Menu" popup.
+    pub fn has_command_menu(&self, disp_id: ObjectId) -> bool {
+        self.displayable_commands
+            .get(&disp_id)
+            .map(|e| e.commands.len() > 2)
+            .unwrap_or(false)
+    }
+
+    /// Returns the soft2 command when `has_command_menu` is true (only negative commands: BACK/CANCEL/EXIT/STOP).
+    pub fn get_menu_soft2_command(
+        &self,
+        disp_id: ObjectId,
+        heap: &j2me_core::heap::Heap,
+    ) -> Option<ObjectId> {
+        let (_, soft2) = self.get_soft_commands(disp_id, heap);
+        soft2.filter(|&cmd| {
+            let t = heap.get_field(cmd, "commandType").as_int().unwrap_or(1);
+            matches!(t, 2 | 3 | 6 | 7)
+        })
     }
 
     /// Resolves an application property following MIDP specification:

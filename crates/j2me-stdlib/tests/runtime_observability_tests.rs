@@ -95,7 +95,8 @@ fn test_framebuffer_published_vs_changed_distinction() {
     emu.is_running = true;
     emu.context.current_displayable = Some(j2me_core::heap::object::ObjectId(1));
 
-    // Initial state: buffer is standby/white
+    // Settle initial displayable-switch clear on tick 1 before measuring identical-frame publishes
+    emu.tick(16.6);
     let initial_hash = hash_framebuffer(&emu.context.framebuffer);
     emu.context.last_framebuffer_hash = initial_hash;
     emu.context.framebuffer_changes_count = 0;

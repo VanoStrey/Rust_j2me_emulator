@@ -433,14 +433,13 @@ impl ClipVertex {
     }
 }
 
-/// Sutherland-Hodgman near-plane clipper in homogeneous clip space (`w >= NEAR_W`).
+/// Sutherland-Hodgman near-plane clipper in homogeneous clip space (`z >= -w`).
 /// Produces 0, 3, or 4 vertices (0, 1, or 2 triangles) with zero heap allocations.
 fn clip_triangle_near(
     v0: ClipVertex,
     v1: ClipVertex,
     v2: ClipVertex,
 ) -> ([ClipVertex; 4], usize) {
-    const NEAR_W: f32 = 0.001;
     let input = [v0, v1, v2];
     let mut out = [v0; 4];
     let mut count = 0usize;
@@ -448,17 +447,19 @@ fn clip_triangle_near(
     for i in 0..3 {
         let cur = input[i];
         let next = input[(i + 1) % 3];
-        let cur_in = cur.clip[3] >= NEAR_W;
-        let next_in = next.clip[3] >= NEAR_W;
+        let cur_d = cur.clip[2] + cur.clip[3];
+        let next_d = next.clip[2] + next.clip[3];
+        let cur_in = cur_d >= 0.0 && cur.clip[3] > 1e-6;
+        let next_in = next_d >= 0.0 && next.clip[3] > 1e-6;
 
         if cur_in && count < 4 {
             out[count] = cur;
             count += 1;
         }
         if cur_in != next_in && count < 4 {
-            let denom = next.clip[3] - cur.clip[3];
+            let denom = cur_d - next_d;
             if denom.abs() > 1e-8 {
-                let t = ((NEAR_W - cur.clip[3]) / denom).clamp(0.0, 1.0);
+                let t = (cur_d / denom).clamp(0.0, 1.0);
                 out[count] = ClipVertex::lerp(&cur, &next, t);
                 count += 1;
             }
@@ -468,9 +469,16 @@ fn clip_triangle_near(
     (out, count)
 }
 
-/// 4-tap bilinear texture sampler with wrap addressing.
+/// 4-tap bilinear texture sampler with configurable WRAP_CLAMP (240) / WRAP_REPEAT (241)
+/// addressing and alpha-weighted RGB interpolation (prevents transparent texel RGB bleed).
 #[inline]
-fn sample_texture_bilinear(tex: &Image, u: f32, v: f32) -> (u8, u8, u8, u8) {
+fn sample_texture_bilinear(
+    tex: &Image,
+    u: f32,
+    v: f32,
+    wrap_s: i32,
+    wrap_t: i32,
+) -> (u8, u8, u8, u8) {
     let w = tex.width;
     let h = tex.height;
     if w <= 0 || h <= 0 || tex.pixels.is_empty() {
@@ -478,16 +486,44 @@ fn sample_texture_bilinear(tex: &Image, u: f32, v: f32) -> (u8, u8, u8, u8) {
     }
     let wf = w as f32;
     let hf = h as f32;
-    let fx = u.rem_euclid(1.0) * wf - 0.5;
-    let fy = v.rem_euclid(1.0) * hf - 0.5;
+    let clamp_s = wrap_s == 240;
+    let clamp_t = wrap_t == 240;
 
-    let x0 = (fx.floor() as i32).rem_euclid(w);
-    let y0 = (fy.floor() as i32).rem_euclid(h);
-    let x1 = (x0 + 1) % w;
-    let y1 = (y0 + 1) % h;
+    let su = if clamp_s {
+        u.clamp(0.0, 1.0)
+    } else {
+        u.rem_euclid(1.0)
+    };
+    let sv = if clamp_t {
+        v.clamp(0.0, 1.0)
+    } else {
+        v.rem_euclid(1.0)
+    };
 
-    let tx = fx - fx.floor();
-    let ty = fy - fy.floor();
+    let fx = su * wf - 0.5;
+    let fy = sv * hf - 0.5;
+
+    let fx_floor = fx.floor();
+    let fy_floor = fy.floor();
+    let (x0, x1) = if clamp_s {
+        let i0 = (fx_floor as i32).clamp(0, w - 1);
+        let i1 = (i0 + 1).clamp(0, w - 1);
+        (i0, i1)
+    } else {
+        let i0 = (fx_floor as i32).rem_euclid(w);
+        (i0, (i0 + 1) % w)
+    };
+    let (y0, y1) = if clamp_t {
+        let j0 = (fy_floor as i32).clamp(0, h - 1);
+        let j1 = (j0 + 1).clamp(0, h - 1);
+        (j0, j1)
+    } else {
+        let j0 = (fy_floor as i32).rem_euclid(h);
+        (j0, (j0 + 1) % h)
+    };
+
+    let tx = (fx - fx_floor).clamp(0.0, 1.0);
+    let ty = (fy - fy_floor).clamp(0.0, 1.0);
 
     let p00 = tex.pixels.get((y0 * w + x0) as usize).copied().unwrap_or(0xFFFF_FFFF);
     let p10 = tex.pixels.get((y0 * w + x1) as usize).copied().unwrap_or(0xFFFF_FFFF);
@@ -504,16 +540,26 @@ fn sample_texture_bilinear(tex: &Image, u: f32, v: f32) -> (u8, u8, u8, u8) {
     let w01 = (1.0 - tx) * ty;
     let w11 = tx * ty;
 
-    let r = (r00 as f32 * w00 + r10 as f32 * w10 + r01 as f32 * w01 + r11 as f32 * w11)
+    let wa00 = w00 * (a00 as f32);
+    let wa10 = w10 * (a10 as f32);
+    let wa01 = w01 * (a01 as f32);
+    let wa11 = w11 * (a11 as f32);
+    let wa_sum = wa00 + wa10 + wa01 + wa11;
+    let a = wa_sum.round().clamp(0.0, 255.0) as u8;
+    if wa_sum <= 1e-3 {
+        return (0, 0, 0, 0);
+    }
+    let inv_wa = 1.0 / wa_sum;
+    let r = ((r00 as f32 * wa00 + r10 as f32 * wa10 + r01 as f32 * wa01 + r11 as f32 * wa11)
+        * inv_wa)
         .round()
         .clamp(0.0, 255.0) as u8;
-    let g = (g00 as f32 * w00 + g10 as f32 * w10 + g01 as f32 * w01 + g11 as f32 * w11)
+    let g = ((g00 as f32 * wa00 + g10 as f32 * wa10 + g01 as f32 * wa01 + g11 as f32 * wa11)
+        * inv_wa)
         .round()
         .clamp(0.0, 255.0) as u8;
-    let b = (b00 as f32 * w00 + b10 as f32 * w10 + b01 as f32 * w01 + b11 as f32 * w11)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let a = (a00 as f32 * w00 + a10 as f32 * w10 + a01 as f32 * w01 + a11 as f32 * w11)
+    let b = ((b00 as f32 * wa00 + b10 as f32 * wa10 + b01 as f32 * wa01 + b11 as f32 * wa11)
+        * inv_wa)
         .round()
         .clamp(0.0, 255.0) as u8;
     (r, g, b, a)
@@ -535,6 +581,46 @@ impl SoftwareRenderer3D {
         depth_write: bool,
         cull_mode: i32, // 160=CULL_BACK, 161=CULL_FRONT, 162=CULL_NONE
         alpha_blend: bool,
+    ) {
+        self.draw_triangle_ex(
+            framebuffer,
+            v0,
+            v1,
+            v2,
+            mvp,
+            texture,
+            depth_test,
+            depth_write,
+            cull_mode,
+            if alpha_blend { 64 } else { 68 },
+            0.0,
+            241,
+            241,
+            227,
+        );
+    }
+
+    /// Extended M3G triangle rasterizer supporting full CompositingMode blending
+    /// (`64=ALPHA`, `65=ALPHA_ADD`, `66=MODULATE`, `67=MODULATE_X2`, `68=REPLACE`),
+    /// `alpha_threshold` cutout testing, per-axis `WRAP_CLAMP`/`WRAP_REPEAT`,
+    /// and `Texture2D` blending modes (`224=ADD`, `226=DECAL`, `227=MODULATE`, `228=REPLACE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_triangle_ex(
+        &mut self,
+        framebuffer: &mut [u32],
+        v0: &Vertex3D,
+        v1: &Vertex3D,
+        v2: &Vertex3D,
+        mvp: &Mat4,
+        texture: Option<&Image>,
+        depth_test: bool,
+        depth_write: bool,
+        cull_mode: i32,
+        blending: i32,
+        alpha_threshold: f32,
+        wrap_s: i32,
+        wrap_t: i32,
+        tex_blending: i32,
     ) {
         let (r0, g0, b0, a0) = unpack_rgba(v0.color);
         let (r1, g1, b1, a1) = unpack_rgba(v1.color);
@@ -570,7 +656,11 @@ impl SoftwareRenderer3D {
             depth_test,
             depth_write,
             cull_mode,
-            alpha_blend,
+            blending,
+            alpha_threshold,
+            wrap_s,
+            wrap_t,
+            tex_blending,
         );
         if count == 4 {
             self.rasterize_clipped_triangle(
@@ -582,7 +672,11 @@ impl SoftwareRenderer3D {
                 depth_test,
                 depth_write,
                 cull_mode,
-                alpha_blend,
+                blending,
+                alpha_threshold,
+                wrap_s,
+                wrap_t,
+                tex_blending,
             );
         }
     }
@@ -598,7 +692,11 @@ impl SoftwareRenderer3D {
         depth_test: bool,
         depth_write: bool,
         cull_mode: i32,
-        alpha_blend: bool,
+        blending: i32,
+        alpha_threshold: f32,
+        wrap_s: i32,
+        wrap_t: i32,
+        tex_blending: i32,
     ) {
         let c0 = v0.clip;
         let c1 = v1.clip;
@@ -691,7 +789,7 @@ impl SoftwareRenderer3D {
                 }
 
                 let z = w0 * sz0 + w1 * sz1 + w2 * sz2;
-                if !(0.0..=1.0).contains(&z) {
+                if depth_test && !(0.0..=1.0).contains(&z) {
                     continue;
                 }
 
@@ -730,15 +828,50 @@ impl SoftwareRenderer3D {
                             + w1 * v1.uv[1] * inv_w1
                             + w2 * v2.uv[1] * inv_w2)
                             * persp_w;
-                        let (tr, tg, tb, ta) = sample_texture_bilinear(tex, u, v);
-                        vr = ((vr as u32 * tr as u32 + 128) / 255) as u8;
-                        vg = ((vg as u32 * tg as u32 + 128) / 255) as u8;
-                        vb = ((vb as u32 * tb as u32 + 128) / 255) as u8;
-                        va = ((va as u32 * ta as u32 + 128) / 255) as u8;
+                        let (tr, tg, tb, ta) =
+                            sample_texture_bilinear(tex, u, v, wrap_s, wrap_t);
+                        match tex_blending {
+                            228 => {
+                                // FUNC_REPLACE: C = Ct, A = At
+                                vr = tr;
+                                vg = tg;
+                                vb = tb;
+                                va = ta;
+                            }
+                            226 => {
+                                // FUNC_DECAL: C = Cf * (1 - At) + Ct * At, A = Af
+                                let a = ta as u32;
+                                let ia = 255 - a;
+                                vr = ((vr as u32 * ia + tr as u32 * a + 128) / 255) as u8;
+                                vg = ((vg as u32 * ia + tg as u32 * a + 128) / 255) as u8;
+                                vb = ((vb as u32 * ia + tb as u32 * a + 128) / 255) as u8;
+                            }
+                            224 => {
+                                // FUNC_ADD: C = min(Cf + Ct, 1), A = Af * At
+                                vr = vr.saturating_add(tr);
+                                vg = vg.saturating_add(tg);
+                                vb = vb.saturating_add(tb);
+                                va = ((va as u32 * ta as u32 + 128) / 255) as u8;
+                            }
+                            _ => {
+                                // FUNC_MODULATE (227) & FUNC_BLEND (225)
+                                vr = ((vr as u32 * tr as u32 + 128) / 255) as u8;
+                                vg = ((vg as u32 * tg as u32 + 128) / 255) as u8;
+                                vb = ((vb as u32 * tb as u32 + 128) / 255) as u8;
+                                va = ((va as u32 * ta as u32 + 128) / 255) as u8;
+                            }
+                        }
                     }
                 }
 
-                if va == 0 {
+                let thresh_u8 = if alpha_threshold > 0.0 {
+                    (alpha_threshold.clamp(0.0, 1.0) * 255.0).round() as u8
+                } else if blending == 68 {
+                    128
+                } else {
+                    0
+                };
+                if va == 0 || (thresh_u8 > 0 && va < thresh_u8) {
                     continue;
                 }
 
@@ -762,17 +895,268 @@ impl SoftwareRenderer3D {
                     self.depth_buffer[idx] = z;
                 }
 
-                if alpha_blend && va < 255 {
-                    let bg = framebuffer[idx];
-                    let (br, bg_g, bb, ba) = unpack_rgba(bg);
-                    let a = va as u32;
-                    let ia = 255 - a;
-                    let r = ((vr as u32 * a + br as u32 * ia + 128) / 255) as u8;
-                    let g = ((vg as u32 * a + bg_g as u32 * ia + 128) / 255) as u8;
-                    let b = ((vb as u32 * a + bb as u32 * ia + 128) / 255) as u8;
-                    framebuffer[idx] = make_rgba(r, g, b, va.max(ba));
+                match blending {
+                    64 if va < 255 => {
+                        // ALPHA
+                        let bg = framebuffer[idx];
+                        let (br, bg_g, bb, ba) = unpack_rgba(bg);
+                        let a = va as u32;
+                        let ia = 255 - a;
+                        let r = ((vr as u32 * a + br as u32 * ia + 128) / 255) as u8;
+                        let g = ((vg as u32 * a + bg_g as u32 * ia + 128) / 255) as u8;
+                        let b = ((vb as u32 * a + bb as u32 * ia + 128) / 255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, va.max(ba));
+                    }
+                    65 => {
+                        // ALPHA_ADD: dst + src * a
+                        let bg = framebuffer[idx];
+                        let (br, bg_g, bb, ba) = unpack_rgba(bg);
+                        let a = va as u32;
+                        let r = (br as u32 + (vr as u32 * a + 128) / 255).min(255) as u8;
+                        let g = (bg_g as u32 + (vg as u32 * a + 128) / 255).min(255) as u8;
+                        let b = (bb as u32 + (vb as u32 * a + 128) / 255).min(255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba.max(va));
+                    }
+                    66 => {
+                        // MODULATE: dst * src
+                        let bg = framebuffer[idx];
+                        let (br, bg_g, bb, ba) = unpack_rgba(bg);
+                        let r = ((br as u32 * vr as u32 + 128) / 255) as u8;
+                        let g = ((bg_g as u32 * vg as u32 + 128) / 255) as u8;
+                        let b = ((bb as u32 * vb as u32 + 128) / 255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba);
+                    }
+                    67 => {
+                        // MODULATE_X2: 2 * dst * src
+                        let bg = framebuffer[idx];
+                        let (br, bg_g, bb, ba) = unpack_rgba(bg);
+                        let r = ((br as u32 * vr as u32 * 2 + 128) / 255).min(255) as u8;
+                        let g = ((bg_g as u32 * vg as u32 * 2 + 128) / 255).min(255) as u8;
+                        let b = ((bb as u32 * vb as u32 * 2 + 128) / 255).min(255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba);
+                    }
+                    _ => {
+                        framebuffer[idx] = make_rgba(vr, vg, vb, 255);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blits a JSR-184 `Background` `Image2D` across the active viewport with optional
+    /// crop rectangle and `BORDER (32)` / `REPEAT (33)` tiling modes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_background_image(
+        &self,
+        framebuffer: &mut [u32],
+        img: &Image,
+        crop_x: i32,
+        crop_y: i32,
+        crop_w: i32,
+        crop_h: i32,
+        mode_x: i32,
+        mode_y: i32,
+    ) {
+        if img.width <= 0 || img.height <= 0 || img.pixels.is_empty() {
+            return;
+        }
+        let cw = if crop_w > 0 { crop_w } else { img.width };
+        let ch = if crop_h > 0 { crop_h } else { img.height };
+        let vx0 = self.viewport_x.max(0);
+        let vy0 = self.viewport_y.max(0);
+        let vx1 = (self.viewport_x + self.viewport_w).min(self.width);
+        let vy1 = (self.viewport_y + self.viewport_h).min(self.height);
+        let vw = (vx1 - vx0).max(1) as f32;
+        let vh = (vy1 - vy0).max(1) as f32;
+
+        for py in vy0..vy1 {
+            let fy = ((py - vy0) as f32 + 0.5) / vh;
+            let sy_raw = crop_y + (fy * ch as f32).floor() as i32;
+            let sy = if mode_y == 33 {
+                sy_raw.rem_euclid(img.height)
+            } else if sy_raw < 0 || sy_raw >= img.height {
+                continue;
+            } else {
+                sy_raw
+            };
+            let dst_row = (py * self.width) as usize;
+            let src_row = (sy * img.width) as usize;
+            for px in vx0..vx1 {
+                let fx = ((px - vx0) as f32 + 0.5) / vw;
+                let sx_raw = crop_x + (fx * cw as f32).floor() as i32;
+                let sx = if mode_x == 33 {
+                    sx_raw.rem_euclid(img.width)
+                } else if sx_raw < 0 || sx_raw >= img.width {
+                    continue;
                 } else {
-                    framebuffer[idx] = make_rgba(vr, vg, vb, 255);
+                    sx_raw
+                };
+                if let Some(&src_px) = img.pixels.get(src_row + sx as usize) {
+                    let dst_idx = dst_row + px as usize;
+                    if dst_idx < framebuffer.len() {
+                        let (sr, sg, sb, sa) = unpack_rgba(src_px);
+                        if sa == 255 {
+                            framebuffer[dst_idx] = src_px;
+                        } else if sa > 0 {
+                            let (br, bg, bb, ba) = unpack_rgba(framebuffer[dst_idx]);
+                            let a = sa as u32;
+                            let ia = 255 - a;
+                            let r = ((sr as u32 * a + br as u32 * ia + 128) / 255) as u8;
+                            let g = ((sg as u32 * a + bg as u32 * ia + 128) / 255) as u8;
+                            let b = ((sb as u32 * a + bb as u32 * ia + 128) / 255) as u8;
+                            framebuffer[dst_idx] = make_rgba(r, g, b, sa.max(ba));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders a JSR-184 `Sprite3D` billboard quad (scaled or unscaled) with depth test/write
+    /// and CompositingMode blending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sprite3d(
+        &mut self,
+        framebuffer: &mut [u32],
+        img: &Image,
+        model_mat: &Mat4,
+        scaled: bool,
+        crop_x: i32,
+        crop_y: i32,
+        crop_w: i32,
+        crop_h: i32,
+        depth_test: bool,
+        depth_write: bool,
+        blending: i32,
+        alpha_threshold: f32,
+    ) {
+        if img.width <= 0 || img.height <= 0 || img.pixels.is_empty() {
+            return;
+        }
+        let mv = self.camera_view.mul(model_mat);
+        let center_view = mv.transform_vec4([0.0, 0.0, 0.0, 1.0]);
+        let center_clip = self.camera_proj.transform_vec4(center_view);
+        if center_clip[3] <= 1e-4 || center_clip[2] + center_clip[3] < 0.0 {
+            return;
+        }
+        let inv_w = 1.0 / center_clip[3];
+        let ndc_x = center_clip[0] * inv_w;
+        let ndc_y = center_clip[1] * inv_w;
+        let sz = (center_clip[2] * inv_w) * 0.5 + 0.5;
+        if depth_test && !(0.0..=1.0).contains(&sz) {
+            return;
+        }
+
+        let vw = self.viewport_w as f32;
+        let vh = self.viewport_h as f32;
+        let cx = self.viewport_x as f32 + (ndc_x * 0.5 + 0.5) * vw;
+        let cy = self.viewport_y as f32 + (0.5 - ndc_y * 0.5) * vh;
+
+        let src_w = if crop_w != 0 { crop_w.abs() } else { img.width };
+        let src_h = if crop_h != 0 { crop_h.abs() } else { img.height };
+        let flip_x = crop_w < 0;
+        let flip_y = crop_h < 0;
+
+        let (draw_w, draw_h) = if scaled {
+            // Project unit X/Y vectors from model space to compute billboard screen extent
+            let rx = mv.transform_vec4([0.5, 0.0, 0.0, 1.0]);
+            let ry = mv.transform_vec4([0.0, 0.5, 0.0, 1.0]);
+            let dx = (rx[0] - center_view[0]).hypot(rx[1] - center_view[1]).hypot(rx[2] - center_view[2]);
+            let dy = (ry[0] - center_view[0]).hypot(ry[1] - center_view[1]).hypot(ry[2] - center_view[2]);
+            let px_half = self.camera_proj.transform_vec4([center_view[0] + dx, center_view[1], center_view[2], 1.0]);
+            let py_half = self.camera_proj.transform_vec4([center_view[0], center_view[1] + dy, center_view[2], 1.0]);
+            let w_px = ((px_half[0] / px_half[3].max(1e-4) - ndc_x).abs() * vw).max(1.0);
+            let h_px = ((py_half[1] / py_half[3].max(1e-4) - ndc_y).abs() * vh).max(1.0);
+            (w_px, h_px)
+        } else {
+            (src_w as f32, src_h as f32)
+        };
+
+        let x0 = (cx - draw_w * 0.5).floor() as i32;
+        let y0 = (cy - draw_h * 0.5).floor() as i32;
+        let x1 = (cx + draw_w * 0.5).ceil() as i32;
+        let y1 = (cy + draw_h * 0.5).ceil() as i32;
+
+        let min_x = x0.max(self.viewport_x).max(0);
+        let max_x = (x1 - 1).min(self.viewport_x + self.viewport_w - 1).min(self.width - 1);
+        let min_y = y0.max(self.viewport_y).max(0);
+        let max_y = (y1 - 1).min(self.viewport_y + self.viewport_h - 1).min(self.height - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let thresh_u8 = if alpha_threshold > 0.0 {
+            (alpha_threshold.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else if blending == 68 {
+            128
+        } else {
+            0
+        };
+
+        for py in min_y..=max_y {
+            let mut v = ((py as f32 + 0.5) - (cy - draw_h * 0.5)) / draw_h.max(1.0);
+            if flip_y {
+                v = 1.0 - v;
+            }
+            let sy = (crop_y + (v * src_h as f32).floor() as i32).clamp(0, img.height - 1);
+            let dst_row = (py * self.width) as usize;
+            let src_row = (sy * img.width) as usize;
+            for px in min_x..=max_x {
+                let mut u = ((px as f32 + 0.5) - (cx - draw_w * 0.5)) / draw_w.max(1.0);
+                if flip_x {
+                    u = 1.0 - u;
+                }
+                let sx = (crop_x + (u * src_w as f32).floor() as i32).clamp(0, img.width - 1);
+                let idx = dst_row + px as usize;
+                if idx >= framebuffer.len() || idx >= self.depth_buffer.len() {
+                    continue;
+                }
+                if depth_test && sz >= self.depth_buffer[idx] {
+                    continue;
+                }
+                let src_px = img.pixels.get(src_row + sx as usize).copied().unwrap_or(0);
+                let (vr, vg, vb, va) = unpack_rgba(src_px);
+                if va == 0 || (thresh_u8 > 0 && va < thresh_u8) {
+                    continue;
+                }
+                if depth_write {
+                    self.depth_buffer[idx] = sz;
+                }
+                match blending {
+                    64 if va < 255 => {
+                        let (br, bg, bb, ba) = unpack_rgba(framebuffer[idx]);
+                        let a = va as u32;
+                        let ia = 255 - a;
+                        let r = ((vr as u32 * a + br as u32 * ia + 128) / 255) as u8;
+                        let g = ((vg as u32 * a + bg as u32 * ia + 128) / 255) as u8;
+                        let b = ((vb as u32 * a + bb as u32 * ia + 128) / 255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, va.max(ba));
+                    }
+                    65 => {
+                        let (br, bg, bb, ba) = unpack_rgba(framebuffer[idx]);
+                        let a = va as u32;
+                        let r = (br as u32 + (vr as u32 * a + 128) / 255).min(255) as u8;
+                        let g = (bg as u32 + (vg as u32 * a + 128) / 255).min(255) as u8;
+                        let b = (bb as u32 + (vb as u32 * a + 128) / 255).min(255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba.max(va));
+                    }
+                    66 => {
+                        let (br, bg, bb, ba) = unpack_rgba(framebuffer[idx]);
+                        let r = ((br as u32 * vr as u32 + 128) / 255) as u8;
+                        let g = ((bg as u32 * vg as u32 + 128) / 255) as u8;
+                        let b = ((bb as u32 * vb as u32 + 128) / 255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba);
+                    }
+                    67 => {
+                        let (br, bg, bb, ba) = unpack_rgba(framebuffer[idx]);
+                        let r = ((br as u32 * vr as u32 * 2 + 128) / 255).min(255) as u8;
+                        let g = ((bg as u32 * vg as u32 * 2 + 128) / 255).min(255) as u8;
+                        let b = ((bb as u32 * vb as u32 * 2 + 128) / 255).min(255) as u8;
+                        framebuffer[idx] = make_rgba(r, g, b, ba);
+                    }
+                    _ => {
+                        framebuffer[idx] = make_rgba(vr, vg, vb, 255);
+                    }
                 }
             }
         }

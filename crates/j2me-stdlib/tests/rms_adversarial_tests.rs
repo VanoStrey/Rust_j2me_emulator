@@ -155,3 +155,62 @@ fn test_heroes_lore_actual_save_c_roundtrip() {
     assert_eq!(emu2.context.exception_telemetry.host_panics, 0);
     assert!(emu2.context.exception_telemetry.fatal_guest_exception.is_none());
 }
+
+#[test]
+fn test_record_store_close_twice_throws_not_open_exception() {
+    use j2me_core::heap::value::JavaValue;
+    use j2me_stdlib::bridge::native_bridge::NativeBridge;
+
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    let name_id = emu.heap.alloc_string("CloseLoopTest");
+
+    let rs_val = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "openRecordStore",
+        "(Ljava/lang/String;Z)Ljavax/microedition/rms/RecordStore;",
+        None,
+        &[JavaValue::Object(Some(name_id)), JavaValue::Int(1)],
+        &mut emu.heap,
+        &mut emu.class_loader,
+        &mut emu.scheduler,
+        &mut emu.context,
+        0,
+    )
+    .expect("openRecordStore must succeed");
+    let rs_id = rs_val.unwrap().as_object().unwrap().unwrap();
+
+    // First close succeeds
+    let close1 = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "closeRecordStore",
+        "()V",
+        Some(rs_id),
+        &[],
+        &mut emu.heap,
+        &mut emu.class_loader,
+        &mut emu.scheduler,
+        &mut emu.context,
+        0,
+    );
+    assert!(close1.is_ok(), "First closeRecordStore must succeed");
+
+    // Second close must throw RecordStoreNotOpenException (prevents infinite close loops)
+    let close2 = NativeBridge::dispatch(
+        "javax/microedition/rms/RecordStore",
+        "closeRecordStore",
+        "()V",
+        Some(rs_id),
+        &[],
+        &mut emu.heap,
+        &mut emu.class_loader,
+        &mut emu.scheduler,
+        &mut emu.context,
+        0,
+    );
+    let err = close2.expect_err("Second closeRecordStore must throw RecordStoreNotOpenException");
+    assert!(
+        err.contains("RecordStoreNotOpenException"),
+        "Expected RecordStoreNotOpenException, got: {}",
+        err
+    );
+}

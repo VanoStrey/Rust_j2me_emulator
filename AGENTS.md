@@ -11,24 +11,29 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 
 | User Feature / Area | Markup / UI | Styles / Shaders | Logic / Crate Implementation | Contracts / Types |
 |---|---|---|---|---|
-| **JVM Bytecode Interpreter (CLDC 1.1)** | — | — | `crates/j2me-core/src/vm/interpreter.rs` (`ExecutionObserver`, `NoopObserver`) | `crates/j2me-core/src/vm/instruction.rs`, `frame.rs` (`method_id`, `prev_pc`) |
-| **ClassFile Parser & Modified UTF-8** | — | — | `crates/j2me-core/src/classfile/reader.rs`, `constant_pool.rs`, `attributes.rs` | `crates/j2me-core/src/classfile/types.rs` |
-| **ClassLoader & Hierarchy (`BUILTIN_SUPERS`)** | — | — | `crates/j2me-core/src/vm/class_loader.rs` (`PredecodedMethod::method_id`, `has_known_class`) | `crates/j2me-core/src/classfile/types.rs` |
-| **Cooperative Green Threads & Monitors** | — | — | `crates/j2me-core/src/threads/scheduler.rs`, `green_thread.rs` | `ThreadId`, `ThreadState`, `MonitorState` |
+| **JVM Bytecode Interpreter (CLDC 1.1)** | — | — | `crates/j2me-core/src/vm/interpreter.rs` (`ExecutionObserver`, `NoopObserver`) | `crates/j2me-core/src/vm/instruction.rs`, `crates/j2me-core/src/vm/frame.rs` (`method_id`, `prev_pc`) |
+| **ClassFile Parser & Modified UTF-8** | — | — | `crates/j2me-core/src/classfile/class_file.rs`, `crates/j2me-core/src/classfile/constant_pool.rs`, `crates/j2me-core/src/classfile/attributes.rs` | `ClassFile`, `ConstantPool`, `MethodInfo`, `FieldInfo` |
+| **ClassLoader & Hierarchy (`BUILTIN_SUPERS`)** | — | — | `crates/j2me-core/src/vm/class_loader.rs` (`PredecodedMethod::method_id`, `has_known_class`) | `crates/j2me-core/src/classfile/class_file.rs` |
+| **Cooperative Green Threads & Monitors** | — | — | `crates/j2me-core/src/threads/scheduler.rs`, `crates/j2me-core/src/threads/green_thread.rs` | `ThreadId`, `ThreadState`, `MonitorState` |
 | **Mark-and-Sweep GC & Heap Object Pool** | — | — | `crates/j2me-core/src/gc/mod.rs`, `crates/j2me-core/src/heap/object.rs` | `crates/j2me-core/src/heap/value.rs` (`ObjectId`, `JavaValue`) |
-| **JAR/ZIP & Manifest/JAD Resolution Detector** | — | — | `crates/j2me-core/src/jar/jar_loader.rs`, `manifest.rs`, `resolution_detector.rs` | `JarArchive`, `Manifest`, `ResolutionProfile` |
-| **MIDP 2.0 / Nokia / M3G Native Bridge** | — | — | `crates/j2me-stdlib/src/bridge/native_bridge.rs` | `crates/j2me-stdlib/src/bridge/context.rs` (`VmContext`) |
-| **White-Box Perception & Edge Coverage** | — | — | `crates/j2me-stdlib/src/bridge/whitebox.rs`, `emulator.rs` | `WhiteBoxState`, `WhiteBoxSnapshot`, `UiSnapshot`, `EdgeCoverageBitmap` |
-| **Emulator Lifecycle, Tick & Save-States** | — | — | `crates/j2me-stdlib/src/emulator.rs` | `J2meEmulator`, `EmulatorSaveState` (`J2SS`) |
-| **2D Graphics, Sprites, Fonts & JPEG/PNG** | — | — | `crates/j2me-stdlib/src/midp/lcdui/graphics.rs`, `image.rs`, `font.rs`, `nokia/direct_graphics.rs` | `Graphics`, `Image`, `PixelBuffer`, `DirectGraphics` |
+| **JAR/ZIP & Manifest/JAD Resolution Detector** | — | — | `crates/j2me-core/src/jar/jar_loader.rs`, `crates/j2me-core/src/jar/manifest.rs`, `crates/j2me-core/src/jar/resolution_detector.rs` | `JarArchive`, `Manifest`, `ResolutionProfile` |
+| **MIDP 2.0 / Nokia / M3G Native Bridge** | — | — | `crates/j2me-stdlib/src/bridge/native_bridge.rs` (router & helpers) + `crates/j2me-stdlib/src/bridge/dispatch/` (`cldc_core.rs`, `cldc_lang.rs`, `cldc_util.rs`, `io.rs`, `lcdui.rs`, `lcdui_graphics.rs`, `vendor_media.rs`, `rms_io_extra.rs`, `m3g.rs`, `mascot.rs`) | `crates/j2me-stdlib/src/bridge/context.rs` (`VmContext`) |
+| **White-Box Perception & Edge Coverage** | — | — | `crates/j2me-stdlib/src/bridge/whitebox.rs`, `crates/j2me-stdlib/src/emulator/observability.rs` | `WhiteBoxState`, `WhiteBoxSnapshot`, `UiSnapshot`, `EdgeCoverageBitmap` |
+| **Emulator Lifecycle, GC, UI & Save-States** | — | — | `crates/j2me-stdlib/src/emulator/mod.rs` (tick/lifecycle), `crates/j2me-stdlib/src/emulator/gc.rs`, `crates/j2me-stdlib/src/emulator/savestate.rs`, `crates/j2me-stdlib/src/emulator/ui_render.rs` | `J2meEmulator`, `EmulatorSaveState` (`J2SS`), `DeviceProfile`, `RewindBuffer` |
+| **2D Graphics, Sprites, Fonts & JPEG/PNG** | — | — | `crates/j2me-stdlib/src/midp/lcdui/graphics.rs`, `crates/j2me-stdlib/src/midp/lcdui/image.rs`, `crates/j2me-stdlib/src/midp/lcdui/font.rs`, `crates/j2me-stdlib/src/nokia/direct_graphics.rs` | `Graphics`, `Image`, `PixelBuffer`, `DirectGraphics` |
 | **3D Software Engine (JSR-184 M3G & Mascot v3)** | — | — | `crates/j2me-stdlib/src/m3d/mod.rs` | `SoftwareRenderer3D`, `Mat4`, `Vertex3D`, `MascotUtil3D` |
-| **Audio Engine (MIDI / WAV / MP3 / AMR / Tone)** | `market_ui/wasm/j2me_audio_worklet.js` | — | `crates/j2me-stdlib/src/media/manager.rs`, `midi.rs`, `wav.rs` | `MediaManager`, `AudioRingBuffer`, `MidiSynthesizer`, `WavDecoder` |
+| **Audio Engine (MIDI / WAV / MP3 / AMR / Tone)** | `web/j2me_audio_worklet.js` | — | `crates/j2me-stdlib/src/media/manager.rs`, `crates/j2me-stdlib/src/media/midi.rs`, `crates/j2me-stdlib/src/media/wav.rs` | `MediaManager`, `AudioRingBuffer`, `MidiSynthesizer`, `WavDecoder` |
 | **RecordStore (RMS) Persistence** | — | — | `crates/j2me-stdlib/src/midp/rms/record_store.rs` | `RmsManager`, `RecordStore` |
-| **WASM C-ABI Exports & Memory Safety** | `web/index.html`, `market_ui/wasm/j2me_wasm.js` | — | `crates/j2me-wasm/src/lib.rs` | `WasmState` (`thread_local! RefCell`), `#[no_mangle] extern "C"` |
-| **Portal Integration Bridge (`j2me_market`)** | `/Users/foolvan/Desktop/j2me_market/market_ui/index.html` | — | `/Users/foolvan/Desktop/j2me_market/market_ui/js/emulator/WasmBridge.js`, `wasm/j2me_wasm.js` | `WasmEmulatorProvider`, `window.J2MEWasm` |
-| **CLI Harness, Go-Explore & Fuzzing** | — | — | `crates/j2me-cli/src/main.rs` (`explore`, `fuzz`), `market.rs`, `gui_server.rs`, `fuzzer/{explorer.rs,anomaly_sentinel.rs}` | `ExploreSummary`, `FrontierCell`, `AnomalySentinel`, `RuntimeObservabilityReport` |
-| **Native Stdio MCP Server (`--mcp`)** | `docs/mcp_config_snippet.json` | — | `crates/j2me-cli/src/mcp/{mod.rs,protocol.rs,tools.rs}` | `McpServer`, `McpSession`, 9 MCP tools (`emu_*`) |
-| **Omega Specs & Compliance Matrix** | `docs/00..04_*.md` | — | `scripts/generate_spec_matrix.py`, `scripts/agent_check.sh` | `OMEGA-1..5`, `G-01..G-08`, `STG1..5` |
+| **WASM C-ABI Exports & Memory Safety** | `web/index.html` | — | `crates/j2me-wasm/src/lib.rs` | `WasmState` (`thread_local! RefCell`), `#[no_mangle] extern "C"` |
+| **Portal Integration Bridge (External Repo)** | `$J2ME_MARKET_DIR/market_ui/index.html` | — | `$J2ME_MARKET_DIR/market_ui/js/emulator/WasmBridge.js`, `$J2ME_MARKET_DIR/market_ui/wasm/j2me_wasm.js` | `WasmEmulatorProvider`, `window.J2MEWasm` |
+| **CLI Harness, Go-Explore, Bench & Triage** | — | — | `crates/j2me-cli/src/main.rs` (`bench`, `explore`, `fuzz`), `crates/j2me-cli/src/bench.rs`, `crates/j2me-cli/src/market.rs`, `crates/j2me-cli/src/gui_server.rs`, `crates/j2me-cli/src/fuzzer/explorer.rs`, `crates/j2me-cli/src/fuzzer/anomaly_sentinel.rs`, `crates/j2me-cli/src/fuzzer/clustering.rs`, `crates/j2me-cli/src/fuzzer/menu_driver.rs`, `scripts/autonomous/sync_prod_signals.py`, `scripts/autonomous/emu_triage.py`, `scripts/autonomous/anti_cheat_diff.py`, `scripts/autonomous/build_golden_suite.py`, `scripts/autonomous/emu_verify.py`, `scripts/autonomous/visual_oracle.py`, `scripts/autonomous/fix_cluster_prompt.md`, `scripts/autonomous/autopilot_loop.py` | `BenchRecord`, `RootCauseClassification`, `WhiteBoxMenuDriver`, `ExploreSummary`, `FrontierCell`, `AnomalySentinel`, `RuntimeObservabilityReport` |
+| **Native Stdio MCP Server (`--mcp`)** | `docs/mcp_config_snippet.json` | — | `crates/j2me-cli/src/mcp/mod.rs`, `crates/j2me-cli/src/mcp/protocol.rs`, `crates/j2me-cli/src/mcp/tools.rs` | `McpServer`, `McpSession`, 9 MCP tools (`emu_*`) |
+| **Omega Specs & Compliance Matrix** | `docs/00_OMEGA_VISION_AND_SCOPE.md`, `docs/01_SPEC_COMPLIANCE_MATRIX.md` | — | `scripts/generate_spec_matrix.py`, `scripts/agent_check.sh` | `OMEGA-1..5`, `G-01..G-08`, `STG1..5` |
+
+### Directory Disambiguation (Avoid Searching Historical Noise)
+- **Active Rust integration tests**: `crates/j2me-stdlib/tests/` (including `crates/j2me-stdlib/tests/cluster_blocker_regressions/` split by domain).
+- **Canonical scripts**: `scripts/` root (`agent_check.sh`, `generate_spec_matrix.py`, `verify_golden_100.sh`, `serve_web.mjs`, `differential_testing/`). One-off historical phase scripts are isolated in `scripts/archive/`.
+- **Historical experiment/audit artifacts**: top-level `experiments/`, `tests/`, `testing/`, `decompiled_bounce/` are historical benchmarks, scenarios, and dumps — NOT Cargo test sources. Skip them during code searches.
 
 ---
 
@@ -77,5 +82,6 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 
 Before concluding any work turn, run:
 ```bash
-./scripts/agent_check.sh
+./scripts/agent_check.sh         # Fast gate: docs + AGENTS.md path sync + static guards + clippy + wasm32 + unit/CLI/core integration tests
+./scripts/agent_check.sh --full  # Full workspace regression suite (cargo test --workspace)
 ```

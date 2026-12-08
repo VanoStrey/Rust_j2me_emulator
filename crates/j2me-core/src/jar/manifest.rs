@@ -70,7 +70,7 @@ impl Manifest {
             Some((
                 parts[0].to_string(),
                 parts[1].to_string(),
-                parts[2].to_string(),
+                parts[parts.len() - 1].to_string(),
             ))
         } else if parts.len() == 2 {
             Some((parts[0].to_string(), String::new(), parts[1].to_string()))

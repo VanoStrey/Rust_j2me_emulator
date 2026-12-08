@@ -30,6 +30,10 @@ impl PredecodedMethod {
         self.access_flags & crate::classfile::class_file::ACC_NATIVE != 0
     }
 
+    pub fn is_private(&self) -> bool {
+        self.access_flags & crate::classfile::class_file::ACC_PRIVATE != 0
+    }
+
     pub fn is_synchronized(&self) -> bool {
         self.access_flags & crate::classfile::class_file::ACC_SYNCHRONIZED != 0
     }
@@ -37,6 +41,39 @@ impl PredecodedMethod {
 
 pub type MethodCacheEntry = (String, String, String, Option<Arc<PredecodedMethod>>);
 pub type FieldSlotCacheEntry = (String, String, String, Option<FieldSlot>);
+
+/// Zero-overhead `Hasher` for pre-hashed `u64` keys (e.g. `fast_hash2` / `fast_hash3`),
+/// avoiding double-hashing with cryptographic SipHash on hot VM cache lookups.
+#[derive(Default, Clone, Copy)]
+pub struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ (b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Fibonacci / SplitMix finalizer bit-mix to ensure uniform low bits for HashMap buckets
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^= x >> 33;
+        x
+    }
+}
+
+pub type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
+pub type FieldOwnerCache =
+    std::cell::RefCell<HashMap<u64, (String, String, String, String), IdentityBuildHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassInitState {
@@ -55,11 +92,14 @@ pub struct ClassLoader {
     pub initialized_classes: HashSet<String>,
     pub class_init_states: std::cell::RefCell<HashMap<String, ClassInitState>>,
     pub class_objects: HashMap<String, ObjectId>,
-    pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry>>,
-    pub field_owner_cache: std::cell::RefCell<HashMap<u64, (String, String, String, String)>>,
-    pub field_slot_cache: std::cell::RefCell<HashMap<u64, FieldSlotCacheEntry>>,
+    pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry, IdentityBuildHasher>>,
+    pub field_owner_cache: FieldOwnerCache,
+    pub field_slot_cache: std::cell::RefCell<HashMap<u64, FieldSlotCacheEntry, IdentityBuildHasher>>,
     pub instance_layouts: std::cell::RefCell<HashMap<String, Arc<InstanceLayout>>>,
-    pub instance_of_cache: std::cell::RefCell<HashMap<u64, (String, String, bool)>>,
+    pub instance_of_cache:
+        std::cell::RefCell<HashMap<u64, (String, String, bool), IdentityBuildHasher>>,
+    pub builtin_non_obj_cache: std::cell::RefCell<HashMap<String, bool>>,
+    pub builtin_super_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
     pub method_cache_hits: std::cell::Cell<u64>,
     pub method_cache_misses: std::cell::Cell<u64>,
     pub field_cache_hits: std::cell::Cell<u64>,
@@ -95,7 +135,7 @@ fn fast_hash2(a: &str, b: &str) -> u64 {
 
 #[inline]
 pub fn normalize_class_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.contains('.') {
+    if name.as_bytes().contains(&b'.') {
         std::borrow::Cow::Owned(name.replace('.', "/"))
     } else {
         std::borrow::Cow::Borrowed(name)
@@ -204,6 +244,23 @@ const BUILTIN_SUPERS: &[(&str, &str)] = &[
         "javax/microedition/media/MediaException",
         "java/lang/Exception",
     ),
+    ("javax/wireless/messaging/Message", "java/lang/Object"),
+    (
+        "javax/wireless/messaging/TextMessage",
+        "javax/wireless/messaging/Message",
+    ),
+    (
+        "javax/wireless/messaging/BinaryMessage",
+        "javax/wireless/messaging/Message",
+    ),
+    (
+        "javax/wireless/messaging/MultipartMessage",
+        "javax/wireless/messaging/Message",
+    ),
+    (
+        "javax/wireless/messaging/MessageConnection",
+        "java/lang/Object",
+    ),
     ("java/util/Stack", "java/util/Vector"),
     (
         "java/util/EmptyStackException",
@@ -310,6 +367,10 @@ const BUILTIN_SUPERS: &[(&str, &str)] = &[
         "javax/microedition/m3g/TriangleStripArray",
         "javax/microedition/m3g/IndexBuffer",
     ),
+    ("javax/microedition/io/PushRegistry", "java/lang/Object"),
+    ("javax/microedition/location/Criteria", "java/lang/Object"),
+    ("org/xml/sax/helpers/DefaultHandler", "java/lang/Object"),
+    ("javax/microedition/m3g/Image2D", "javax/microedition/m3g/Object3D"),
     ("javax/microedition/m3g/RayIntersection", "java/lang/Object"),
     ("javax/microedition/m3g/Graphics3D", "java/lang/Object"),
     ("javax/microedition/m3g/Loader", "java/lang/Object"),
@@ -470,6 +531,7 @@ impl ClassLoader {
         self.instance_of_cache
             .borrow_mut()
             .retain(|_, (c1, c2, cached)| *cached && c1 != &name && c2 != &name);
+        self.builtin_non_obj_cache.borrow_mut().clear();
         self.cache_invalidations
             .set(self.cache_invalidations.get() + 1);
         arc
@@ -823,20 +885,60 @@ impl ClassLoader {
         fallback
     }
 
-    pub fn get_static(&self, class_name: &str, field_name: &str, descriptor: &str) -> JavaValue {
-        let owner = self.resolve_field_owner(class_name, field_name, descriptor);
-        let typed_key = format!("{}:{}", field_name, descriptor);
-        if let Some(fields) = self.static_fields.get(&owner) {
-            if let Some(val) = fields.get(&typed_key) {
-                return *val;
-            }
-            if descriptor.is_empty() {
-                if let Some(val) = fields.get(field_name) {
-                    return *val;
+    fn with_typed_key<R>(field_name: &str, descriptor: &str, f: impl FnOnce(&str) -> R) -> R {
+        thread_local! {
+            static TYPED_KEY_BUF: std::cell::RefCell<String> =
+                std::cell::RefCell::new(String::with_capacity(64));
+        }
+        TYPED_KEY_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            b.clear();
+            b.push_str(field_name);
+            b.push(':');
+            b.push_str(descriptor);
+            f(b.as_str())
+        })
+    }
+
+    fn with_resolved_field_owner<R>(
+        &self,
+        class_name: &str,
+        field_name: &str,
+        descriptor: &str,
+        f: impl FnOnce(&str) -> R,
+    ) -> R {
+        let normalized = normalize_class_name(class_name);
+        let h = fast_hash3(normalized.as_ref(), field_name, descriptor);
+        {
+            let cache = self.field_owner_cache.borrow();
+            if let Some((c, key_f, key_d, cached)) = cache.get(&h) {
+                if c == normalized.as_ref() && key_f == field_name && key_d == descriptor {
+                    self.field_cache_hits.set(self.field_cache_hits.get() + 1);
+                    return f(cached.as_str());
                 }
             }
         }
-        JavaValue::default_for_descriptor(descriptor)
+        let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+        f(&owner)
+    }
+
+    pub fn get_static(&self, class_name: &str, field_name: &str, descriptor: &str) -> JavaValue {
+        self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
+            if let Some(fields) = self.static_fields.get(owner) {
+                let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                    fields.get(typed_key).copied()
+                });
+                if let Some(val) = hit {
+                    return val;
+                }
+                if descriptor.is_empty() {
+                    if let Some(val) = fields.get(field_name) {
+                        return *val;
+                    }
+                }
+            }
+            JavaValue::default_for_descriptor(descriptor)
+        })
     }
 
     pub fn get_static_with_heap(
@@ -846,29 +948,66 @@ impl ClassLoader {
         field_name: &str,
         descriptor: &str,
     ) -> JavaValue {
-        let owner = self.resolve_field_owner(class_name, field_name, descriptor);
-        let typed_key = format!("{}:{}", field_name, descriptor);
-        if let Some(s) = self
-            .pending_string_constants
-            .remove(&(owner.clone(), typed_key.clone()))
-        {
-            self.pending_string_constants
-                .remove(&(owner.clone(), field_name.to_string()));
-            let str_id = heap.intern_string(&s);
-            let val = JavaValue::Object(Some(str_id));
-            let entry = self.static_fields.entry(owner).or_default();
-            entry.insert(typed_key, val);
-            entry.insert(field_name.to_string(), val);
-            return val;
-        }
-        if let Some(fields) = self.static_fields.get(&owner) {
-            if let Some(val) = fields.get(&typed_key) {
-                return *val;
+        if !self.pending_string_constants.is_empty() {
+            let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+            let typed_key = format!("{}:{}", field_name, descriptor);
+            if let Some(s) = self
+                .pending_string_constants
+                .remove(&(owner.clone(), typed_key.clone()))
+            {
+                self.pending_string_constants
+                    .remove(&(owner.clone(), field_name.to_string()));
+                let str_id = heap.intern_string(&s);
+                let val = JavaValue::Object(Some(str_id));
+                let entry = self.static_fields.entry(owner).or_default();
+                entry.insert(typed_key, val);
+                entry.insert(field_name.to_string(), val);
+                return val;
             }
-            if descriptor.is_empty() {
-                if let Some(val) = fields.get(field_name) {
+        }
+        let fast_val = self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
+            if let Some(fields) = self.static_fields.get(owner) {
+                let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                    fields.get(typed_key).copied()
+                });
+                if let Some(val) = hit {
+                    return Some(val);
+                }
+                if descriptor.is_empty() {
+                    if let Some(val) = fields.get(field_name) {
+                        return Some(*val);
+                    }
+                }
+            }
+            None
+        });
+        if let Some(v) = fast_val {
+            return v;
+        }
+        if field_name == "SELECT_COMMAND" {
+            let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+            if owner == "javax/microedition/lcdui/List"
+                || self.is_instance_of(&owner, "javax/microedition/lcdui/List")
+            {
+                const LIST_CLS: &str = "javax/microedition/lcdui/List";
+                const CMD_KEY: &str = "SELECT_COMMAND:Ljavax/microedition/lcdui/Command;";
+                if let Some(val) = self
+                    .static_fields
+                    .get(LIST_CLS)
+                    .and_then(|f| f.get(CMD_KEY).or_else(|| f.get("SELECT_COMMAND")))
+                {
                     return *val;
                 }
+                let cmd = heap.alloc_instance("javax/microedition/lcdui/Command");
+                let label = heap.alloc_string("");
+                heap.set_field(cmd, "label", JavaValue::Object(Some(label)));
+                heap.set_field(cmd, "commandType", JavaValue::Int(1)); // Command.SCREEN
+                heap.set_field(cmd, "priority", JavaValue::Int(0));
+                let val = JavaValue::Object(Some(cmd));
+                let entry = self.static_fields.entry(LIST_CLS.to_string()).or_default();
+                entry.insert(CMD_KEY.to_string(), val);
+                entry.insert("SELECT_COMMAND".to_string(), val);
+                return val;
             }
         }
         JavaValue::default_for_descriptor(descriptor)
@@ -882,11 +1021,32 @@ impl ClassLoader {
         val: JavaValue,
     ) {
         let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+        if !self.pending_string_constants.is_empty() {
+            let typed_key = format!("{}:{}", field_name, descriptor);
+            self.pending_string_constants
+                .remove(&(owner.clone(), typed_key));
+            self.pending_string_constants
+                .remove(&(owner.clone(), field_name.to_string()));
+        }
+        if let Some(entry) = self.static_fields.get_mut(&owner) {
+            let updated_existing = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                if let Some(slot) = entry.get_mut(typed_key) {
+                    *slot = val;
+                    true
+                } else {
+                    false
+                }
+            });
+            if updated_existing {
+                if let Some(slot) = entry.get_mut(field_name) {
+                    *slot = val;
+                } else {
+                    entry.insert(field_name.to_string(), val);
+                }
+                return;
+            }
+        }
         let typed_key = format!("{}:{}", field_name, descriptor);
-        self.pending_string_constants
-            .remove(&(owner.clone(), typed_key.clone()));
-        self.pending_string_constants
-            .remove(&(owner.clone(), field_name.to_string()));
         let entry = self.static_fields.entry(owner).or_default();
         entry.insert(typed_key, val);
         entry.insert(field_name.to_string(), val);
@@ -937,7 +1097,84 @@ impl ClassLoader {
         false
     }
 
+    /// Returns `true` if `class_name` is a built-in class or an application class
+    /// that inherits from or implements any built-in class/interface other than `java/lang/Object`.
+    pub fn has_builtin_non_object_super(&self, class_name: &str) -> bool {
+        let norm = normalize_class_name(class_name);
+        if let Some(&cached) = self.builtin_non_obj_cache.borrow().get(norm.as_ref()) {
+            return cached;
+        }
+        if !self.classes.contains_key(norm.as_ref()) {
+            let res = norm.as_ref() != "java/lang/Object";
+            self.builtin_non_obj_cache
+                .borrow_mut()
+                .insert(norm.into_owned(), res);
+            return res;
+        }
+        let mut res = false;
+        let mut visited = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(norm.to_string());
+        while let Some(c) = queue.pop_front() {
+            if !visited.insert(c.clone()) {
+                continue;
+            }
+            if let Some(cf) = self.get_class(&c) {
+                if let Some(ref sup) = cf.super_class {
+                    if sup != "java/lang/Object" {
+                        queue.push_back(sup.clone());
+                    }
+                }
+                for iface in &cf.interfaces {
+                    if iface != "java/lang/Object" {
+                        queue.push_back(iface.clone());
+                    }
+                }
+            } else if c != "java/lang/Object" {
+                res = true;
+                break;
+            }
+        }
+        self.builtin_non_obj_cache
+            .borrow_mut()
+            .insert(norm.into_owned(), res);
+        res
+    }
+
+    /// Returns the nearest non-app, non-`java/lang/Object` superclass in the class chain of `class_name`,
+    /// cached for O(1) routing of app subclass calls in `NativeBridge::dispatch`.
+    pub fn nearest_builtin_super(&self, class_name: &str) -> Option<String> {
+        let norm = normalize_class_name(class_name);
+        if let Some(cached) = self.builtin_super_cache.borrow().get(norm.as_ref()) {
+            return cached.clone();
+        }
+        let mut cur = norm.to_string();
+        let mut depth = 0usize;
+        let mut result = None;
+        while depth < 32 {
+            depth += 1;
+            if let Some(cf) = self.get_class(&cur) {
+                match &cf.super_class {
+                    Some(sup) => cur = sup.clone(),
+                    None => break,
+                }
+            } else {
+                if cur != "java/lang/Object" {
+                    result = Some(cur);
+                }
+                break;
+            }
+        }
+        self.builtin_super_cache
+            .borrow_mut()
+            .insert(norm.into_owned(), result.clone());
+        result
+    }
+
     pub fn is_instance_of(&self, actual_class: &str, target_class: &str) -> bool {
+        if actual_class == target_class || target_class == "java/lang/Object" {
+            return true;
+        }
         let act = normalize_class_name(actual_class);
         let tgt = normalize_class_name(target_class);
         if act == tgt || tgt == "java/lang/Object" {
@@ -963,6 +1200,14 @@ impl ClassLoader {
             if cls_name == tgt.as_ref() {
                 result = true;
                 break;
+            }
+            match cls_name.as_str() {
+                "java/io/DataInputStream" => queue.push_back("java/io/DataInput".to_string()),
+                "java/io/DataOutputStream" => queue.push_back("java/io/DataOutput".to_string()),
+                "javax/microedition/media/Player" => {
+                    queue.push_back("javax/microedition/media/Controllable".to_string())
+                }
+                _ => {}
             }
             if let Some(cls) = self.get_class(&cls_name) {
                 if let Some(ref sup) = cls.super_class {

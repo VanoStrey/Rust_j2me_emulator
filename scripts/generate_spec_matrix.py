@@ -22,10 +22,11 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_PATH = ROOT / "docs" / "01_SPEC_COMPLIANCE_MATRIX.md"
 
 NATIVE_BRIDGE_RS = ROOT / "crates" / "j2me-stdlib" / "src" / "bridge" / "native_bridge.rs"
+NATIVE_BRIDGE_DISPATCH_DIR = ROOT / "crates" / "j2me-stdlib" / "src" / "bridge" / "dispatch"
 CLASS_LOADER_RS = ROOT / "crates" / "j2me-core" / "src" / "vm" / "class_loader.rs"
 INSTRUCTION_RS = ROOT / "crates" / "j2me-core" / "src" / "vm" / "instruction.rs"
 INTERPRETER_RS = ROOT / "crates" / "j2me-core" / "src" / "vm" / "interpreter.rs"
-EMULATOR_RS = ROOT / "crates" / "j2me-stdlib" / "src" / "emulator.rs"
+EMULATOR_GC_RS = ROOT / "crates" / "j2me-stdlib" / "src" / "emulator" / "gc.rs"
 M3D_RS = ROOT / "crates" / "j2me-stdlib" / "src" / "m3d" / "mod.rs"
 WASM_LIB_RS = ROOT / "crates" / "j2me-wasm" / "src" / "lib.rs"
 
@@ -192,6 +193,7 @@ SPEC_UNIVERSE: tuple[ClassSpec, ...] = (
 
 @dataclass
 class DispatchSection:
+    file_name: str
     start_line: int
     end_line: int
     header_text: str
@@ -199,31 +201,28 @@ class DispatchSection:
     matched_methods: set[str]
 
 
-def parse_native_bridge_sections(src: str) -> tuple[list[DispatchSection], set[str]]:
+def parse_single_dispatch_file(src: str, file_name: str) -> tuple[list[DispatchSection], set[str]]:
     lines = src.splitlines()
-    # Find top-level `dispatch` body (8-space indented `if ` blocks + shared blocks)
     sections: list[DispatchSection] = []
     global_methods: set[str] = set()
 
-    # Extract top-level blocks inside `pub fn dispatch`
     in_dispatch = False
     block_start = None
     brace_depth = 0
     dispatch_depth = 0
+    dispatch_start_line = 0
 
     for idx, line in enumerate(lines, start=1):
-        if "pub fn dispatch(" in line:
+        if "pub fn dispatch(" in line or "fn dispatch_" in line:
             in_dispatch = True
             dispatch_depth = brace_depth
+            dispatch_start_line = idx
         if in_dispatch:
-            # Track global `match method_name` or `if method_name ==` at depth dispatch_depth + 1
             if brace_depth == dispatch_depth + 1 and (
                 line.startswith("        if ") or line.startswith("        match method_name")
             ):
                 block_start = idx
-                block_start_depth = brace_depth
 
-        # Update brace depth ignoring string literals loosely
         cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
         cleaned = cleaned.split("//")[0]
         opens = cleaned.count("{")
@@ -245,6 +244,7 @@ def parse_native_bridge_sections(src: str) -> tuple[list[DispatchSection], set[s
                 global_methods.update(methods)
             sections.append(
                 DispatchSection(
+                    file_name=file_name,
                     start_line=block_start,
                     end_line=idx,
                     header_text=header_text,
@@ -254,10 +254,31 @@ def parse_native_bridge_sections(src: str) -> tuple[list[DispatchSection], set[s
             )
             block_start = None
 
-        if in_dispatch and brace_depth == dispatch_depth and prev_depth > dispatch_depth and idx > 270:
+        if in_dispatch and brace_depth == dispatch_depth and prev_depth > dispatch_depth and idx > dispatch_start_line + 10:
             in_dispatch = False
 
     return sections, global_methods
+
+
+def parse_native_bridge_sections() -> tuple[list[DispatchSection], set[str], str]:
+    sections: list[DispatchSection] = []
+    global_methods: set[str] = set()
+    all_sources: list[str] = []
+
+    files = [NATIVE_BRIDGE_RS]
+    if NATIVE_BRIDGE_DISPATCH_DIR.is_dir():
+        files.extend(
+            sorted(p for p in NATIVE_BRIDGE_DISPATCH_DIR.glob("*.rs") if p.name != "mod.rs")
+        )
+
+    for path in files:
+        src = path.read_text(encoding="utf-8")
+        all_sources.append(src)
+        file_sections, file_globals = parse_single_dispatch_file(src, path.name)
+        sections.extend(file_sections)
+        global_methods.update(file_globals)
+
+    return sections, global_methods, "\n".join(all_sources)
 
 
 def extract_method_names(body: str) -> set[str]:
@@ -391,9 +412,9 @@ def evaluate_class_status(
     cov_n = len(spec_covered)
     tot_n = len(spec.spec_methods)
 
-    line_refs = ", ".join(f"L{s.start_line}–L{s.end_line}" for s in direct_secs)
+    line_refs = ", ".join(f"{s.file_name}:L{s.start_line}–L{s.end_line}" for s in direct_secs)
     if not line_refs and inherited_secs:
-        line_refs = "inh: " + ", ".join(f"L{s.start_line}" for s in inherited_secs[:2])
+        line_refs = "inh: " + ", ".join(f"{s.file_name}:L{s.start_line}" for s in inherited_secs[:2])
     if not line_refs:
         line_refs = "—"
 
@@ -404,7 +425,7 @@ def evaluate_class_status(
     if not direct_secs:
         # Special case: Object methods handled in shared `match method_name` block
         if cls == "java/lang/Object":
-            return ("REAL", "L379–L544", cov_n, tot_n, "Monitor wait/notify + identity hash + equals")
+            return ("REAL", "cldc_core.rs (global Object match)", cov_n, tot_n, "Monitor wait/notify + identity hash + equals")
         if cls in ("javax/microedition/m3g/Object3D", "javax/microedition/m3g/Transformable"):
             # Check if handled inside Node or catch-all
             return ("STUB", "L11451–L11481 (catch-all)", 0, tot_n, "Falls through to generic M3G stub")
@@ -495,7 +516,7 @@ def evaluate_class_status(
 def scan_vm_and_wasm_metrics() -> dict[str, object]:
     interp_src = INTERPRETER_RS.read_text(encoding="utf-8")
     instr_src = INSTRUCTION_RS.read_text(encoding="utf-8")
-    emu_src = EMULATOR_RS.read_text(encoding="utf-8")
+    emu_src = EMULATOR_GC_RS.read_text(encoding="utf-8")
     wasm_src = WASM_LIB_RS.read_text(encoding="utf-8")
 
     # Count non-test `.unwrap()` in interpreter.rs
@@ -581,11 +602,10 @@ def scan_vm_and_wasm_metrics() -> dict[str, object]:
 
 
 def generate_markdown() -> str:
-    nb_src = NATIVE_BRIDGE_RS.read_text(encoding="utf-8")
     cl_src = CLASS_LOADER_RS.read_text(encoding="utf-8")
     m3d_src = M3D_RS.read_text(encoding="utf-8")
 
-    sections, global_methods = parse_native_bridge_sections(nb_src)
+    sections, global_methods, nb_src = parse_native_bridge_sections()
     supers = parse_class_hierarchy(cl_src)
     metrics = scan_vm_and_wasm_metrics()
 

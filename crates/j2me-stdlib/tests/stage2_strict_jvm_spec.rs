@@ -448,6 +448,62 @@ fn test_stg2_unified_softbar_geometry() {
 }
 
 #[test]
+fn test_stg2_command_menu_overlay_and_fullscreen_softbar() {
+    let mut emu = J2meEmulator::new(128, 128, 44100);
+    let canvas = emu.heap.alloc_instance("javax/microedition/lcdui/Canvas");
+    let listener = emu.heap.alloc_instance("javax/microedition/lcdui/Canvas");
+    emu.context.current_displayable = Some(canvas);
+    emu.context.set_command_listener(canvas, Some(listener));
+
+    let make_cmd = |emu: &mut J2meEmulator, label: &str, cmd_type: i32| {
+        let cmd = emu.heap.alloc_instance("javax/microedition/lcdui/Command");
+        let lbl = emu.heap.alloc_string(label);
+        emu.heap.set_field(cmd, "label", JavaValue::Object(Some(lbl)));
+        emu.heap
+            .set_field(cmd, "commandType", JavaValue::Int(cmd_type));
+        emu.heap.set_field(cmd, "priority", JavaValue::Int(1));
+        cmd
+    };
+
+    let c_exit = make_cmd(&mut emu, "Exit", 7);
+    let c_help = make_cmd(&mut emu, "Help", 5);
+    let c_play = make_cmd(&mut emu, "Play", 1);
+    let c_high = make_cmd(&mut emu, "High Scores", 1);
+
+    for cmd in [c_exit, c_help, c_play, c_high] {
+        emu.context.add_command(canvas, cmd, &emu.heap);
+    }
+    emu.context
+        .displayable_commands
+        .entry(canvas)
+        .or_default()
+        .is_full_screen = true;
+
+    assert!(emu.context.has_command_menu(canvas));
+    assert_eq!(
+        emu.context.get_menu_soft2_command(canvas, &emu.heap),
+        Some(c_exit)
+    );
+
+    // Even with setFullScreenMode(true), listener-backed commands render the softkey bar
+    emu.context.framebuffer.fill(0xFFFFFFFF);
+    emu.render_softkey_bar();
+    let bar_start = 128 - emu.context.softkey_bar_height() as usize;
+    assert_eq!(emu.context.framebuffer[bar_start * 128 + 10], 0xFF3A4E66);
+
+    // Pressing Soft1 opens the command menu overlay and renders it above the softbar
+    emu.key_event(-6, true);
+    assert!(emu.context.command_menu_open);
+
+    // Pressing DOWN selects index 1 ("Play"), then Soft2 cancels
+    emu.key_event(-2, true);
+    assert_eq!(emu.context.command_menu_index, 1);
+
+    emu.key_event(-7, true);
+    assert!(!emu.context.command_menu_open);
+}
+
+#[test]
 fn test_stg2_jvm01_strict_disables_stub_fabrication_and_new_instance_checks() {
     let mut emu = J2meEmulator::new(240, 320, 44100);
     assert!(emu.is_strict_mode());
@@ -864,4 +920,205 @@ fn test_stg2_jvm04_thread_init_inherits_priority_and_start_applies_priority() {
         .find(|t| t.id != parent_tid && t.java_thread_obj == Some(child_obj))
         .expect("Spawned child GreenThread must exist");
     assert_eq!(child_thread.priority, 3);
+}
+
+#[test]
+fn test_stg2_string_and_boxed_hashcode() {
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    let s_empty = emu.heap.alloc_string("");
+    let s_abc = emu.heap.alloc_string("abc");
+    let s_typo = emu.heap.alloc_string("/typomini.dat");
+    let int_obj = emu.heap.alloc_instance("java/lang/Integer");
+    emu.heap.set_field(int_obj, "value", JavaValue::Int(42));
+    let bool_true = emu.heap.alloc_instance("java/lang/Boolean");
+    emu.heap.set_field(bool_true, "value", JavaValue::Int(1));
+
+    let call_hash = |emu: &mut J2meEmulator, cls: &str, obj| {
+        NativeBridge::dispatch(
+            cls,
+            "hashCode",
+            "()I",
+            Some(obj),
+            &[],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .unwrap()
+    };
+
+    // Java spec: "".hashCode() == 0, "abc".hashCode() == 97*31^2 + 98*31 + 99 == 96354
+    assert_eq!(call_hash(&mut emu, "java/lang/String", s_empty), Some(JavaValue::Int(0)));
+    assert_eq!(call_hash(&mut emu, "java/lang/String", s_abc), Some(JavaValue::Int(96354)));
+    // Dynamic dispatch via java/lang/Object.hashCode() must also return String's polynomial hash
+    assert_eq!(call_hash(&mut emu, "java/lang/Object", s_abc), Some(JavaValue::Int(96354)));
+    let expected_typo = "/typomini.dat"
+        .encode_utf16()
+        .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(u as i32));
+    assert_eq!(
+        call_hash(&mut emu, "java/lang/String", s_typo),
+        Some(JavaValue::Int(expected_typo))
+    );
+    assert_eq!(call_hash(&mut emu, "java/lang/Integer", int_obj), Some(JavaValue::Int(42)));
+    assert_eq!(call_hash(&mut emu, "java/lang/Object", int_obj), Some(JavaValue::Int(42)));
+    assert_eq!(call_hash(&mut emu, "java/lang/Boolean", bool_true), Some(JavaValue::Int(1231)));
+}
+
+#[test]
+fn test_stg2_jvm05_midlet_clinit_runs_before_init_on_load_jar() {
+    // Build a valid minimal MIDlet .class ("TestClinitMidlet") whose <clinit> sets
+    // static `ready = 42` and whose <init> copies `ready` into static `observed`.
+    let mut cls = Vec::new();
+    let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+    let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+    let push_utf8 = |b: &mut Vec<u8>, s: &str| {
+        b.push(1);
+        push_u16(b, s.len() as u16);
+        b.extend_from_slice(s.as_bytes());
+    };
+
+    push_u32(&mut cls, 0xCAFEBABE);
+    push_u16(&mut cls, 0);
+    push_u16(&mut cls, 47);
+    // ConstantPool (15 entries => count 16):
+    // 1: Utf8 "TestClinitMidlet"
+    // 2: Class #1
+    // 3: Utf8 "javax/microedition/midlet/MIDlet"
+    // 4: Class #3
+    // 5: Utf8 "ready"
+    // 6: Utf8 "I"
+    // 7: NameAndType #5:#6
+    // 8: Fieldref #2.#7  (TestClinitMidlet.ready:I)
+    // 9: Utf8 "observed"
+    // 10: NameAndType #9:#6
+    // 11: Fieldref #2.#10 (TestClinitMidlet.observed:I)
+    // 12: Utf8 "<clinit>"
+    // 13: Utf8 "()V"
+    // 14: Utf8 "<init>"
+    // 15: Utf8 "startApp"
+    // 16: Utf8 "Code"
+    push_u16(&mut cls, 17);
+    push_utf8(&mut cls, "TestClinitMidlet");
+    cls.push(7); push_u16(&mut cls, 1);
+    push_utf8(&mut cls, "javax/microedition/midlet/MIDlet");
+    cls.push(7); push_u16(&mut cls, 3);
+    push_utf8(&mut cls, "ready");
+    push_utf8(&mut cls, "I");
+    cls.push(12); push_u16(&mut cls, 5); push_u16(&mut cls, 6);
+    cls.push(9); push_u16(&mut cls, 2); push_u16(&mut cls, 7);
+    push_utf8(&mut cls, "observed");
+    cls.push(12); push_u16(&mut cls, 9); push_u16(&mut cls, 6);
+    cls.push(9); push_u16(&mut cls, 2); push_u16(&mut cls, 10);
+    push_utf8(&mut cls, "<clinit>");
+    push_utf8(&mut cls, "()V");
+    push_utf8(&mut cls, "<init>");
+    push_utf8(&mut cls, "startApp");
+    push_utf8(&mut cls, "Code");
+
+    push_u16(&mut cls, 0x0021); // ACC_PUBLIC | ACC_SUPER
+    push_u16(&mut cls, 2);      // this_class
+    push_u16(&mut cls, 4);      // super_class
+    push_u16(&mut cls, 0);      // interfaces_count
+
+    // 2 static int fields: ready, observed
+    push_u16(&mut cls, 2);
+    for name_idx in [5u16, 9u16] {
+        push_u16(&mut cls, 0x0009); // ACC_PUBLIC | ACC_STATIC
+        push_u16(&mut cls, name_idx);
+        push_u16(&mut cls, 6); // "I"
+        push_u16(&mut cls, 0); // attributes_count
+    }
+
+    // 3 methods: <clinit>, <init>, startApp
+    let push_method = |b: &mut Vec<u8>, flags: u16, name_idx: u16, code: &[u8]| {
+        push_u16(b, flags);
+        push_u16(b, name_idx);
+        push_u16(b, 13); // "()V"
+        push_u16(b, 1);  // 1 attribute ("Code")
+        push_u16(b, 16); // "Code"
+        push_u32(b, (12 + code.len()) as u32);
+        push_u16(b, 2);  // max_stack
+        push_u16(b, 1);  // max_locals
+        push_u32(b, code.len() as u32);
+        b.extend_from_slice(code);
+        push_u16(b, 0);  // exception_table_length
+        push_u16(b, 0);  // attributes_count
+    };
+    push_u16(&mut cls, 3);
+    // <clinit>: bipush 42; putstatic #8 (ready); return
+    push_method(&mut cls, 0x0008, 12, &[0x10, 42, 0xB3, 0x00, 8, 0xB1]);
+    // <init>: getstatic #8 (ready); putstatic #11 (observed); return
+    push_method(&mut cls, 0x0001, 14, &[0xB2, 0x00, 8, 0xB3, 0x00, 11, 0xB1]);
+    // startApp: return
+    push_method(&mut cls, 0x0001, 15, &[0xB1]);
+    push_u16(&mut cls, 0); // class attributes_count
+
+    // Package into a stored-entry JAR
+    let manifest = b"Manifest-Version: 1.0\r\nMIDlet-1: ClinitTest, , TestClinitMidlet\r\n";
+    let entries: &[(&str, &[u8])] = &[
+        ("META-INF/MANIFEST.MF", manifest),
+        ("TestClinitMidlet.class", &cls),
+    ];
+    let mut jar = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let offset = jar.len() as u32;
+        let nb = name.as_bytes();
+        let sz = data.len() as u32;
+        jar.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        jar.extend_from_slice(&10u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u32.to_le_bytes());
+        jar.extend_from_slice(&sz.to_le_bytes());
+        jar.extend_from_slice(&sz.to_le_bytes());
+        jar.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(nb);
+        jar.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        cd.extend_from_slice(&10u16.to_le_bytes());
+        cd.extend_from_slice(&10u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = jar.len() as u32;
+    let cd_sz = cd.len() as u32;
+    jar.extend_from_slice(&cd);
+    jar.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+    jar.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    jar.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    jar.extend_from_slice(&cd_sz.to_le_bytes());
+    jar.extend_from_slice(&cd_off.to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    emu.load_jar(&jar).expect("load_jar must succeed");
+    let _ = emu.tick(16.666);
+
+    assert_eq!(
+        emu.class_loader.get_static("TestClinitMidlet", "observed", "I"),
+        JavaValue::Int(42),
+        "MIDlet <clinit> must run before <init> on load_jar"
+    );
 }

@@ -1,0 +1,811 @@
+//! Process-isolated parallel corpus benchmark runner (`j2me-cli bench`).
+//!
+//! Spawns isolated worker subprocesses (`--bench-worker <jar>`) across a fixed
+//! thread pool with a strict per-ROM wall-clock timeout, ensuring that host
+//! aborts, OOMs, or native decoder hangs in one ROM can never terminate the
+//! sweep. Emits resume-safe JSONL records enriched with systemic root-cause
+//! cluster keys.
+
+use crate::fuzzer::anomaly_sentinel::{AnomalySentinel, SentinelVerdict};
+use crate::fuzzer::chaos_agent::ChaosAgent;
+use crate::fuzzer::clustering::{
+    classify_root_cause, normalize_game_title, ClassificationInput, FailureClass,
+};
+use crate::fuzzer::menu_driver::WhiteBoxMenuDriver;
+use crate::fuzzer::replay_recorder::ReplayRecorder;
+use crate::market::sha256_digest;
+use j2me_stdlib::J2meEmulator;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct BenchOptions {
+    pub roms_dir: Option<PathBuf>,
+    pub manifest_path: Option<PathBuf>,
+    pub out_jsonl: PathBuf,
+    pub jobs: usize,
+    pub limit: Option<usize>,
+    pub offset: usize,
+    pub ticks: usize,
+    pub seed: u64,
+    pub timeout_ms: u64,
+    pub strict_mode: bool,
+    pub resume: bool,
+    pub use_menu_driver: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchRecord {
+    pub slug: String,
+    pub normalized_title: String,
+    pub jar_path: String,
+    pub jar_sha256: String,
+    pub strict_mode: bool,
+    pub ticks_target: usize,
+    pub ticks_executed: usize,
+    pub wall_ms: u64,
+    pub verdict: String,
+    pub failure_class: FailureClass,
+    pub root_cause_key: String,
+    pub subsystem: String,
+    pub instructions_executed: u64,
+    pub fb_publishes: u64,
+    pub fb_changes: u64,
+    pub unique_scenes: usize,
+    pub causal_reactions: usize,
+    pub causal_probes: usize,
+    pub coverage_edges: usize,
+    pub audio_api_invoked: bool,
+    pub audio_energy: f64,
+    pub rms_writes: u64,
+    pub rms_errors: u64,
+    pub swallowed_critical_exceptions: usize,
+    pub auto_healing_count: usize,
+    pub unhandled_native_calls: u64,
+    pub unhandled_natives: Vec<(String, u64)>,
+    pub last_native_call: Option<String>,
+    pub last_uncaught_exception: Option<String>,
+    #[serde(default)]
+    pub final_frame_hash: u64,
+    #[serde(default)]
+    pub uniform_color_stuck: bool,
+    #[serde(default)]
+    pub geometry_anomaly: bool,
+    pub summary: Option<String>,
+}
+
+/// Optional manifest format (compatible with `golden_100_manifest.json` or simple path lists).
+#[derive(Debug, Deserialize)]
+struct ManifestWrapper {
+    #[serde(default)]
+    roms: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestEntry {
+    jar_path: String,
+}
+
+fn collect_jars_from_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut jars = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("jar"))
+                .unwrap_or(false)
+        {
+            jars.push(path);
+        }
+    }
+    jars.sort();
+    Ok(jars)
+}
+
+fn collect_jars_from_manifest(manifest_path: &Path) -> Result<Vec<PathBuf>, String> {
+    let content = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Failed to read manifest '{}': {}", manifest_path.display(), e))?;
+    if let Ok(wrapper) = serde_json::from_str::<ManifestWrapper>(&content) {
+        if !wrapper.roms.is_empty() {
+            return Ok(wrapper.roms.into_iter().map(|r| PathBuf::from(r.jar_path)).collect());
+        }
+    }
+    if let Ok(paths) = serde_json::from_str::<Vec<String>>(&content) {
+        return Ok(paths.into_iter().map(PathBuf::from).collect());
+    }
+    Err(format!(
+        "Unsupported manifest JSON schema in '{}'",
+        manifest_path.display()
+    ))
+}
+
+fn load_completed_paths(out_jsonl: &Path) -> HashSet<String> {
+    let mut done = HashSet::new();
+    let file = match File::open(out_jsonl) {
+        Ok(f) => f,
+        Err(_) => return done,
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<BenchRecord>(trimmed) {
+            done.insert(rec.jar_path);
+        }
+    }
+    done
+}
+
+/// Executes the parent parallel process-isolated benchmark pool.
+pub fn run_bench(opts: &BenchOptions) -> Result<(), String> {
+    let mut jars = if let Some(ref manifest) = opts.manifest_path {
+        collect_jars_from_manifest(manifest)?
+    } else if let Some(ref dir) = opts.roms_dir {
+        collect_jars_from_dir(dir)?
+    } else {
+        return Err("Either --dir or --manifest must be specified for bench".to_string());
+    };
+
+    if opts.offset > 0 {
+        if opts.offset >= jars.len() {
+            jars.clear();
+        } else {
+            jars = jars.split_off(opts.offset);
+        }
+    }
+    if let Some(limit) = opts.limit {
+        jars.truncate(limit);
+    }
+
+    if let Some(parent) = opts.out_jsonl.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {}", e))?;
+        }
+    }
+
+    let completed = if opts.resume {
+        load_completed_paths(&opts.out_jsonl)
+    } else {
+        let _ = fs::remove_file(&opts.out_jsonl);
+        HashSet::new()
+    };
+
+    let pending: Vec<PathBuf> = jars
+        .into_iter()
+        .filter(|p| !completed.contains(&p.to_string_lossy().to_string()))
+        .collect();
+
+    let total_pending = pending.len();
+    println!(
+        "[BENCH] Starting process-isolated sweep: {} pending ROMs ({} already resumed), jobs={}, ticks={}, timeout={}ms, strict={}",
+        total_pending,
+        completed.len(),
+        opts.jobs,
+        opts.ticks,
+        opts.timeout_ms,
+        opts.strict_mode
+    );
+
+    if total_pending == 0 {
+        println!("[BENCH] Nothing to run.");
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {}", e))?;
+
+    let out_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&opts.out_jsonl)
+        .map_err(|e| format!("Failed to open '{}': {}", opts.out_jsonl.display(), e))?;
+    let out_mutex = Mutex::new(out_file);
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let pass_count = AtomicUsize::new(0);
+    let fail_count = AtomicUsize::new(0);
+    let start_wall = Instant::now();
+
+    let worker_count = opts.jobs.max(1).min(total_pending);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let exe_ref = &exe;
+            let pending_ref = &pending;
+            let out_ref = &out_mutex;
+            let next_ref = &next_idx;
+            let done_ref = &done_count;
+            let pass_ref = &pass_count;
+            let fail_ref = &fail_count;
+
+            scope.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= pending_ref.len() {
+                    break;
+                }
+                let jar_path = &pending_ref[idx];
+                let rec = invoke_worker_subprocess(exe_ref, jar_path, opts);
+                if matches!(rec.failure_class, FailureClass::Pass) {
+                    pass_ref.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    fail_ref.fetch_add(1, Ordering::Relaxed);
+                }
+
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    if let Ok(mut guard) = out_ref.lock() {
+                        let _ = writeln!(guard, "{}", line);
+                        let _ = guard.flush();
+                    }
+                }
+
+                let finished = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                if finished.is_multiple_of(25) || finished == total_pending {
+                    let elapsed = start_wall.elapsed().as_secs_f64().max(0.001);
+                    let rate = finished as f64 / elapsed;
+                    println!(
+                        "[BENCH] Progress: {}/{} ({:.1} roms/s) | pass={} | issues={}",
+                        finished,
+                        total_pending,
+                        rate,
+                        pass_ref.load(Ordering::Relaxed),
+                        fail_ref.load(Ordering::Relaxed)
+                    );
+                }
+            });
+        }
+    });
+
+    let elapsed = start_wall.elapsed().as_secs_f64();
+    println!(
+        "[BENCH] Completed {} ROMs in {:.2}s ({:.1} roms/s) -> {}",
+        total_pending,
+        elapsed,
+        total_pending as f64 / elapsed.max(0.001),
+        opts.out_jsonl.display()
+    );
+    Ok(())
+}
+
+fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) -> BenchRecord {
+    let start = Instant::now();
+    let slug = jar_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let normalized_title = normalize_game_title(&slug);
+    let jar_str = jar_path.to_string_lossy().to_string();
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--bench-worker")
+        .arg(jar_path)
+        .arg("--ticks")
+        .arg(opts.ticks.to_string())
+        .arg("--seed")
+        .arg(opts.seed.to_string());
+    if opts.strict_mode {
+        cmd.arg("--strict");
+    }
+    if !opts.use_menu_driver {
+        cmd.arg("--driver").arg("chaos");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return make_fallback_record(
+                slug,
+                normalized_title,
+                jar_str,
+                opts,
+                start.elapsed().as_millis() as u64,
+                false,
+                Some(format!("Failed to spawn worker: {}", e)),
+            );
+        }
+    };
+
+    let deadline = Duration::from_millis(opts.timeout_ms);
+    let mut timed_out = false;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        return make_fallback_record(
+            slug,
+            normalized_title,
+            jar_str,
+            opts,
+            start.elapsed().as_millis() as u64,
+            true,
+            None,
+        );
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return make_fallback_record(
+                slug,
+                normalized_title,
+                jar_str,
+                opts,
+                start.elapsed().as_millis() as u64,
+                false,
+                Some(format!("Worker wait error: {}", e)),
+            );
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    // Find the last JSON line printed by the worker
+    for line in stdout_str.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(rec) = serde_json::from_str::<BenchRecord>(trimmed) {
+                return rec;
+            }
+        }
+    }
+
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let panic_summary = if !stderr_str.trim().is_empty() {
+        stderr_str
+            .lines()
+            .find(|l| l.contains("panicked") || l.contains("fatal") || l.contains("SIG"))
+            .unwrap_or_else(|| stderr_str.lines().last().unwrap_or("Worker crashed without JSON"))
+            .to_string()
+    } else {
+        format!(
+            "Worker exited with status {:?} without JSON output",
+            output.status.code()
+        )
+    };
+
+    make_fallback_record(
+        slug,
+        normalized_title,
+        jar_str,
+        opts,
+        start.elapsed().as_millis() as u64,
+        false,
+        Some(panic_summary),
+    )
+}
+
+fn make_fallback_record(
+    slug: String,
+    normalized_title: String,
+    jar_path: String,
+    opts: &BenchOptions,
+    wall_ms: u64,
+    wall_timeout: bool,
+    host_panic: Option<String>,
+) -> BenchRecord {
+    let verdict = if wall_timeout {
+        SentinelVerdict::HardAnomaly
+    } else {
+        SentinelVerdict::Panic
+    };
+    let cls = classify_root_cause(&ClassificationInput {
+        verdict,
+        wall_timeout,
+        load_error: None,
+        host_panic: host_panic.as_deref(),
+        anomaly: None,
+        unhandled_natives: &[],
+        last_native_call: None,
+        last_uncaught_exception: None,
+        swallowed_classes: &[],
+        audio_api_invoked: false,
+        audio_energy: 0.0,
+        rms_errors: 0,
+    });
+    BenchRecord {
+        slug,
+        normalized_title,
+        jar_path,
+        jar_sha256: String::new(),
+        strict_mode: opts.strict_mode,
+        ticks_target: opts.ticks,
+        ticks_executed: 0,
+        wall_ms,
+        verdict: verdict.to_string(),
+        failure_class: cls.failure_class,
+        root_cause_key: cls.root_cause_key,
+        subsystem: cls.subsystem,
+        instructions_executed: 0,
+        fb_publishes: 0,
+        fb_changes: 0,
+        unique_scenes: 0,
+        causal_reactions: 0,
+        causal_probes: 0,
+        coverage_edges: 0,
+        audio_api_invoked: false,
+        audio_energy: 0.0,
+        rms_writes: 0,
+        rms_errors: 0,
+        swallowed_critical_exceptions: 0,
+        auto_healing_count: 0,
+        unhandled_native_calls: 0,
+        unhandled_natives: Vec::new(),
+        last_native_call: None,
+        last_uncaught_exception: None,
+        final_frame_hash: 0,
+        uniform_color_stuck: false,
+        geometry_anomaly: false,
+        summary: host_panic.or_else(|| {
+            if wall_timeout {
+                Some(format!("Wall timeout after {}ms", wall_ms))
+            } else {
+                None
+            }
+        }),
+    }
+}
+
+/// Runs inside an isolated child process (`--bench-worker`) and prints a single
+/// JSON `BenchRecord` line to stdout.
+pub fn run_bench_worker(
+    jar_path: &Path,
+    ticks: usize,
+    seed: u64,
+    strict_mode: bool,
+    use_menu_driver: bool,
+) {
+    let start = Instant::now();
+    let slug = jar_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let normalized_title = normalize_game_title(&slug);
+    let jar_str = jar_path.to_string_lossy().to_string();
+
+    let jar_bytes = match fs::read(jar_path) {
+        Ok(b) => b,
+        Err(e) => {
+            let err_msg = format!("Failed to read JAR: {}", e);
+            let cls = classify_root_cause(&ClassificationInput {
+                verdict: SentinelVerdict::LoadError,
+                wall_timeout: false,
+                load_error: Some(&err_msg),
+                host_panic: None,
+                anomaly: None,
+                unhandled_natives: &[],
+                last_native_call: None,
+                last_uncaught_exception: None,
+                swallowed_classes: &[],
+                audio_api_invoked: false,
+                audio_energy: 0.0,
+                rms_errors: 0,
+            });
+            let rec = BenchRecord {
+                slug,
+                normalized_title,
+                jar_path: jar_str,
+                jar_sha256: String::new(),
+                strict_mode,
+                ticks_target: ticks,
+                ticks_executed: 0,
+                wall_ms: start.elapsed().as_millis() as u64,
+                verdict: SentinelVerdict::LoadError.to_string(),
+                failure_class: cls.failure_class,
+                root_cause_key: cls.root_cause_key,
+                subsystem: cls.subsystem,
+                instructions_executed: 0,
+                fb_publishes: 0,
+                fb_changes: 0,
+                unique_scenes: 0,
+                causal_reactions: 0,
+                causal_probes: 0,
+                coverage_edges: 0,
+                audio_api_invoked: false,
+                audio_energy: 0.0,
+                rms_writes: 0,
+                rms_errors: 0,
+                swallowed_critical_exceptions: 0,
+                auto_healing_count: 0,
+                unhandled_native_calls: 0,
+                unhandled_natives: Vec::new(),
+                last_native_call: None,
+                last_uncaught_exception: None,
+                final_frame_hash: 0,
+                uniform_color_stuck: false,
+                geometry_anomaly: false,
+                summary: Some(err_msg),
+            };
+            if let Ok(s) = serde_json::to_string(&rec) {
+                println!("{}", s);
+            }
+            return;
+        }
+    };
+
+    let jar_sha256 = sha256_digest(&jar_bytes);
+    let mut emu = J2meEmulator::new(240, 320, 44100);
+    emu.context.strict_mode = strict_mode;
+    emu.set_whitebox_enabled(true);
+
+    let filename = jar_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("game.jar");
+
+    if let Err(e) = emu.load_jar_with_filename(&jar_bytes, Some(filename)) {
+        let cls = classify_root_cause(&ClassificationInput {
+            verdict: SentinelVerdict::LoadError,
+            wall_timeout: false,
+            load_error: Some(&e),
+            host_panic: None,
+            anomaly: None,
+            unhandled_natives: &[],
+            last_native_call: None,
+            last_uncaught_exception: None,
+            swallowed_classes: &[],
+            audio_api_invoked: false,
+            audio_energy: 0.0,
+            rms_errors: 0,
+        });
+        let rec = BenchRecord {
+            slug,
+            normalized_title,
+            jar_path: jar_str,
+            jar_sha256,
+            strict_mode,
+            ticks_target: ticks,
+            ticks_executed: 0,
+            wall_ms: start.elapsed().as_millis() as u64,
+            verdict: SentinelVerdict::LoadError.to_string(),
+            failure_class: cls.failure_class,
+            root_cause_key: cls.root_cause_key,
+            subsystem: cls.subsystem,
+            instructions_executed: 0,
+            fb_publishes: 0,
+            fb_changes: 0,
+            unique_scenes: 0,
+            causal_reactions: 0,
+            causal_probes: 0,
+            coverage_edges: 0,
+            audio_api_invoked: false,
+            audio_energy: 0.0,
+            rms_writes: 0,
+            rms_errors: 0,
+            swallowed_critical_exceptions: 0,
+            auto_healing_count: 0,
+            unhandled_native_calls: 0,
+            unhandled_natives: Vec::new(),
+            last_native_call: None,
+            last_uncaught_exception: None,
+            final_frame_hash: 0,
+            uniform_color_stuck: false,
+            geometry_anomaly: false,
+            summary: Some(e),
+        };
+        if let Ok(s) = serde_json::to_string(&rec) {
+            println!("{}", s);
+        }
+        return;
+    }
+
+    let mut chaos_agent = ChaosAgent::new(seed);
+    let mut menu_driver = WhiteBoxMenuDriver::new(seed);
+    let mut sentinel = AnomalySentinel::new();
+    let mut recorder = ReplayRecorder::new(slug.clone(), jar_str.clone(), seed);
+    let mut first_anomaly = None;
+    let mut ticks_executed = 0usize;
+    let mut audio_buf = vec![0.0f32; 2048];
+    let mut consecutive_uniform_ticks = 0usize;
+    let mut uniform_color_stuck = false;
+
+    for tick in 1..=ticks {
+        if use_menu_driver {
+            menu_driver.step(tick, &mut emu, &mut sentinel);
+        } else {
+            chaos_agent.step_with_sentinel(tick, &mut emu, &mut recorder, &mut sentinel);
+        }
+
+        let _ = emu.tick(16.666_666);
+        ticks_executed = tick;
+
+        let num_samples = emu.read_audio_samples(&mut audio_buf);
+        let audio_slice = &audio_buf[..num_samples];
+
+        // Detect solid single-color non-black stuck screen (e.g. white/grey screen of death)
+        if tick.is_multiple_of(10) {
+            if let Some(&first_px) = emu.context.framebuffer.first() {
+                let first_rgb = first_px & 0x00FF_FFFF;
+                let all_same = emu
+                    .context
+                    .framebuffer
+                    .iter()
+                    .step_by(17)
+                    .all(|&p| (p & 0x00FF_FFFF) == first_rgb);
+                if all_same {
+                    consecutive_uniform_ticks += 10;
+                    if consecutive_uniform_ticks >= 180 {
+                        uniform_color_stuck = true;
+                    }
+                } else {
+                    consecutive_uniform_ticks = 0;
+                }
+            }
+        }
+
+        if let Some(report) = sentinel.check_tick(tick, &mut emu, audio_slice) {
+            first_anomaly = Some(report);
+            break;
+        }
+
+        let has_pending_timers = emu.context.timers.active_tasks_count() > 0;
+        let has_active_ui = emu.context.current_displayable.is_some();
+        let has_pending_ui = !emu.context.ui_queue.is_empty();
+        if !emu.is_running
+            || (emu.scheduler.active_thread_count() == 0
+                && !has_pending_timers
+                && !has_active_ui
+                && !has_pending_ui
+                && tick > 10)
+        {
+            break;
+        }
+    }
+
+    let (verdict, _flags) = sentinel.evaluate_verdict(&emu, ticks_executed, &first_anomaly);
+    let obs = emu.evaluate_observability(false);
+
+    // Collect unhandled native counts from WhiteBoxState if available, falling back to VmContext set.
+    let mut unhandled_map: HashMap<String, u64> = HashMap::new();
+    if let Some(ref wb) = emu.context.whitebox {
+        for (sig, rec) in &wb.unhandled_api_counts {
+            unhandled_map.insert(sig.clone(), rec.count);
+        }
+    }
+    for sig in &emu.context.unhandled_natives {
+        unhandled_map.entry(sig.clone()).or_insert(1);
+    }
+    let mut unhandled_natives: Vec<(String, u64)> = unhandled_map.into_iter().collect();
+    unhandled_natives.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let coverage_edges = emu
+        .context
+        .whitebox
+        .as_ref()
+        .map(|wb| wb.coverage.unique_edges())
+        .unwrap_or(0);
+
+    let last_uncaught_cls = obs
+        .last_uncaught_exception
+        .as_ref()
+        .map(|e| e.exception_class.clone());
+
+    let audio_api_invoked = emu.context.audio_api_invoked;
+    let audio_energy = sentinel.total_audio_energy;
+    let rms_errors = emu.context.rms_errors_count;
+
+    let cls = classify_root_cause(&ClassificationInput {
+        verdict,
+        wall_timeout: false,
+        load_error: None,
+        host_panic: None,
+        anomaly: first_anomaly.as_ref(),
+        unhandled_natives: &unhandled_natives,
+        last_native_call: obs.last_native_call.as_deref(),
+        last_uncaught_exception: last_uncaught_cls.as_deref(),
+        swallowed_classes: &obs.unique_swallowed_classes,
+        audio_api_invoked,
+        audio_energy,
+        rms_errors,
+    });
+
+    let rec = BenchRecord {
+        slug,
+        normalized_title,
+        jar_path: jar_str,
+        jar_sha256,
+        strict_mode,
+        ticks_target: ticks,
+        ticks_executed,
+        wall_ms: start.elapsed().as_millis() as u64,
+        verdict: verdict.to_string(),
+        failure_class: cls.failure_class,
+        root_cause_key: cls.root_cause_key,
+        subsystem: cls.subsystem,
+        instructions_executed: obs.instructions_executed,
+        fb_publishes: obs.fb_publishes_count,
+        fb_changes: obs.fb_changes_count,
+        unique_scenes: sentinel.unique_scene_hashes.len(),
+        causal_reactions: sentinel.causal_input_reactions,
+        causal_probes: sentinel.causal_probes_sent,
+        coverage_edges,
+        audio_api_invoked,
+        audio_energy,
+        rms_writes: emu.context.rms_writes_count,
+        rms_errors,
+        swallowed_critical_exceptions: obs.swallowed_exceptions_count,
+        auto_healing_count: obs.auto_healing_events.len(),
+        unhandled_native_calls: obs.unhandled_native_calls,
+        unhandled_natives: unhandled_natives.into_iter().take(16).collect(),
+        last_native_call: obs.last_native_call,
+        last_uncaught_exception: last_uncaught_cls,
+        final_frame_hash: emu.context.last_framebuffer_hash,
+        uniform_color_stuck,
+        geometry_anomaly: detect_geometry_anomaly(
+            &emu.context.framebuffer,
+            emu.context.screen_width as usize,
+            emu.context.screen_height as usize,
+        ),
+        summary: first_anomaly.map(|a| a.summary),
+    };
+
+    if let Ok(s) = serde_json::to_string(&rec) {
+        println!("{}", s);
+    }
+}
+
+/// Detect likely resolution/viewport mismatch where top-left renders real content
+/// while >=25% of the right or bottom strip remains completely dead black.
+fn detect_geometry_anomaly(fb: &[u32], w: usize, h: usize) -> bool {
+    if w < 176 || h < 208 || fb.len() < w * h {
+        return false;
+    }
+    let half_w = w / 2;
+    let half_h = h / 2;
+    let mut tl_non_black = 0usize;
+    for y in 0..half_h {
+        let row = &fb[y * w..y * w + half_w];
+        tl_non_black += row.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+    }
+    if tl_non_black < 64 {
+        return false;
+    }
+    let right_start = (w * 3) / 4;
+    let right_dead = (0..h).all(|y| {
+        fb[y * w + right_start..y * w + w]
+            .iter()
+            .all(|&p| (p & 0x00FF_FFFF) == 0)
+    });
+    let bottom_start = (h * 3) / 4;
+    let bottom_dead = (bottom_start..h).all(|y| {
+        fb[y * w..y * w + w]
+            .iter()
+            .all(|&p| (p & 0x00FF_FFFF) == 0)
+    });
+    right_dead || bottom_dead
+}

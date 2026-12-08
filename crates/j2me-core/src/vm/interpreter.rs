@@ -78,6 +78,46 @@ impl ExecutionObserver for NoopObserver {
     ) {}
 }
 
+pub enum NativeDispatchResult {
+    Continue(Option<JavaValue>),
+    Fallback,
+    Error(String),
+}
+
+pub trait NativeCallHandler {
+    const ENABLED: bool;
+    #[allow(clippy::too_many_arguments)]
+    fn try_handle(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        receiver: Option<ObjectId>,
+        args: &[JavaValue],
+        heap: &mut Heap,
+        class_loader: &mut ClassLoader,
+    ) -> NativeDispatchResult;
+}
+
+pub struct NoopNativeHandler;
+
+impl NativeCallHandler for NoopNativeHandler {
+    const ENABLED: bool = false;
+    #[inline(always)]
+    fn try_handle(
+        &mut self,
+        _class_name: &str,
+        _method_name: &str,
+        _descriptor: &str,
+        _receiver: Option<ObjectId>,
+        _args: &[JavaValue],
+        _heap: &mut Heap,
+        _class_loader: &mut ClassLoader,
+    ) -> NativeDispatchResult {
+        NativeDispatchResult::Fallback
+    }
+}
+
 pub struct Interpreter;
 
 impl Interpreter {
@@ -89,15 +129,43 @@ impl Interpreter {
         max_instructions: usize,
     ) -> StepResult {
         let mut noop = NoopObserver;
-        Self::step_slice_observed(thread, class_loader, heap, max_instructions, &mut noop)
+        let mut noop_native = NoopNativeHandler;
+        Self::step_slice_with_native(
+            thread,
+            class_loader,
+            heap,
+            max_instructions,
+            &mut noop,
+            &mut noop_native,
+        )
     }
 
+    #[inline]
     pub fn step_slice_observed<O: ExecutionObserver>(
         thread: &mut GreenThread,
         class_loader: &mut ClassLoader,
         heap: &mut Heap,
         max_instructions: usize,
         observer: &mut O,
+    ) -> StepResult {
+        let mut noop_native = NoopNativeHandler;
+        Self::step_slice_with_native(
+            thread,
+            class_loader,
+            heap,
+            max_instructions,
+            observer,
+            &mut noop_native,
+        )
+    }
+
+    pub fn step_slice_with_native<O: ExecutionObserver, N: NativeCallHandler>(
+        thread: &mut GreenThread,
+        class_loader: &mut ClassLoader,
+        heap: &mut Heap,
+        max_instructions: usize,
+        observer: &mut O,
+        native_handler: &mut N,
     ) -> StepResult {
         let mut executed = 0;
         macro_rules! pop_val {
@@ -138,11 +206,10 @@ impl Interpreter {
                 if let Some(m) = top_sync_m {
                     return StepResult::MonitorExit(m);
                 }
-                cached_code = None;
                 continue;
             }
 
-            let (instructions, pc) = {
+            let pc = {
                 let stack_len = thread.call_stack.len();
                 let Some(frame) = thread.call_stack.last_mut() else {
                     thread.state = ThreadState::Terminated;
@@ -151,17 +218,13 @@ impl Interpreter {
                 let pc = frame.pc;
                 frame.pc += 1;
                 let ptr = Arc::as_ptr(&frame.instructions) as usize;
-                let arc = match &cached_code {
-                    Some((len, p, arc)) if *len == stack_len && *p == ptr => Arc::clone(arc),
-                    _ => {
-                        let a = Arc::clone(&frame.instructions);
-                        cached_code = Some((stack_len, ptr, Arc::clone(&a)));
-                        a
-                    }
-                };
-                (arc, pc)
+                let cache_hit = matches!(&cached_code, Some((len, p, _)) if *len == stack_len && *p == ptr);
+                if !cache_hit {
+                    cached_code = Some((stack_len, ptr, Arc::clone(&frame.instructions)));
+                }
+                pc
             };
-            let Some(instr) = instructions.get(pc) else {
+            let Some(instr) = cached_code.as_ref().and_then(|(_, _, arc)| arc.get(pc)) else {
                 return StepResult::Error(format!("Bytecode PC {} out of bounds", pc));
             };
             executed += 1;
@@ -180,7 +243,6 @@ impl Interpreter {
                 } => match Self::check_and_trigger_clinit(thread, class_loader, cls) {
                     ClinitAction::Proceed => {}
                     ClinitAction::PushedFrames => {
-                        cached_code = None;
                         continue;
                     }
                     ClinitAction::YieldWait => {
@@ -1380,7 +1442,6 @@ impl Interpreter {
                     let ret_val = frame.pop().unwrap_or(JavaValue::Int(0));
                     let sync_m = frame.sync_monitor;
                     thread.call_stack.pop();
-                    cached_code = None;
                     if let Some(caller) = thread.call_stack.last_mut() {
                         caller.push(ret_val);
                         if let Some(m) = sync_m {
@@ -1401,7 +1462,6 @@ impl Interpreter {
                             class_loader.mark_initialized(&popped.class_name);
                         }
                     }
-                    cached_code = None;
                     if thread.call_stack.is_empty() {
                         if let Some(m) = sync_m {
                             thread.pending_monitor_releases.push(m);
@@ -1496,27 +1556,54 @@ impl Interpreter {
                     ref descriptor,
                 } => {
                     let param_count = parse_param_count(descriptor);
-                    let mut args = Vec::with_capacity(param_count);
-                    for _ in 0..param_count {
-                        let v = match frame.pop() {
+                    let mut small_args = [JavaValue::Int(0); 8];
+                    let mut extra_args = Vec::new();
+                    let args_slice: &mut [JavaValue] = if param_count <= 8 {
+                        &mut small_args[..param_count]
+                    } else {
+                        extra_args.resize(param_count, JavaValue::Int(0));
+                        &mut extra_args[..]
+                    };
+                    for i in (0..param_count).rev() {
+                        args_slice[i] = match frame.pop() {
                             Ok(v) => v,
                             Err(e) => return StepResult::Error(e),
                         };
-                        args.push(v);
                     }
-                    args.reverse();
 
                     // Check for native / stdlib interceptor
                     if let Some(method) =
                         class_loader.find_method(class_name, method_name, descriptor)
                     {
                         if method.is_native() {
+                            if N::ENABLED {
+                                match native_handler.try_handle(
+                                    &method.class_name,
+                                    method_name,
+                                    descriptor,
+                                    None,
+                                    args_slice,
+                                    heap,
+                                    class_loader,
+                                ) {
+                                    NativeDispatchResult::Continue(ret_opt) => {
+                                        if let Some(ret) = ret_opt {
+                                            if !descriptor.ends_with(")V") {
+                                                frame.push(ret);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    NativeDispatchResult::Error(e) => return StepResult::Error(e),
+                                    NativeDispatchResult::Fallback => {}
+                                }
+                            }
                             return StepResult::NativeCall {
                                 class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: None,
-                                args,
+                                args: args_slice.to_vec(),
                             };
                         }
                         // Spawn new Frame on thread call stack
@@ -1532,7 +1619,7 @@ impl Interpreter {
                         )
                         .with_method_id(method.method_id);
                         let mut local_idx = 0;
-                        for arg in args {
+                        for &arg in args_slice.iter() {
                             let takes_two =
                                 matches!(arg, JavaValue::Long(_) | JavaValue::Double(_));
                             new_frame.set_local(local_idx, arg);
@@ -1543,20 +1630,51 @@ impl Interpreter {
                         } else {
                             None
                         };
+                        if thread.call_stack.len() >= 2048 {
+                            let exc = heap.alloc_instance("java/lang/StackOverflowError");
+                            return Self::handle_athrow_observed(
+                                thread,
+                                heap,
+                                class_loader,
+                                exc,
+                                observer,
+                            );
+                        }
                         new_frame.sync_monitor = sync_monitor;
                         thread.call_stack.push(new_frame);
-                        cached_code = None;
                         if let Some(m) = sync_monitor {
                             return StepResult::MonitorEnter(m);
                         }
                     } else {
+                        if N::ENABLED {
+                            match native_handler.try_handle(
+                                class_name,
+                                method_name,
+                                descriptor,
+                                None,
+                                args_slice,
+                                heap,
+                                class_loader,
+                            ) {
+                                NativeDispatchResult::Continue(ret_opt) => {
+                                    if let Some(ret) = ret_opt {
+                                        if !descriptor.ends_with(")V") {
+                                            frame.push(ret);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                NativeDispatchResult::Error(e) => return StepResult::Error(e),
+                                NativeDispatchResult::Fallback => {}
+                            }
+                        }
                         // Native method not loaded via bytecode, dispatch to native bridge
                         return StepResult::NativeCall {
                             class_name: class_name.clone(),
                             method_name: method_name.clone(),
                             descriptor: descriptor.clone(),
                             receiver: None,
-                            args,
+                            args: args_slice.to_vec(),
                         };
                     }
                 }
@@ -1577,15 +1695,20 @@ impl Interpreter {
                     ..
                 } => {
                     let param_count = parse_param_count(descriptor);
-                    let mut args = Vec::with_capacity(param_count);
-                    for _ in 0..param_count {
-                        let v = match frame.pop() {
+                    let mut small_args = [JavaValue::Int(0); 8];
+                    let mut extra_args = Vec::new();
+                    let args_slice: &mut [JavaValue] = if param_count <= 8 {
+                        &mut small_args[..param_count]
+                    } else {
+                        extra_args.resize(param_count, JavaValue::Int(0));
+                        &mut extra_args[..]
+                    };
+                    for i in (0..param_count).rev() {
+                        args_slice[i] = match frame.pop() {
                             Ok(v) => v,
                             Err(e) => return StepResult::Error(e),
                         };
-                        args.push(v);
                     }
-                    args.reverse();
 
                     let receiver = match frame.pop_ref() {
                         Ok(Some(id)) => id,
@@ -1607,36 +1730,69 @@ impl Interpreter {
                         Err(e) => return StepResult::Error(e),
                     };
 
-                    // Dynamic dispatch if virtual / interface
-                    let actual_class = match heap.get(receiver) {
-                        Some(crate::heap::object::ObjectData::Instance(inst)) => {
-                            inst.class_name.clone()
-                        }
-                        Some(crate::heap::object::ObjectData::String(_)) => {
-                            "java/lang/String".to_string()
-                        }
-                        Some(crate::heap::object::ObjectData::Array(_)) => {
-                            "java/lang/Object".to_string()
-                        }
-                        None => class_name.clone(),
-                    };
+                    // Dynamic dispatch if virtual / interface (zero-alloc Cow borrow from heap)
+                    let target_class: std::borrow::Cow<'_, str> =
+                        if matches!(instr, Instruction::InvokeSpecial { .. }) {
+                            std::borrow::Cow::Borrowed(class_name.as_str())
+                        } else {
+                            match heap.get(receiver) {
+                                Some(crate::heap::object::ObjectData::Instance(inst)) => {
+                                    std::borrow::Cow::Borrowed(inst.class_name.as_str())
+                                }
+                                Some(crate::heap::object::ObjectData::String(_)) => {
+                                    std::borrow::Cow::Borrowed("java/lang/String")
+                                }
+                                Some(crate::heap::object::ObjectData::Array(_)) => {
+                                    std::borrow::Cow::Borrowed("java/lang/Object")
+                                }
+                                None => std::borrow::Cow::Borrowed(class_name.as_str()),
+                            }
+                        };
 
-                    let target_class = if matches!(instr, Instruction::InvokeSpecial { .. }) {
-                        class_name.as_str()
-                    } else {
-                        actual_class.as_str()
-                    };
-
-                    if let Some(method) =
-                        class_loader.find_method(target_class, method_name, descriptor)
+                    // JVMS §6.5 invokevirtual: private methods on the static target class are never overridden by subclasses.
+                    let resolved_method = if !matches!(instr, Instruction::InvokeSpecial { .. })
+                        && target_class.as_ref() != class_name.as_str()
                     {
+                        let static_m = class_loader.find_method(class_name, method_name, descriptor);
+                        if static_m.as_ref().is_some_and(|m| m.is_private()) {
+                            static_m
+                        } else {
+                            class_loader.find_method(&target_class, method_name, descriptor)
+                        }
+                    } else {
+                        class_loader.find_method(&target_class, method_name, descriptor)
+                    };
+
+                    if let Some(method) = resolved_method {
                         if method.is_native() {
+                            if N::ENABLED {
+                                match native_handler.try_handle(
+                                    &method.class_name,
+                                    method_name,
+                                    descriptor,
+                                    Some(receiver),
+                                    args_slice,
+                                    heap,
+                                    class_loader,
+                                ) {
+                                    NativeDispatchResult::Continue(ret_opt) => {
+                                        if let Some(ret) = ret_opt {
+                                            if !descriptor.ends_with(")V") {
+                                                frame.push(ret);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    NativeDispatchResult::Error(e) => return StepResult::Error(e),
+                                    NativeDispatchResult::Fallback => {}
+                                }
+                            }
                             return StepResult::NativeCall {
                                 class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: Some(receiver),
-                                args,
+                                args: args_slice.to_vec(),
                             };
                         }
                         let mut new_frame = Frame::new(
@@ -1652,7 +1808,7 @@ impl Interpreter {
                         .with_method_id(method.method_id);
                         new_frame.set_local(0, JavaValue::Object(Some(receiver)));
                         let mut local_idx = 1;
-                        for arg in args {
+                        for &arg in args_slice.iter() {
                             let takes_two =
                                 matches!(arg, JavaValue::Long(_) | JavaValue::Double(_));
                             new_frame.set_local(local_idx, arg);
@@ -1670,19 +1826,51 @@ impl Interpreter {
                         } else {
                             None
                         };
+                        if thread.call_stack.len() >= 2048 {
+                            let exc = heap.alloc_instance("java/lang/StackOverflowError");
+                            return Self::handle_athrow_observed(
+                                thread,
+                                heap,
+                                class_loader,
+                                exc,
+                                observer,
+                            );
+                        }
                         new_frame.sync_monitor = sync_monitor;
                         thread.call_stack.push(new_frame);
-                        cached_code = None;
                         if let Some(m) = sync_monitor {
                             return StepResult::MonitorEnter(m);
                         }
                     } else {
+                        let owned_target = target_class.into_owned();
+                        if N::ENABLED {
+                            match native_handler.try_handle(
+                                &owned_target,
+                                method_name,
+                                descriptor,
+                                Some(receiver),
+                                args_slice,
+                                heap,
+                                class_loader,
+                            ) {
+                                NativeDispatchResult::Continue(ret_opt) => {
+                                    if let Some(ret) = ret_opt {
+                                        if !descriptor.ends_with(")V") {
+                                            frame.push(ret);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                NativeDispatchResult::Error(e) => return StepResult::Error(e),
+                                NativeDispatchResult::Fallback => {}
+                            }
+                        }
                         return StepResult::NativeCall {
-                            class_name: target_class.to_string(),
+                            class_name: owned_target,
                             method_name: method_name.clone(),
                             descriptor: descriptor.clone(),
                             receiver: Some(receiver),
-                            args,
+                            args: args_slice.to_vec(),
                         };
                     }
                 }
