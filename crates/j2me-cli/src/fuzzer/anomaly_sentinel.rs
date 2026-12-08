@@ -587,7 +587,14 @@ impl AnomalySentinel {
             return (SentinelVerdict::SplashLoopSuspicious, flags);
         }
 
-        if unique_scenes >= 3 && reactions > 0 {
+        // Require sustained multi-scene progression, multiple causal input reactions, and active
+        // framebuffer updates before awarding FullGameplayPass (menu-only navigation stays MenuReachedPass).
+        if ticks_executed >= 150
+            && unique_scenes >= 4
+            && reactions >= 3
+            && emu.context.framebuffer_changes_count >= 5
+            && self.max_non_black_pixels >= 500
+        {
             (SentinelVerdict::FullGameplayPass, flags)
         } else if unique_scenes >= 2 || reactions > 0 {
             (SentinelVerdict::MenuReachedPass, flags)

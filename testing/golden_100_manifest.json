@@ -9,7 +9,7 @@
     {
       "rank": 1,
       "game_id": "BecherCave-cz-se",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BecherCave-cz-se.jar",
+      "jar_path": "Games/BecherCave-cz-se.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -22,7 +22,7 @@
     {
       "rank": 2,
       "game_id": "BrickBubbleRev",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BrickBubbleRev.jar",
+      "jar_path": "Games/BrickBubbleRev.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -35,7 +35,7 @@
     {
       "rank": 3,
       "game_id": "HeroesLore-320x240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/HeroesLore-320x240.jar",
+      "jar_path": "Games/HeroesLore-320x240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -48,7 +48,7 @@
     {
       "rank": 4,
       "game_id": "LOC",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LOC.jar",
+      "jar_path": "Games/LOC.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -61,7 +61,7 @@
     {
       "rank": 5,
       "game_id": "FlynnsAdventures-DE-176",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FlynnsAdventures-DE-176.jar",
+      "jar_path": "Games/FlynnsAdventures-DE-176.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -74,7 +74,7 @@
     {
       "rank": 6,
       "game_id": "CaliforniaCircus",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CaliforniaCircus.jar",
+      "jar_path": "Games/CaliforniaCircus.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -87,7 +87,7 @@
     {
       "rank": 7,
       "game_id": "3DCrystal",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/3DCrystal.jar",
+      "jar_path": "Games/3DCrystal.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -100,7 +100,7 @@
     {
       "rank": 8,
       "game_id": "StarWarsBattleForTheRepublic-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/StarWarsBattleForTheRepublic-240.jar",
+      "jar_path": "Games/StarWarsBattleForTheRepublic-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -113,7 +113,7 @@
     {
       "rank": 9,
       "game_id": "CreepIs",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CreepIs.jar",
+      "jar_path": "Games/CreepIs.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -126,7 +126,7 @@
     {
       "rank": 10,
       "game_id": "LegendOfChiyanHeroicSoul-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LegendOfChiyanHeroicSoul-240.jar",
+      "jar_path": "Games/LegendOfChiyanHeroicSoul-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -139,7 +139,7 @@
     {
       "rank": 11,
       "game_id": "Mr.RacoonsTightropeAct",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mr.RacoonsTightropeAct.jar",
+      "jar_path": "Games/Mr.RacoonsTightropeAct.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -152,7 +152,7 @@
     {
       "rank": 12,
       "game_id": "TBlocks",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/TBlocks.jar",
+      "jar_path": "Games/TBlocks.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -165,7 +165,7 @@
     {
       "rank": 13,
       "game_id": "SantaLostGifts_K700-Rus",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SantaLostGifts_K700-Rus.jar",
+      "jar_path": "Games/SantaLostGifts_K700-Rus.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -178,7 +178,7 @@
     {
       "rank": 14,
       "game_id": "80sPinball-400",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/80sPinball-400.jar",
+      "jar_path": "Games/80sPinball-400.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -191,7 +191,7 @@
     {
       "rank": 15,
       "game_id": "Parthena_Castle",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Parthena_Castle.jar",
+      "jar_path": "Games/Parthena_Castle.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -204,7 +204,7 @@
     {
       "rank": 16,
       "game_id": "JacadoDice",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JacadoDice.jar",
+      "jar_path": "Games/JacadoDice.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -217,7 +217,7 @@
     {
       "rank": 17,
       "game_id": "JWeichiango",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JWeichiango.jar",
+      "jar_path": "Games/JWeichiango.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -230,7 +230,7 @@
     {
       "rank": 18,
       "game_id": "MonstersvsAliens",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MonstersvsAliens.jar",
+      "jar_path": "Games/MonstersvsAliens.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -243,7 +243,7 @@
     {
       "rank": 19,
       "game_id": "Pioo",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Pioo.jar",
+      "jar_path": "Games/Pioo.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -256,7 +256,7 @@
     {
       "rank": 20,
       "game_id": "BunnyShot-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BunnyShot-240.jar",
+      "jar_path": "Games/BunnyShot-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -269,7 +269,7 @@
     {
       "rank": 21,
       "game_id": "ShadowWarrior",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/ShadowWarrior.jar",
+      "jar_path": "Games/ShadowWarrior.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -282,7 +282,7 @@
     {
       "rank": 22,
       "game_id": "SilentScope3D",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SilentScope3D.jar",
+      "jar_path": "Games/SilentScope3D.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -295,7 +295,7 @@
     {
       "rank": 23,
       "game_id": "RealMadridFootball2010",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealMadridFootball2010.jar",
+      "jar_path": "Games/RealMadridFootball2010.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -308,7 +308,7 @@
     {
       "rank": 24,
       "game_id": "CasinoWar",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CasinoWar.jar",
+      "jar_path": "Games/CasinoWar.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -321,7 +321,7 @@
     {
       "rank": 25,
       "game_id": "Mina3",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mina3.jar",
+      "jar_path": "Games/Mina3.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -334,7 +334,7 @@
     {
       "rank": 26,
       "game_id": "BabeWatch",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BabeWatch.jar",
+      "jar_path": "Games/BabeWatch.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -347,7 +347,7 @@
     {
       "rank": 27,
       "game_id": "TetrisJordanKiang",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/TetrisJordanKiang.jar",
+      "jar_path": "Games/TetrisJordanKiang.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -360,7 +360,7 @@
     {
       "rank": 28,
       "game_id": "Heroesof3Kingdoms",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Heroesof3Kingdoms.jar",
+      "jar_path": "Games/Heroesof3Kingdoms.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -373,7 +373,7 @@
     {
       "rank": 29,
       "game_id": "M-Type-1.0",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/M-Type-1.0.jar",
+      "jar_path": "Games/M-Type-1.0.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -386,7 +386,7 @@
     {
       "rank": 30,
       "game_id": "FruitFactory2",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FruitFactory2.jar",
+      "jar_path": "Games/FruitFactory2.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -399,7 +399,7 @@
     {
       "rank": 31,
       "game_id": "DominateDeluxe",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DominateDeluxe.jar",
+      "jar_path": "Games/DominateDeluxe.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -412,7 +412,7 @@
     {
       "rank": 32,
       "game_id": "Argon-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Argon-240.jar",
+      "jar_path": "Games/Argon-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -425,7 +425,7 @@
     {
       "rank": 33,
       "game_id": "WildParty",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/WildParty.jar",
+      "jar_path": "Games/WildParty.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -438,7 +438,7 @@
     {
       "rank": 34,
       "game_id": "Chuzzle-N5200-160",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Chuzzle-N5200-160.jar",
+      "jar_path": "Games/Chuzzle-N5200-160.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -451,7 +451,7 @@
     {
       "rank": 35,
       "game_id": "SolarLegend-Trial",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SolarLegend-Trial.jar",
+      "jar_path": "Games/SolarLegend-Trial.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -464,7 +464,7 @@
     {
       "rank": 36,
       "game_id": "SpeedDevils-BW",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SpeedDevils-BW.jar",
+      "jar_path": "Games/SpeedDevils-BW.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -477,7 +477,7 @@
     {
       "rank": 37,
       "game_id": "DiamondRush-240-v1.0.3",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DiamondRush-240-v1.0.3.jar",
+      "jar_path": "Games/DiamondRush-240-v1.0.3.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -490,7 +490,7 @@
     {
       "rank": 38,
       "game_id": "RealFootball2008",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealFootball2008.jar",
+      "jar_path": "Games/RealFootball2008.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -503,7 +503,7 @@
     {
       "rank": 39,
       "game_id": "FerrariMonteCarloRacing",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FerrariMonteCarloRacing.jar",
+      "jar_path": "Games/FerrariMonteCarloRacing.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -516,7 +516,7 @@
     {
       "rank": 40,
       "game_id": "JerrytheCat",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JerrytheCat.jar",
+      "jar_path": "Games/JerrytheCat.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -529,7 +529,7 @@
     {
       "rank": 41,
       "game_id": "BambooDance",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BambooDance.jar",
+      "jar_path": "Games/BambooDance.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -542,7 +542,7 @@
     {
       "rank": 42,
       "game_id": "JackalClassic",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JackalClassic.jar",
+      "jar_path": "Games/JackalClassic.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -555,7 +555,7 @@
     {
       "rank": 43,
       "game_id": "MiniGolfChamp-176",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MiniGolfChamp-176.jar",
+      "jar_path": "Games/MiniGolfChamp-176.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -568,7 +568,7 @@
     {
       "rank": 44,
       "game_id": "AirForceSavetheCities",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/AirForceSavetheCities.jar",
+      "jar_path": "Games/AirForceSavetheCities.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -581,7 +581,7 @@
     {
       "rank": 45,
       "game_id": "MotoGP09-208",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MotoGP09-208.jar",
+      "jar_path": "Games/MotoGP09-208.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -594,7 +594,7 @@
     {
       "rank": 46,
       "game_id": "Dominion-128-1.4.1",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Dominion-128-1.4.1.jar",
+      "jar_path": "Games/Dominion-128-1.4.1.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -607,7 +607,7 @@
     {
       "rank": 47,
       "game_id": "PitfallJungle-alt",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/PitfallJungle-alt.jar",
+      "jar_path": "Games/PitfallJungle-alt.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -620,7 +620,7 @@
     {
       "rank": 48,
       "game_id": "GhostAttack208",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/GhostAttack208.jar",
+      "jar_path": "Games/GhostAttack208.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -633,7 +633,7 @@
     {
       "rank": 49,
       "game_id": "HzFreeCell",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/HzFreeCell.jar",
+      "jar_path": "Games/HzFreeCell.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -646,7 +646,7 @@
     {
       "rank": 50,
       "game_id": "Cheers",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Cheers.jar",
+      "jar_path": "Games/Cheers.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -659,7 +659,7 @@
     {
       "rank": 51,
       "game_id": "GalazerDeluxe",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/GalazerDeluxe.jar",
+      "jar_path": "Games/GalazerDeluxe.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -672,7 +672,7 @@
     {
       "rank": 52,
       "game_id": "SkippingStone",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SkippingStone.jar",
+      "jar_path": "Games/SkippingStone.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -685,7 +685,7 @@
     {
       "rank": 53,
       "game_id": "EscapeZolaman-128",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/EscapeZolaman-128.jar",
+      "jar_path": "Games/EscapeZolaman-128.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -698,7 +698,7 @@
     {
       "rank": 54,
       "game_id": "Bermuda",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Bermuda.jar",
+      "jar_path": "Games/Bermuda.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -711,7 +711,7 @@
     {
       "rank": 55,
       "game_id": "RebelPebble",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RebelPebble.jar",
+      "jar_path": "Games/RebelPebble.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -724,7 +724,7 @@
     {
       "rank": 56,
       "game_id": "Tronix",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Tronix.jar",
+      "jar_path": "Games/Tronix.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -737,7 +737,7 @@
     {
       "rank": 57,
       "game_id": "GradiusNeo",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/GradiusNeo.jar",
+      "jar_path": "Games/GradiusNeo.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -750,7 +750,7 @@
     {
       "rank": 58,
       "game_id": "Ultranaus",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Ultranaus.jar",
+      "jar_path": "Games/Ultranaus.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -763,7 +763,7 @@
     {
       "rank": 59,
       "game_id": "Chokeshin",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Chokeshin.jar",
+      "jar_path": "Games/Chokeshin.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -776,7 +776,7 @@
     {
       "rank": 60,
       "game_id": "SolitaireBW",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SolitaireBW.jar",
+      "jar_path": "Games/SolitaireBW.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -789,7 +789,7 @@
     {
       "rank": 61,
       "game_id": "Reversi_SalamonAndras",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Reversi_SalamonAndras.jar",
+      "jar_path": "Games/Reversi_SalamonAndras.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -802,7 +802,7 @@
     {
       "rank": 62,
       "game_id": "ThunderRacing-176",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/ThunderRacing-176.jar",
+      "jar_path": "Games/ThunderRacing-176.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -815,7 +815,7 @@
     {
       "rank": 63,
       "game_id": "4x4ExtremeRallyWorldTour",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/4x4ExtremeRallyWorldTour.jar",
+      "jar_path": "Games/4x4ExtremeRallyWorldTour.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -828,7 +828,7 @@
     {
       "rank": 64,
       "game_id": "MonkeyMadness",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MonkeyMadness.jar",
+      "jar_path": "Games/MonkeyMadness.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -841,7 +841,7 @@
     {
       "rank": 65,
       "game_id": "SantasCause",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SantasCause.jar",
+      "jar_path": "Games/SantasCause.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -854,7 +854,7 @@
     {
       "rank": 66,
       "game_id": "Racing_Fever_(Sumea_Interactive_Ltd.)_(v1.0)",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Racing_Fever_(Sumea_Interactive_Ltd.)_(v1.0).jar",
+      "jar_path": "Games/Racing_Fever_(Sumea_Interactive_Ltd.)_(v1.0).jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -867,7 +867,7 @@
     {
       "rank": 67,
       "game_id": "IronStream",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/IronStream.jar",
+      "jar_path": "Games/IronStream.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -880,7 +880,7 @@
     {
       "rank": 68,
       "game_id": "ToxicTerror-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/ToxicTerror-240.jar",
+      "jar_path": "Games/ToxicTerror-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -893,7 +893,7 @@
     {
       "rank": 69,
       "game_id": "MountainsOfPharaoh",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MountainsOfPharaoh.jar",
+      "jar_path": "Games/MountainsOfPharaoh.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -906,7 +906,7 @@
     {
       "rank": 70,
       "game_id": "AndyMcNabsEnigmaForceTheRegiment",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/AndyMcNabsEnigmaForceTheRegiment.jar",
+      "jar_path": "Games/AndyMcNabsEnigmaForceTheRegiment.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -919,7 +919,7 @@
     {
       "rank": 71,
       "game_id": "Capture",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Capture.jar",
+      "jar_path": "Games/Capture.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -932,7 +932,7 @@
     {
       "rank": 72,
       "game_id": "MicroCounterStrike-CounterAttack",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MicroCounterStrike-CounterAttack.jar",
+      "jar_path": "Games/MicroCounterStrike-CounterAttack.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -945,7 +945,7 @@
     {
       "rank": 73,
       "game_id": "ChessMaster-sie-132",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/ChessMaster-sie-132.jar",
+      "jar_path": "Games/ChessMaster-sie-132.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -958,7 +958,7 @@
     {
       "rank": 74,
       "game_id": "DLTrialChallenge",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DLTrialChallenge.jar",
+      "jar_path": "Games/DLTrialChallenge.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -971,7 +971,7 @@
     {
       "rank": 75,
       "game_id": "HoopStar",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/HoopStar.jar",
+      "jar_path": "Games/HoopStar.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -984,7 +984,7 @@
     {
       "rank": 76,
       "game_id": "BoulderDash128",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BoulderDash128.jar",
+      "jar_path": "Games/BoulderDash128.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -997,7 +997,7 @@
     {
       "rank": 77,
       "game_id": "GodOfWarBetrayal-240",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/GodOfWarBetrayal-240.jar",
+      "jar_path": "Games/GodOfWarBetrayal-240.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1010,7 +1010,7 @@
     {
       "rank": 78,
       "game_id": "RussianBlackJack",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RussianBlackJack.jar",
+      "jar_path": "Games/RussianBlackJack.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1023,7 +1023,7 @@
     {
       "rank": 79,
       "game_id": "BamBam",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BamBam.jar",
+      "jar_path": "Games/BamBam.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1036,7 +1036,7 @@
     {
       "rank": 80,
       "game_id": "PocketGlider-208",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/PocketGlider-208.jar",
+      "jar_path": "Games/PocketGlider-208.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1049,7 +1049,7 @@
     {
       "rank": 81,
       "game_id": "LooseControl",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LooseControl.jar",
+      "jar_path": "Games/LooseControl.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -1062,7 +1062,7 @@
     {
       "rank": 82,
       "game_id": "Football-Motorola",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Football-Motorola.jar",
+      "jar_path": "Games/Football-Motorola.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1075,7 +1075,7 @@
     {
       "rank": 83,
       "game_id": "StalkNShoot-128",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/StalkNShoot-128.jar",
+      "jar_path": "Games/StalkNShoot-128.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1088,7 +1088,7 @@
     {
       "rank": 84,
       "game_id": "TombRaiderElixirOfLife",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/TombRaiderElixirOfLife.jar",
+      "jar_path": "Games/TombRaiderElixirOfLife.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1101,7 +1101,7 @@
     {
       "rank": 85,
       "game_id": "ProPinballTimeshock",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/ProPinballTimeshock.jar",
+      "jar_path": "Games/ProPinballTimeshock.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -1114,7 +1114,7 @@
     {
       "rank": 86,
       "game_id": "SunTris",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/SunTris.jar",
+      "jar_path": "Games/SunTris.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1127,7 +1127,7 @@
     {
       "rank": 87,
       "game_id": "BubbleBobble",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BubbleBobble.jar",
+      "jar_path": "Games/BubbleBobble.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1140,7 +1140,7 @@
     {
       "rank": 88,
       "game_id": "Meteos",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Meteos.jar",
+      "jar_path": "Games/Meteos.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1153,7 +1153,7 @@
     {
       "rank": 89,
       "game_id": "StarMarine",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/StarMarine.jar",
+      "jar_path": "Games/StarMarine.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1166,7 +1166,7 @@
     {
       "rank": 90,
       "game_id": "FireEmblemChallenge",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FireEmblemChallenge.jar",
+      "jar_path": "Games/FireEmblemChallenge.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 3,
@@ -1179,7 +1179,7 @@
     {
       "rank": 91,
       "game_id": "PinballReactor",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/PinballReactor.jar",
+      "jar_path": "Games/PinballReactor.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1192,7 +1192,7 @@
     {
       "rank": 92,
       "game_id": "Underground3D-160",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Underground3D-160.jar",
+      "jar_path": "Games/Underground3D-160.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1205,7 +1205,7 @@
     {
       "rank": 93,
       "game_id": "CareBearsPairs",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CareBearsPairs.jar",
+      "jar_path": "Games/CareBearsPairs.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1218,7 +1218,7 @@
     {
       "rank": 94,
       "game_id": "RacingFeverGT",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RacingFeverGT.jar",
+      "jar_path": "Games/RacingFeverGT.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1231,7 +1231,7 @@
     {
       "rank": 95,
       "game_id": "snakesio2-176",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/snakesio2-176.jar",
+      "jar_path": "Games/snakesio2-176.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1244,7 +1244,7 @@
     {
       "rank": 96,
       "game_id": "TheLostSpaceman",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/TheLostSpaceman.jar",
+      "jar_path": "Games/TheLostSpaceman.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1257,7 +1257,7 @@
     {
       "rank": 97,
       "game_id": "Allods-176",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Allods-176.jar",
+      "jar_path": "Games/Allods-176.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1270,7 +1270,7 @@
     {
       "rank": 98,
       "game_id": "WorldSoccer2006",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/WorldSoccer2006.jar",
+      "jar_path": "Games/WorldSoccer2006.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 5,
@@ -1283,7 +1283,7 @@
     {
       "rank": 99,
       "game_id": "TubbyBirds2-K500i-160",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/TubbyBirds2-K500i-160.jar",
+      "jar_path": "Games/TubbyBirds2-K500i-160.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,
@@ -1296,7 +1296,7 @@
     {
       "rank": 100,
       "game_id": "GianaSisters",
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/GianaSisters.jar",
+      "jar_path": "Games/GianaSisters.jar",
       "verdict": "FullGameplayPass",
       "ticks": 150,
       "unique_scenes": 4,

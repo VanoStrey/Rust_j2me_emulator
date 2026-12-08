@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: Run agent_check.sh (docs, static guards, clippy, wasm32, unit & integration tests)
+        run: ./scripts/agent_check.sh
+      - name: Build release WASM artifact
+        run: cargo build --release --target wasm32-unknown-unknown -p j2me-wasm
+      - name: Validate Golden 100 manifest & portable paths
+        run: ./scripts/verify_golden_100.sh
