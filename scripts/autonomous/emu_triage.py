@@ -166,6 +166,7 @@ def build_triage_queue(
     clusters_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     api_present_titles: dict[str, set[str]] = defaultdict(set)
+    api_invoked_titles: dict[str, set[str]] = defaultdict(set)
     api_fail_path_titles: dict[str, set[str]] = defaultdict(set)
     api_causal_titles: dict[str, set[str]] = defaultdict(set)
 
@@ -188,6 +189,8 @@ def build_triage_queue(
         if sha in fingerprints:
             for sig in fingerprints[sha].get("required_methods", []):
                 api_present_titles[str(sig)].add(title_key)
+        for sig in rec.get("invoked_apis", []):
+            api_invoked_titles[str(sig)].add(title_key)
 
         key = str(rec.get("root_cause_key", "PASS"))
         if fclass != "Pass" and key != "PASS":
@@ -284,27 +287,49 @@ def build_triage_queue(
     for idx, c in enumerate(ranked_clusters, start=1):
         c["cluster_id"] = f"C-{idx:03d}"
 
-    all_apis = set(api_causal_titles) | set(api_fail_path_titles) | set(api_present_titles)
+    all_apis = (
+        set(api_causal_titles)
+        | set(api_fail_path_titles)
+        | set(api_invoked_titles)
+        | set(api_present_titles)
+    )
     api_impact = []
+    api_attribution_counts: dict[str, int] = defaultdict(int)
     for api in all_apis:
         c_cnt = len(api_causal_titles.get(api, set()))
         f_cnt = len(api_fail_path_titles.get(api, set()))
+        i_cnt = len(api_invoked_titles.get(api, set()))
         p_cnt = len(api_present_titles.get(api, set()))
-        if c_cnt == 0 and f_cnt == 0:
-            continue
-        score = round(c_cnt * 10.0 + f_cnt * 5.0 + p_cnt * 0.2, 2)
-        level = "CAUSAL_DEFECT" if c_cnt > 0 else "ON_FAIL_PATH"
+        score = round(c_cnt * 10.0 + f_cnt * 5.0 + i_cnt * 1.0 + p_cnt * 0.1, 2)
+        if c_cnt > 0:
+            level = "CAUSAL_DEFECT"
+        elif f_cnt > 0:
+            level = "ON_FAIL_PATH"
+        elif i_cnt > 0:
+            level = "INVOKED"
+        else:
+            level = "PRESENT"
+        api_attribution_counts[level] += 1
         api_impact.append(
             {
                 "api": api,
                 "attribution_level": level,
                 "causal_titles": c_cnt,
                 "on_fail_path_titles": f_cnt,
+                "invoked_titles": i_cnt,
                 "present_titles": p_cnt,
                 "impact_score": score,
             }
         )
-    api_impact.sort(key=lambda x: (-x["impact_score"], -x["causal_titles"], x["api"]))
+    api_impact.sort(
+        key=lambda x: (
+            -x["impact_score"],
+            -x["causal_titles"],
+            -x["on_fail_path_titles"],
+            -x["invoked_titles"],
+            x["api"],
+        )
+    )
 
     return {
         "schema_version": 2,
@@ -316,9 +341,10 @@ def build_triage_queue(
         "stage_counts": dict(sorted(stage_counts.items())),
         "l7_audio_counts": dict(sorted(l7_audio_counts.items())),
         "l8_rms_counts": dict(sorted(l8_rms_counts.items())),
+        "api_attribution_counts": dict(sorted(api_attribution_counts.items())),
         "total_clusters": len(ranked_clusters),
         "systemic_clusters": sum(1 for c in ranked_clusters if c["systemic_eligible"]),
-        "api_impact_ranking": api_impact[:30],
+        "api_impact_ranking": api_impact[:50],
         "clusters": ranked_clusters,
     }
 
@@ -367,16 +393,16 @@ def render_markdown_report(queue: dict[str, Any], top_n: int = 25) -> str:
         lines.extend(
             [
                 "",
-                "## Top Systemic API Impact Ranking",
+                "## Top Systemic API Impact Ranking (4-Level Attribution)",
                 "",
-                "| API | Attribution | Causal Titles | On-Fail-Path | Static Present | Score |",
-                "|---|---|---:|---:|---:|---:|",
+                "| API | Attribution | Causal | On-Fail-Path | Invoked | Present | Score |",
+                "|---|---|---:|---:|---:|---:|---:|",
             ]
         )
         for a in queue["api_impact_ranking"][:15]:
             lines.append(
                 f"| `{a['api']}` | `{a['attribution_level']}` | {a['causal_titles']} | "
-                f"{a['on_fail_path_titles']} | {a['present_titles']} | **{a['impact_score']:.1f}** |"
+                f"{a['on_fail_path_titles']} | {a.get('invoked_titles', 0)} | {a['present_titles']} | **{a['impact_score']:.1f}** |"
             )
 
     lines.extend(

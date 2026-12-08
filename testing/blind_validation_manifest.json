@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "locked_before_run": true,
+  "roms": [
+    {"slug": "BounceTales-240", "jar_path": "Games/BounceTales-240.jar", "group": "positive_control", "expected_l6": true, "rationale": "Verified gameplay progression (Nov 9 audit + G-07)"},
+    {"slug": "GravityDefied-SonicRacerMod", "jar_path": "Games/GravityDefied-SonicRacerMod.jar", "group": "positive_control", "expected_l6": true, "rationale": "Verified gameplay progression (Gravity Defied engine)"},
+    {"slug": "DoomRPG", "jar_path": "Games/DoomRPG.jar", "group": "positive_control", "expected_l6": true, "rationale": "Verified gameplay progression (Nov 9 audit)"},
+    {"slug": "TetraBall", "jar_path": "Games/TetraBall.jar", "group": "positive_control", "expected_l6": true, "rationale": "Verified menu->gameplay via FullCn Command Menu"},
+    {"slug": "BrickBubbleRev", "jar_path": "Games/BrickBubbleRev.jar", "group": "positive_control", "expected_l6": true, "rationale": "Golden 100 rank #2 gameplay"},
+
+    {"slug": "LegendOfChiyanHeroicSoul-240", "jar_path": "Games/LegendOfChiyanHeroicSoul-240.jar", "group": "borderline", "expected_l6": false, "rationale": "MenuReachedPass only under deterministic seed 42"},
+    {"slug": "CastlevaniaAoS", "jar_path": "Games/CastlevaniaAoS.jar", "group": "borderline", "expected_l6": false, "rationale": "Nov 9 audit: INPUT_SMOKE / menu-only"},
+    {"slug": "HeroesLore-320x240", "jar_path": "Games/HeroesLore-320x240.jar", "group": "borderline", "expected_l6": false, "rationale": "Nov 9 audit: menu/character select without level progression"},
+    {"slug": "Allods-176", "jar_path": "Games/Allods-176.jar", "group": "borderline", "expected_l6": false, "rationale": "Nov 9 audit: INPUT_SMOKE / menu-only"},
+    {"slug": "HeroOfSparta", "jar_path": "Games/HeroOfSparta.jar", "group": "borderline", "expected_l6": false, "rationale": "Reaches Gameloft splash/title menu in 250-300 ticks"},
+
+    {"slug": "HeroOfSparta-480", "jar_path": "Games/HeroOfSparta-480.jar", "group": "negative_control", "expected_l6": false, "rationale": "Known SilentExceptionLoop at tick 18"},
+    {"slug": "300", "jar_path": "Games/300.jar", "group": "negative_control", "expected_l6": false, "rationale": "Known BlackScreen in 7292-ROM sweep"},
+    {"slug": "3DFruitPark", "jar_path": "Games/3DFruitPark.jar", "group": "negative_control", "expected_l6": false, "rationale": "Known BlackScreen in 7292-ROM sweep"},
+    {"slug": "Akalabeth", "jar_path": "Games/Akalabeth.jar", "group": "negative_control", "expected_l6": false, "rationale": "Known FatalGuestException in 7292-ROM sweep"}
+  ]
+}
