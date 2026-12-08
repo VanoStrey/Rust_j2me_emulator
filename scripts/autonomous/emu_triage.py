@@ -121,11 +121,30 @@ def load_prod_signals(signals_dir: Path, window_days: int = 30) -> dict[str, dic
     return per_slug
 
 
+def load_fingerprints(fp_jsonl: Path | None) -> dict[str, dict[str, Any]]:
+    fps: dict[str, dict[str, Any]] = {}
+    if not fp_jsonl or not fp_jsonl.exists():
+        return fps
+    for line in fp_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        sha = str(obj.get("jar_sha256", ""))
+        if sha:
+            fps[sha] = obj
+    return fps
+
+
 def build_triage_queue(
     bench_jsonl: Path,
     archive_map: dict[str, str],
     prod_signals: dict[str, dict[str, int]],
     min_unique_titles: int,
+    fingerprints: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     for line in bench_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -137,18 +156,48 @@ def build_triage_queue(
         except Exception:
             continue
 
+    fingerprints = fingerprints or {}
     total_roms = len(records)
     verdict_counts: dict[str, int] = defaultdict(int)
     failure_class_counts: dict[str, int] = defaultdict(int)
+    stage_counts: dict[str, int] = defaultdict(int)
+    l7_audio_counts: dict[str, int] = defaultdict(int)
+    l8_rms_counts: dict[str, int] = defaultdict(int)
     clusters_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    api_present_titles: dict[str, set[str]] = defaultdict(set)
+    api_fail_path_titles: dict[str, set[str]] = defaultdict(set)
+    api_causal_titles: dict[str, set[str]] = defaultdict(set)
 
     for rec in records:
         verdict_counts[str(rec.get("verdict", "UNKNOWN"))] += 1
         fclass = str(rec.get("failure_class", "Pass"))
         failure_class_counts[fclass] += 1
+        stage = str(rec.get("stage_reached") or "")
+        if stage:
+            stage_counts[stage] += 1
+        l7 = str(rec.get("l7_audio") or "")
+        if l7:
+            l7_audio_counts[l7] += 1
+        l8 = str(rec.get("l8_rms") or "")
+        if l8:
+            l8_rms_counts[l8] += 1
+
+        title_key = str(rec.get("normalized_title") or rec.get("slug"))
+        sha = str(rec.get("jar_sha256", ""))
+        if sha in fingerprints:
+            for sig in fingerprints[sha].get("required_methods", []):
+                api_present_titles[str(sig)].add(title_key)
+
         key = str(rec.get("root_cause_key", "PASS"))
         if fclass != "Pass" and key != "PASS":
             clusters_raw[key].append(rec)
+            last_nat = rec.get("last_native_call")
+            if last_nat:
+                api_fail_path_titles[str(last_nat)].add(title_key)
+            for item in rec.get("unhandled_natives", []):
+                if isinstance(item, (list, tuple)) and item:
+                    api_causal_titles[str(item[0])].add(title_key)
 
     ranked_clusters: list[dict[str, Any]] = []
     for root_cause_key, items in clusters_raw.items():
@@ -194,8 +243,11 @@ def build_triage_queue(
             {
                 "slug": r.get("slug"),
                 "jar_path": r.get("jar_path"),
+                "stage_reached": r.get("stage_reached"),
                 "verdict": r.get("verdict"),
                 "wall_ms": r.get("wall_ms"),
+                "replay_path": r.get("replay_path"),
+                "trace_path": r.get("trace_path"),
                 "summary": r.get("summary"),
             }
             for r in reps[:5]
@@ -232,15 +284,41 @@ def build_triage_queue(
     for idx, c in enumerate(ranked_clusters, start=1):
         c["cluster_id"] = f"C-{idx:03d}"
 
+    all_apis = set(api_causal_titles) | set(api_fail_path_titles) | set(api_present_titles)
+    api_impact = []
+    for api in all_apis:
+        c_cnt = len(api_causal_titles.get(api, set()))
+        f_cnt = len(api_fail_path_titles.get(api, set()))
+        p_cnt = len(api_present_titles.get(api, set()))
+        if c_cnt == 0 and f_cnt == 0:
+            continue
+        score = round(c_cnt * 10.0 + f_cnt * 5.0 + p_cnt * 0.2, 2)
+        level = "CAUSAL_DEFECT" if c_cnt > 0 else "ON_FAIL_PATH"
+        api_impact.append(
+            {
+                "api": api,
+                "attribution_level": level,
+                "causal_titles": c_cnt,
+                "on_fail_path_titles": f_cnt,
+                "present_titles": p_cnt,
+                "impact_score": score,
+            }
+        )
+    api_impact.sort(key=lambda x: (-x["impact_score"], -x["causal_titles"], x["api"]))
+
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_unix": int(time.time()),
         "source_bench_jsonl": str(bench_jsonl),
         "total_roms": total_roms,
         "verdict_counts": dict(sorted(verdict_counts.items())),
         "failure_class_counts": dict(sorted(failure_class_counts.items())),
+        "stage_counts": dict(sorted(stage_counts.items())),
+        "l7_audio_counts": dict(sorted(l7_audio_counts.items())),
+        "l8_rms_counts": dict(sorted(l8_rms_counts.items())),
         "total_clusters": len(ranked_clusters),
         "systemic_clusters": sum(1 for c in ranked_clusters if c["systemic_eligible"]),
+        "api_impact_ranking": api_impact[:30],
         "clusters": ranked_clusters,
     }
 
@@ -271,6 +349,35 @@ def render_markdown_report(queue: dict[str, Any], top_n: int = 25) -> str:
     )
     for k, v in queue["failure_class_counts"].items():
         lines.append(f"| `{k}` | {v} |")
+
+    if queue.get("stage_counts"):
+        lines.extend(
+            [
+                "",
+                "## Compatibility Stage Breakdown (L0..L6)",
+                "",
+                "| Stage | Count |",
+                "|---|---:|",
+            ]
+        )
+        for k, v in queue["stage_counts"].items():
+            lines.append(f"| `{k}` | {v} |")
+
+    if queue.get("api_impact_ranking"):
+        lines.extend(
+            [
+                "",
+                "## Top Systemic API Impact Ranking",
+                "",
+                "| API | Attribution | Causal Titles | On-Fail-Path | Static Present | Score |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+        )
+        for a in queue["api_impact_ranking"][:15]:
+            lines.append(
+                f"| `{a['api']}` | `{a['attribution_level']}` | {a['causal_titles']} | "
+                f"{a['on_fail_path_titles']} | {a['present_titles']} | **{a['impact_score']:.1f}** |"
+            )
 
     lines.extend(
         [
@@ -324,6 +431,11 @@ def main() -> int:
         default=3,
         help="Minimum unique titles for a cluster to be marked systemic_eligible (unless prod signal present)",
     )
+    parser.add_argument(
+        "--fingerprints",
+        default=None,
+        help="Optional per-ROM Compatibility Fingerprints JSONL from `j2me-cli scan-apis --fingerprints-out`",
+    )
     args = parser.parse_args()
 
     bench_path = Path(args.bench)
@@ -333,7 +445,14 @@ def main() -> int:
 
     archive_map = load_archive_filename_map(Path(args.archive_index))
     prod_signals = load_prod_signals(Path(args.signals_dir))
-    queue = build_triage_queue(bench_path, archive_map, prod_signals, args.min_unique_titles)
+    fps = load_fingerprints(Path(args.fingerprints)) if args.fingerprints else {}
+    queue = build_triage_queue(
+        bench_path,
+        archive_map,
+        prod_signals,
+        args.min_unique_titles,
+        fingerprints=fps,
+    )
 
     out_json = Path(args.out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)

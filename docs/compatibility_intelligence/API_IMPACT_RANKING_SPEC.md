@@ -59,9 +59,15 @@ Currently `clustering.rs` (`L33-37`) shares classification duties with a duplica
 
 ---
 
-## 3. API Impact Ranking Formula
+## 3. API Impact Ranking Formula & 4-Level Attribution
 
-Rank every candidate systemic issue / API defect using deduplicated `normalized_title` counts (never raw duplicate JAR variants):
+Static presence in bytecode MUST NOT be treated as proof of a compatibility defect. Every API dependency is tracked across 4 attribution levels:
+1. **`PRESENT`**: Referenced in JAR constant pool (`MethodRef` / `InterfaceMethodRef` / `FieldRef`).
+2. **`INVOKED`**: Actually executed at runtime during dynamic runs.
+3. **`ON_FAIL_PATH`**: Observed in `recent_native_calls` / `last_native_call` / call stack immediately prior to a failure below `L6`.
+4. **`CAUSAL_DEFECT`**: Directly identified as `unhandled_native` or confirmed by reproducer / differential oracle as the cause of failure.
+
+Rank every candidate systemic issue / API defect using deduplicated `normalized_title` counts (never raw duplicate JAR variants), weighting by attribution level (`CAUSAL_DEFECT = 1.0`, `ON_FAIL_PATH = 0.7`, `INVOKED = 0.3`, `PRESENT = 0.05`):
 
 $$\text{Priority} = \frac{\text{AffectedTitles} \times \text{SeverityWeight} \times \text{Confidence}}{\text{EstimatedFixCost}} + \text{ProdSignalBonus}$$
 

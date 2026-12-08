@@ -17,8 +17,14 @@
    - Prefer local headless JVM (`java -jar .../freej2me.jar`, `org.recompile.freej2me.HeadlessRunner`) over CheerpJ CDN for speed and offline determinism.
    - Support optional secondary oracles (`phoneME Feature`, `MicroEmulator`) behind a common adapter interface (`run(jar, profile, replay_events) -> OracleTrace`).
    - Remove all hardcoded `/Users/foolvan/...` and `/Applications/Google Chrome.app` paths; resolve via env vars (`FREEJ2ME_JAR`, `JAVA_BIN`, `CHROME_BIN`).
-2. **Multi-Signal Comparison Matrix**:
-   | Signal | Comparison Method | Caveats / Tolerance |
+2. **Multi-Signal Comparison Matrix & Confidence Tiers**:
+   Every comparison output MUST carry a confidence tier reflecting device-profile and implementation compatibility:
+   - **`EXACT`**: Identical spec contract and comparable conditions (e.g., CLDC math/string, RMS byte payloads, uncaught `NoSuchMethodError`).
+   - **`NORMALIZED`**: Implementation differences are expected and normalized (e.g., font metrics, anti-aliasing, frame timing).
+   - **`ADVISORY`**: Diagnostic hint only (e.g., MIDI audio synthesis amplitude, Nokia/Siemens vendor quirks).
+   - **`INCOMPARABLE`**: Reference runtime lacks the profile/API (e.g., unsupported M3G/MascotCapsule or vendor-locked JAR).
+
+   | Signal | Comparison Method | Default Tier / Caveats |
    |---|---|---|
    | **Lifecycle & Stage (`L0..L5`)** | Compare `startApp` completion, active `Displayable` transitions, clean exit vs crash | Account for vendor `DeviceProfile` differences |
    | **Exceptions / Missing APIs** | Compare uncaught exceptions & `NoSuchMethodError` | If FreeJ2ME + phoneME pass and Rust throws `NoSuchMethodError` -> high-confidence `MISSING_API` |

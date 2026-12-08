@@ -42,9 +42,22 @@
      - `anti_cheat_diff.py` checks **both** modified tracked files (`git diff`) and **all untracked files** (`git ls-files --others --exclude-standard`), plus multi-line empty/constant stub blocks in `crates/j2me-stdlib/src/`.
 3. **Single-Writer Lock on `NativeBridge`**: Never run two `Implementation Engineer` agents concurrently on `crates/j2me-stdlib/src/bridge/dispatch/`.
 
+4. **Human-Gated Merge Policy (No Auto-Merge to `main`)**: Agents MUST NOT automatically merge fixes into `main`. All fixes land in isolated branches/worktrees for human review until at least **10 consecutive** end-to-end cycles (`detection -> reproducer -> hypothesis -> fix -> independent QA`) pass cleanly without regressions.
+
 ---
 
-## 4. MacBook Air M2 (8 GiB RAM) Resource Governance
+## 4. Agent Quality & Efficiency Metrics (Proposal)
+
+Track per-cycle agent telemetry to ensure engineering throughput rather than busywork:
+- `hypothesis_confirmation_rate`: % of `Runtime Investigator` root-cause hypotheses confirmed by `Implementation Engineer` + `Adversarial QA`.
+- `fix_acceptance_rate`: % of candidate patches passing `Independent Adversarial QA` on first submission.
+- `regressions_per_fix`: count of Golden / corpus stage regressions introduced per merged fix.
+- `roms_stage_improved_count`: net ROMs transitioning `L(k) -> L(k+1)` per accepted fix.
+- `cost_per_accepted_fix`: wall-clock duration and token budget spent per accepted fix.
+
+---
+
+## 5. MacBook Air M2 (8 GiB RAM) Resource Governance
 
 - **Default Concurrency**: Set default `--jobs 2` (max `3`) for `j2me-cli bench`, `build_golden_suite.py`, `emu_verify.py`, and `autopilot_loop.py` on 8 GiB hosts.
 - **Cargo Build Budget**: Cap `CARGO_BUILD_JOBS=2` during autonomous `agent_check.sh` / release builds when concurrent workers or browser/JVM processes are active.

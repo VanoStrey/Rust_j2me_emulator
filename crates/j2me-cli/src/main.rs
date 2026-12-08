@@ -90,7 +90,7 @@ fn main() {
             )),
             manifest_path: None,
             out_jsonl: std::path::PathBuf::from("artifacts/bench_results.jsonl"),
-            jobs: 8,
+            jobs: 2,
             limit: None,
             offset: 0,
             ticks: 300,
@@ -336,8 +336,9 @@ fn main() {
     if args.len() > 1 && args[1] == "scan-apis" {
         let mut dir = "/Users/foolvan/Desktop/j2me_market/roms/Games".to_string();
         let mut recursive = false;
-        let mut jobs: usize = 8;
+        let mut jobs: usize = 2;
         let mut out_json: Option<String> = None;
+        let mut fingerprints_out: Option<String> = None;
         let mut idx = 2;
         while idx < args.len() {
             match args[idx].as_str() {
@@ -346,11 +347,15 @@ fn main() {
                     idx += 1;
                 }
                 "--jobs" | "-j" if idx + 1 < args.len() => {
-                    jobs = args[idx + 1].parse().unwrap_or(8).max(1);
+                    jobs = args[idx + 1].parse().unwrap_or(2).max(1);
                     idx += 2;
                 }
                 "--out" if idx + 1 < args.len() => {
                     out_json = Some(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--fingerprints-out" if idx + 1 < args.len() => {
+                    fingerprints_out = Some(args[idx + 1].clone());
                     idx += 2;
                 }
                 other if !other.starts_with('-') => {
@@ -362,7 +367,13 @@ fn main() {
                 }
             }
         }
-        if let Err(e) = fuzzer::api_scanner::run_scan_apis(&dir, recursive, jobs, out_json.as_deref()) {
+        if let Err(e) = fuzzer::api_scanner::run_scan_apis(
+            &dir,
+            recursive,
+            jobs,
+            out_json.as_deref(),
+            fingerprints_out.as_deref(),
+        ) {
             eprintln!("[FATAL] scan-apis error: {}", e);
             std::process::exit(1);
         }

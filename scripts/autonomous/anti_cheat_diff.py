@@ -51,6 +51,14 @@ def run_git_diff(base: str) -> str:
     return res.stdout
 
 
+def list_untracked_rust_files() -> list[str]:
+    cmd = ["git", "ls-files", "--others", "--exclude-standard", "crates/"]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    return [p.strip() for p in res.stdout.splitlines() if p.strip().endswith(".rs")]
+
+
 def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
     violations: list[str] = []
     current_file = ""
@@ -70,6 +78,13 @@ def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
         elif raw_line.startswith("-") and not raw_line.startswith("---"):
             removed_lines_by_file.setdefault(current_file, []).append(raw_line[1:])
 
+    for untracked in list_untracked_rust_files():
+        try:
+            added_lines_by_file[untracked] = Path(untracked).read_text(encoding="utf-8", errors="replace").splitlines()
+            removed_lines_by_file.setdefault(untracked, [])
+        except OSError:
+            pass
+
     for fpath, added in added_lines_by_file.items():
         if not fpath:
             continue
@@ -80,7 +95,7 @@ def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
                 f"[ORACLE_PROTECTED] Modified protected verification/oracle file: {fpath}"
             )
 
-        # 2. Trivial empty stub arms in dispatch/*.rs
+        # 2. Trivial empty stub arms in dispatch/*.rs (single-line and short multi-line arms)
         if fpath.startswith("crates/j2me-stdlib/src/bridge/dispatch/") and fpath.endswith(".rs"):
             for idx, line in enumerate(added):
                 prev = added[idx - 1] if idx > 0 else ""
@@ -90,6 +105,15 @@ def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
                     violations.append(
                         f"[TRIVIAL_STUB] {fpath}: empty/constant stub arm without `// SPEC-NOOP:` justification -> `{line.strip()}`"
                     )
+                elif re.match(r'^\s*"[A-Za-z0-9_<>$]+"\s*=>\s*\{\s*$', line):
+                    block = " ".join(added[idx : idx + 4])
+                    if "SPEC-NOOP:" not in block and re.search(
+                        r'\b(?:return\s+)?Some\(\s*Ok\(\s*(?:None|Some\(JavaValue::(?:Int\((?:0|1|-1)\)|Null)\))\s*\)\s*\)',
+                        block,
+                    ):
+                        violations.append(
+                            f"[TRIVIAL_STUB] {fpath}: multi-line empty/constant stub arm without `// SPEC-NOOP:` -> `{line.strip()}`"
+                        )
 
         # 3. Game-specific hardcoding in core/stdlib
         if fpath.startswith(("crates/j2me-core/src/", "crates/j2me-stdlib/src/")):

@@ -8,6 +8,7 @@
 //!   4. Custom `Canvas` title/menu screens -> active gameplay D-pad + action inputs
 
 use crate::fuzzer::anomaly_sentinel::AnomalySentinel;
+use crate::fuzzer::replay_recorder::ReplayRecorder;
 use j2me_stdlib::{CommandInfo, J2meEmulator, UiSnapshot};
 
 // Standard MIDP / Nokia key codes
@@ -64,12 +65,13 @@ impl WhiteBoxMenuDriver {
         x
     }
 
-    /// Executes one deterministic input step on `emu` and registers causal input probes.
-    pub fn step(
+    /// Executes one deterministic input step on `emu`, optionally recording events for replay.
+    pub fn step_with_recorder(
         &mut self,
         tick: usize,
         emu: &mut J2meEmulator,
         sentinel: &mut AnomalySentinel,
+        recorder: Option<&mut ReplayRecorder>,
     ) {
         let fb_hash = emu.context.last_framebuffer_hash;
         if fb_hash != 0 && fb_hash == self.last_fb_hash {
@@ -89,6 +91,9 @@ impl WhiteBoxMenuDriver {
                 return;
             }
             emu.key_event(key, false);
+            if let Some(rec) = recorder {
+                rec.record_key(tick, key, false);
+            }
             self.active_key = None;
             self.cooldown = 4;
             return;
@@ -114,6 +119,9 @@ impl WhiteBoxMenuDriver {
 
         let (key, hold_ticks) = self.choose_action(tick, &ui, &texts);
         emu.key_event(key, true);
+        if let Some(rec) = recorder {
+            rec.record_key(tick, key, true);
+        }
         sentinel.note_input_probe(tick, fb_hash);
         self.active_key = Some(key);
         self.hold_remaining = hold_ticks;

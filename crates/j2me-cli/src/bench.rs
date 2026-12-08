@@ -12,7 +12,7 @@ use crate::fuzzer::clustering::{
     classify_root_cause, normalize_game_title, ClassificationInput, FailureClass,
 };
 use crate::fuzzer::menu_driver::WhiteBoxMenuDriver;
-use crate::fuzzer::replay_recorder::ReplayRecorder;
+use crate::fuzzer::replay_recorder::{ReplayLog, ReplayRecorder};
 use crate::market::sha256_digest;
 use j2me_stdlib::J2meEmulator;
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,76 @@ pub struct BenchRecord {
     pub uniform_color_stuck: bool,
     #[serde(default)]
     pub geometry_anomaly: bool,
+    #[serde(default)]
+    pub stage_reached: String,
+    #[serde(default)]
+    pub l7_audio: String,
+    #[serde(default)]
+    pub l8_rms: String,
+    #[serde(default)]
+    pub replay_path: Option<String>,
+    #[serde(default)]
+    pub trace_path: Option<String>,
     pub summary: Option<String>,
+}
+
+struct StageEvalInput {
+    instructions: u64,
+    fb_publishes: u64,
+    max_non_black_pixels: usize,
+    uniform_color_stuck: bool,
+    geometry_anomaly: bool,
+    causal_reactions: usize,
+    unique_scenes: usize,
+    ticks_executed: usize,
+    has_anomaly: bool,
+    swallowed_critical_exceptions: usize,
+    verdict: SentinelVerdict,
+    audio_api_invoked: bool,
+    audio_energy: f64,
+    rms_writes: u64,
+    rms_errors: u64,
+}
+
+fn evaluate_stage_vector(input: &StageEvalInput) -> (String, String, String) {
+    let stage = if input.instructions == 0
+        || input.fb_publishes == 0
+        || input.max_non_black_pixels < 500
+        || input.uniform_color_stuck
+    {
+        "L1"
+    } else if input.causal_reactions == 0 {
+        "L2"
+    } else if input.unique_scenes < 3 || input.causal_reactions < 2 {
+        "L3"
+    } else if input.ticks_executed < 150
+        || input.has_anomaly
+        || input.swallowed_critical_exceptions >= 50
+    {
+        "L4"
+    } else if input.verdict == SentinelVerdict::FullGameplayPass && !input.geometry_anomaly {
+        "L6"
+    } else {
+        "L5"
+    };
+
+    let l7 = if !input.audio_api_invoked {
+        "NotUsed"
+    } else if input.audio_energy > 1e-6 {
+        "Pass"
+    } else {
+        "Silent"
+    };
+
+    let l8 = if input.rms_writes == 0 && input.rms_errors == 0 {
+        "NotUsed"
+    } else if input.rms_errors == 0 {
+        "Pass"
+    } else {
+        "Failed"
+    };
+
+    (stage.to_string(), l7.to_string(), l8.to_string())
 }
 
 /// Optional manifest format (compatible with `golden_100_manifest.json` or simple path lists).
@@ -470,6 +539,11 @@ fn make_fallback_record(
         final_frame_hash: 0,
         uniform_color_stuck: false,
         geometry_anomaly: false,
+        stage_reached: "L0".to_string(),
+        l7_audio: "NotUsed".to_string(),
+        l8_rms: "NotUsed".to_string(),
+        replay_path: None,
+        trace_path: None,
         summary: host_panic.or_else(|| {
             if wall_timeout {
                 Some(format!("Wall timeout after {}ms", wall_ms))
@@ -549,6 +623,11 @@ pub fn run_bench_worker(
                 final_frame_hash: 0,
                 uniform_color_stuck: false,
                 geometry_anomaly: false,
+                stage_reached: "L0".to_string(),
+                l7_audio: "NotUsed".to_string(),
+                l8_rms: "NotUsed".to_string(),
+                replay_path: None,
+                trace_path: None,
                 summary: Some(err_msg),
             };
             if let Ok(s) = serde_json::to_string(&rec) {
@@ -616,6 +695,11 @@ pub fn run_bench_worker(
             final_frame_hash: 0,
             uniform_color_stuck: false,
             geometry_anomaly: false,
+            stage_reached: "L0".to_string(),
+            l7_audio: "NotUsed".to_string(),
+            l8_rms: "NotUsed".to_string(),
+            replay_path: None,
+            trace_path: None,
             summary: Some(e),
         };
         if let Ok(s) = serde_json::to_string(&rec) {
@@ -636,7 +720,7 @@ pub fn run_bench_worker(
 
     for tick in 1..=ticks {
         if use_menu_driver {
-            menu_driver.step(tick, &mut emu, &mut sentinel);
+            menu_driver.step_with_recorder(tick, &mut emu, &mut sentinel, Some(&mut recorder));
         } else {
             chaos_agent.step_with_sentinel(tick, &mut emu, &mut recorder, &mut sentinel);
         }
@@ -734,6 +818,80 @@ pub fn run_bench_worker(
         rms_errors,
     });
 
+    let geometry_anomaly = detect_geometry_anomaly(
+        &emu.context.framebuffer,
+        emu.context.screen_width as usize,
+        emu.context.screen_height as usize,
+    );
+    let (stage_reached, l7_audio, l8_rms) = evaluate_stage_vector(&StageEvalInput {
+        instructions: obs.instructions_executed,
+        fb_publishes: obs.fb_publishes_count,
+        max_non_black_pixels: sentinel.max_non_black_pixels,
+        uniform_color_stuck,
+        geometry_anomaly,
+        causal_reactions: sentinel.causal_input_reactions,
+        unique_scenes: sentinel.unique_scene_hashes.len(),
+        ticks_executed,
+        has_anomaly: first_anomaly.is_some(),
+        swallowed_critical_exceptions: obs.swallowed_exceptions_count,
+        verdict,
+        audio_api_invoked,
+        audio_energy,
+        rms_writes: emu.context.rms_writes_count,
+        rms_errors,
+    });
+
+    let mut replay_path = None;
+    let mut trace_path = None;
+    if cls.failure_class != FailureClass::Pass {
+        if let Ok(ev_dir) = std::env::var("J2ME_EVIDENCE_DIR") {
+            let ev_root = Path::new(&ev_dir);
+            if fs::create_dir_all(ev_root).is_ok() {
+                let sha_short: String = jar_sha256.chars().take(8).collect();
+                let safe_slug: String = slug
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let r_path = ev_root.join(format!("{}_{}_replay.json", safe_slug, sha_short));
+                let t_path = ev_root.join(format!("{}_{}_trace.json", safe_slug, sha_short));
+                let replay_log = ReplayLog {
+                    game_id: recorder.game_id.clone(),
+                    jar_path: recorder.jar_path.clone(),
+                    seed: recorder.seed,
+                    total_ticks: ticks_executed,
+                    anomaly: first_anomaly.clone(),
+                    events: recorder.events.clone(),
+                };
+                if let Ok(r_json) = serde_json::to_string_pretty(&replay_log) {
+                    if fs::write(&r_path, r_json).is_ok() {
+                        replay_path = Some(r_path.to_string_lossy().to_string());
+                    }
+                }
+                let ui_snap = emu.inspect_ui_snapshot();
+                let wb_trace = serde_json::json!({
+                    "slug": slug,
+                    "jar_sha256": jar_sha256,
+                    "stage_reached": stage_reached,
+                    "failure_class": cls.failure_class,
+                    "root_cause_key": cls.root_cause_key,
+                    "subsystem": cls.subsystem,
+                    "ui_snapshot": ui_snap,
+                    "recent_native_calls": emu.context.recent_native_calls,
+                    "unhandled_natives": unhandled_natives,
+                    "last_uncaught_exception": last_uncaught_cls,
+                    "guest_call_stack": obs.guest_call_stack,
+                    "last_frame_texts": emu.context.whitebox.as_ref().map(|wb| &wb.last_frame_texts),
+                    "recent_exceptions": emu.context.whitebox.as_ref().map(|wb| &wb.recent_exceptions),
+                });
+                if let Ok(t_json) = serde_json::to_string_pretty(&wb_trace) {
+                    if fs::write(&t_path, t_json).is_ok() {
+                        trace_path = Some(t_path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let rec = BenchRecord {
         slug,
         normalized_title,
@@ -766,11 +924,12 @@ pub fn run_bench_worker(
         last_uncaught_exception: last_uncaught_cls,
         final_frame_hash: emu.context.last_framebuffer_hash,
         uniform_color_stuck,
-        geometry_anomaly: detect_geometry_anomaly(
-            &emu.context.framebuffer,
-            emu.context.screen_width as usize,
-            emu.context.screen_height as usize,
-        ),
+        geometry_anomaly,
+        stage_reached,
+        l7_audio,
+        l8_rms,
+        replay_path,
+        trace_path,
         summary: first_anomaly.map(|a| a.summary),
     };
 

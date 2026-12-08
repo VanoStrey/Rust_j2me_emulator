@@ -41,8 +41,12 @@ Framebuffer hash changes alone (e.g., animated splash screens, blinking cursors,
 ### `PROVEN_GAMEPLAY` Acceptance Gate
 `L6` is awarded **if and only if**:
 1. **Control Divergence**: `act_final_hash != ctrl_final_hash` OR `act_coverage_edges > ctrl_coverage_edges + delta_min` (proving input caused execution/state unreachable without input).
-2. **Sustained Post-Menu Activity**: After the last LCDUI `List`/`Form`/`Alert` transition (or initial title screen), the active `Canvas`/`GameCanvas` executes `>= 100` ticks with `>= 2` distinct causal input reactions (`causal_input_reactions >= 3` overall) and `framebuffer_changes_count >= 5`.
-3. **Clean Runtime**: `anomalies.is_empty()`, `critical_swallowed_exceptions < 50`, `last_uncaught_exception.is_none()`.
+2. **Mandatory Progression Witness**: At least one scenario- or genre-specific state progression witness is observed beyond input-driven animation (e.g., HUD/score/HP/level/coordinate token change in `last_frame_texts`, `Displayable`/level transition after menu exit, or sustained post-menu state divergence across `>= 2` checkpoints).
+3. **Sustained Post-Menu Activity**: After the last LCDUI `List`/`Form`/`Alert` transition (or initial title screen), the active `Canvas`/`GameCanvas` executes `>= 100` ticks with `>= 2` distinct causal input reactions (`causal_input_reactions >= 3` overall) and `framebuffer_changes_count >= 5`.
+4. **Clean Runtime**: `anomalies.is_empty()`, `critical_swallowed_exceptions < 50`, `last_uncaught_exception.is_none()`.
+
+### Exploration Cost Metric
+Every stage result MUST also record `wall_ms` (`exploration_cost_ms`) and `ticks_executed` so triage and `Explorer` can distinguish fast-to-verify ROMs (e.g., 30s) from heavy/slow ROMs and avoid starving complex titles.
 
 *(Assumption: A small set of demo/idle-animated games may differ slightly in hash by timer jitter; requiring both `act_coverage_edges > ctrl_coverage_edges` and `causal_input_reactions >= 3` prevents timer-only false positives.)*
 
