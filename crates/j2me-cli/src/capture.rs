@@ -78,6 +78,11 @@ fn classify_texts(texts: &[String], tick: usize, fb_changes: usize) -> FrameKind
         "sound",
         "audio",
         "music",
+        "sfx",
+        "sonido",
+        "suono",
+        "som",
+        "ton?",
         "vibrate",
         "vibration",
         "звук",
@@ -95,11 +100,21 @@ fn classify_texts(texts: &[String], tick: usize, fb_changes: usize) -> FrameKind
         "italiano",
         "portugu",
         "loading",
+        "cargando",
+        "chargement",
+        "laden",
         "загрузк",
         "please wait",
         "подождит",
         "enable ",
         "do you want",
+        "activate sound",
+        "with sound",
+        "без звука",
+        "со звуком",
+        "toca la pantalla",
+        "tap to ",
+        "press ok",
     ];
     let title_words = [
         "new game",
@@ -131,13 +146,13 @@ fn classify_texts(texts: &[String], tick: usize, fb_changes: usize) -> FrameKind
     let has_prompt = prompt_words.iter().any(|w| joined.contains(w));
     let has_title = title_words.iter().any(|w| joined.contains(w));
 
-    if has_prompt && !has_title {
+    if has_prompt {
         return FrameKind::SystemPrompt;
     }
     if has_title {
         return FrameKind::TitleMenu;
     }
-    if tick >= 60 && fb_changes >= 4 {
+    if tick >= 120 && fb_changes >= 6 {
         return FrameKind::Gameplay;
     }
     FrameKind::Other
@@ -400,6 +415,9 @@ fn score_frame(m: &PixelMetrics, kind: FrameKind) -> f32 {
     }
     if m.dominant_ratio > 0.80 {
         score -= 22.0;
+    } else if m.dominant_ratio > 0.64 && m.edge_energy < 10.0 {
+        // Likely a bitmap-font sound prompt or plain menu card on a solid background
+        score -= 28.0;
     }
     match kind {
         FrameKind::SystemPrompt => score -= 60.0,
@@ -604,19 +622,43 @@ pub fn run_capture_worker(
     let mut ticks_executed = 0usize;
     let mut recent_texts: HashSet<String> = HashSet::new();
 
-    // Numeric / softkey assist sequence for games stuck on "1 PLAY" or "PRESS 5" menus
+    // Numeric / softkey assist sequence for games stuck on "1 PLAY", "PRESS 5", or sound prompts
     const ASSIST_KEYS: &[i32] = &[49, 53, -5, -6, 48, 50, -7]; // '1', '5', FIRE, SOFT1, '0', '2', SOFT2
+    const MOVE_KEYS: &[i32] = &[-4, -4, -3, -5, -1, -2]; // RIGHT, RIGHT, LEFT, FIRE, UP, DOWN
+    let mut last_input_tick = 0usize;
+    let mut move_phase_changes = 0usize;
+    let mut touch_release_pending: Option<(i32, i32)> = None;
 
     for tick in 1..=ticks {
         if let Some(held) = assist_key_held.take() {
             emu.key_event(held, false);
         }
+        if let Some((tx, ty)) = touch_release_pending.take() {
+            emu.pointer_event(tx, ty, 1); // released
+        }
 
-        if stagnant_ticks >= 38 && stagnant_ticks % 22 == 0 {
+        // Periodically tap touch screen (center / lower third) for "Tap to continue" & touch PLAY buttons
+        let in_move_phase = tick > (ticks / 2) && fb_changes >= 4;
+        if tick > 30 && (tick == 120 || tick == 200 || (stagnant_ticks >= 30 && stagnant_ticks % 28 == 0)) {
+            let sw = emu.context.screen_width as i32;
+            let sh = emu.context.screen_height as i32;
+            let tx = sw / 2;
+            let ty = if (assist_step % 2) == 0 { sh / 2 } else { (sh * 3) / 4 };
+            emu.pointer_event(tx, ty, 0); // pressed
+            touch_release_pending = Some((tx, ty));
+            last_input_tick = tick;
+            assist_step += 1;
+        } else if in_move_phase && tick % 18 == 0 {
+            let k = MOVE_KEYS[(tick / 18) % MOVE_KEYS.len()];
+            emu.key_event(k, true);
+            assist_key_held = Some(k);
+            last_input_tick = tick;
+        } else if stagnant_ticks >= 32 && stagnant_ticks % 20 == 0 {
             let k = ASSIST_KEYS[assist_step % ASSIST_KEYS.len()];
             assist_step += 1;
             emu.key_event(k, true);
             assist_key_held = Some(k);
+            last_input_tick = tick;
         } else {
             menu_driver.step_with_recorder(tick, &mut emu, &mut sentinel, None);
         }
@@ -636,6 +678,9 @@ pub fn run_capture_worker(
         let h = emu.context.last_framebuffer_hash;
         if h != 0 && h != last_fb_hash {
             fb_changes += 1;
+            if in_move_phase && tick.saturating_sub(last_input_tick) <= 8 {
+                move_phase_changes += 1;
+            }
             last_fb_hash = h;
             stagnant_ticks = 0;
         } else {
@@ -653,8 +698,11 @@ pub fn run_capture_worker(
                 let (cw, ch) = detect_active_viewport(fb, w, sh);
                 let cropped = crop_framebuffer(fb, w, sh, cw, ch);
                 let texts: Vec<String> = recent_texts.iter().take(12).cloned().collect();
-                let kind = classify_texts(&texts, tick, fb_changes);
+                let mut kind = classify_texts(&texts, tick, fb_changes);
                 let m = compute_pixel_metrics(&cropped, cw, ch);
+                if kind == FrameKind::Gameplay && m.dominant_ratio > 0.64 && m.edge_energy < 10.0 {
+                    kind = FrameKind::Other;
+                }
                 let too_close_to_prev = candidates
                     .last()
                     .map(|prev| thumb_distance(&prev.thumb, &m.thumb) < 6.0)
@@ -662,6 +710,10 @@ pub fn run_capture_worker(
                 let mut score = score_frame(&m, kind);
                 if stagnant_ticks >= 2 {
                     score = (score + 4.0).min(100.0);
+                }
+                // Reward frames captured after input actively moved/changed the scene (real gameplay feedback)
+                if in_move_phase && move_phase_changes >= 2 && kind == FrameKind::Gameplay {
+                    score = (score + 10.0).min(100.0);
                 }
                 if tick < 70 && (m.dominant_ratio > 0.72 || m.fill_ratio < 0.35 || m.unique_colors < 24) {
                     score = (score - 25.0).max(0.0);
