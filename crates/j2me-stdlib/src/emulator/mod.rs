@@ -112,6 +112,8 @@ pub struct J2meEmulator {
     pub gc_count: usize,
     pub next_gc_bytes: usize,
     pub next_gc_objects: usize,
+    last_gc_check_allocs: u64,
+    last_gc_check_native_peers: usize,
     pub target_fps: u32,
     pub max_repaints_per_tick: u32,
     pub device_profile: DeviceProfile,
@@ -221,6 +223,8 @@ impl J2meEmulator {
             gc_count: 0,
             next_gc_bytes: DEFAULT_GC_BYTE_WATERMARK,
             next_gc_objects: 25_000,
+            last_gc_check_allocs: 0,
+            last_gc_check_native_peers: 0,
             target_fps: 30,
             max_repaints_per_tick: 1,
             device_profile: DeviceProfile::default(),
@@ -761,21 +765,25 @@ impl J2meEmulator {
 
         self.scheduler.clean_terminated();
 
-        self.context.exception_telemetry.guest_exceptions_thrown =
-            self.scheduler.total_exceptions_thrown();
-        self.context.exception_telemetry.guest_exceptions_caught =
-            self.scheduler.total_exceptions_caught();
+        let new_thrown = self.scheduler.total_exceptions_thrown();
+        let new_caught = self.scheduler.total_exceptions_caught();
+        let new_healings = self.scheduler.total_auto_healings();
+        self.context.exception_telemetry.guest_exceptions_thrown = new_thrown;
+        if new_caught != self.context.exception_telemetry.guest_exceptions_caught {
+            self.context.exception_telemetry.guest_exceptions_caught = new_caught;
+            self.context.exception_telemetry.caught_exception_classes =
+                self.scheduler.unique_caught_exception_classes();
+        }
         self.context.exception_telemetry.critical_exceptions_caught =
             self.scheduler.total_critical_exceptions_caught();
-        self.context.exception_telemetry.caught_exception_classes =
-            self.scheduler.unique_caught_exception_classes();
         self.context.exception_telemetry.guest_exceptions_uncaught =
             self.scheduler.total_exceptions_uncaught();
-        self.context.exception_telemetry.auto_healing_count =
-            self.scheduler.total_auto_healings();
-        self.context.exception_telemetry.last_auto_healing_signature =
-            self.scheduler.last_auto_healing_signature();
-        self.context.exceptions_count = self.context.exception_telemetry.guest_exceptions_thrown;
+        if new_healings != self.context.exception_telemetry.auto_healing_count {
+            self.context.exception_telemetry.auto_healing_count = new_healings;
+            self.context.exception_telemetry.last_auto_healing_signature =
+                self.scheduler.last_auto_healing_signature();
+        }
+        self.context.exceptions_count = new_thrown;
 
         // Advance timers and schedule tasks
         let ready_timer_tasks = self.context.timers.advance(self.scheduler.current_time_ms);
@@ -843,11 +851,30 @@ impl J2meEmulator {
         }
 
         // Mark-and-Sweep Garbage Collection (periodic, adaptive object count, or adaptive byte watermark)
+        let native_peers =
+            self.context.images.len() + self.context.game_canvas_buffers.len();
+        let should_check_bytes = self.context.tick_count.is_multiple_of(16)
+            || self
+                .heap
+                .total_allocations
+                .saturating_sub(self.last_gc_check_allocs)
+                >= 256
+            || native_peers != self.last_gc_check_native_peers;
+        let bytes_exceeded = if should_check_bytes {
+            self.last_gc_check_allocs = self.heap.total_allocations;
+            self.last_gc_check_native_peers = native_peers;
+            self.total_managed_bytes() >= self.next_gc_bytes
+        } else {
+            false
+        };
         if (self.scheduler.current_time_ms % 4000 < 20 && self.heap.live_objects() > 2000)
             || self.heap.live_objects() > self.next_gc_objects
-            || self.total_managed_bytes() >= self.next_gc_bytes
+            || bytes_exceeded
         {
             self.force_gc();
+            self.last_gc_check_allocs = self.heap.total_allocations;
+            self.last_gc_check_native_peers =
+                self.context.images.len() + self.context.game_canvas_buffers.len();
         }
 
         // Render audio from active MMAPI players (e.g. ~735 samples per 60fps frame @ 44100 Hz)

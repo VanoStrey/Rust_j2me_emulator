@@ -894,6 +894,132 @@ impl MidiSynthesizer {
         }
     }
 
+    /// Advances the MIDI timeline and controller/loop/end state by `count` samples without
+    /// synthesizing any audio waveforms (used when host sound output is muted).
+    pub fn advance_silent(&mut self, count: usize) {
+        if !self.is_playing || self.sequence.events.is_empty() || count == 0 {
+            return;
+        }
+        if self.voices.iter().any(|v| v.active) {
+            self.all_notes_off();
+        }
+        let mut remaining_samples = count as f64;
+        while remaining_samples > 0.0 && self.is_playing {
+            let seconds_per_tick =
+                (self.tempo_us_per_quarter as f64 / 1_000_000.0) / (self.sequence.division as f64);
+            let ticks_per_sample = 1.0 / (seconds_per_tick * self.sample_rate as f64);
+            let total_ticks_step = self.tick_accum + remaining_samples * ticks_per_sample;
+            if total_ticks_step < 1.0 {
+                self.tick_accum = total_ticks_step;
+                break;
+            }
+            let whole_ticks = total_ticks_step.floor() as u64;
+            let target_tick = self.current_tick.saturating_add(whole_ticks);
+
+            // Jump directly to the next event tick or target_tick (whichever comes first)
+            let next_stop = self
+                .sequence
+                .events
+                .get(self.event_idx)
+                .map(|ev| ev.absolute_tick)
+                .unwrap_or(self.sequence.total_ticks)
+                .min(self.sequence.total_ticks)
+                .min(target_tick);
+
+            let ticks_advanced = next_stop.saturating_sub(self.current_tick);
+            if ticks_advanced > 0 {
+                let needed_ticks = (ticks_advanced as f64) - self.tick_accum;
+                let samples_used = (needed_ticks / ticks_per_sample).max(0.0);
+                if samples_used >= remaining_samples {
+                    self.tick_accum += remaining_samples * ticks_per_sample;
+                    break;
+                }
+                remaining_samples -= samples_used;
+                self.tick_accum = 0.0;
+                self.current_tick = next_stop;
+            } else {
+                // Consume 1 tick from accumulator if already at event tick
+                let samples_used = ((1.0 - self.tick_accum) / ticks_per_sample).max(0.0);
+                if samples_used > remaining_samples {
+                    self.tick_accum += remaining_samples * ticks_per_sample;
+                    break;
+                }
+                remaining_samples -= samples_used;
+                self.tick_accum = 0.0;
+                self.current_tick += 1;
+            }
+
+            while self.event_idx < self.sequence.events.len() {
+                let ev = &self.sequence.events[self.event_idx];
+                if ev.absolute_tick > self.current_tick {
+                    break;
+                }
+                match ev.event {
+                    MidiEventType::ProgramChange { channel, program } => {
+                        if (channel as usize) < self.programs.len() {
+                            self.programs[channel as usize] = program;
+                        }
+                    }
+                    MidiEventType::ControlChange {
+                        channel,
+                        controller,
+                        value,
+                    } => {
+                        let ch_idx = channel as usize;
+                        if ch_idx < self.channel_volumes.len() {
+                            match controller {
+                                1 => self.channel_modulation[ch_idx] = value as f32 / 127.0,
+                                7 => self.channel_volumes[ch_idx] = value as f32 / 127.0,
+                                11 => self.channel_expressions[ch_idx] = value as f32 / 127.0,
+                                64 => self.sustain_pedal[ch_idx] = value >= 64,
+                                120 | 123 => self.sustain_pedal[ch_idx] = false,
+                                121 => {
+                                    self.channel_volumes[ch_idx] = 1.0;
+                                    self.channel_expressions[ch_idx] = 1.0;
+                                    self.channel_modulation[ch_idx] = 0.0;
+                                    self.sustain_pedal[ch_idx] = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    MidiEventType::PitchBend { channel, value } => {
+                        let ch_idx = channel as usize;
+                        if ch_idx < self.pitch_bends.len() {
+                            self.pitch_bends[ch_idx] = (value as f32 / 8192.0) * 2.0;
+                        }
+                    }
+                    MidiEventType::SetTempo { us_per_quarter } => {
+                        if us_per_quarter > 0 {
+                            self.tempo_us_per_quarter = us_per_quarter;
+                        }
+                    }
+                    MidiEventType::NoteOn { .. }
+                    | MidiEventType::NoteOff { .. }
+                    | MidiEventType::EndOfTrack => {}
+                }
+                self.event_idx += 1;
+            }
+
+            if self.event_idx >= self.sequence.events.len()
+                || self.current_tick >= self.sequence.total_ticks
+            {
+                if self.loop_count < 0 || self.loop_count > 1 {
+                    if self.loop_count > 1 {
+                        self.loop_count -= 1;
+                    }
+                    self.reset_controllers();
+                    self.current_tick = 0;
+                    self.event_idx = 0;
+                    self.tick_accum = 0.0;
+                } else {
+                    self.is_playing = false;
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn render_samples(&mut self, count: usize, dest: &mut Vec<f32>) {
         if !self.is_playing || self.sequence.events.is_empty() {
             return;

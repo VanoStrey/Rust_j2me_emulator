@@ -60,6 +60,7 @@ pub struct GreenThread {
     pub yield_count_in_frame: usize,
     pub consecutive_yields: usize,
     pub strict_mode: bool,
+    pub frame_pool: Vec<Frame>,
 }
 
 impl GreenThread {
@@ -91,6 +92,59 @@ impl GreenThread {
             yield_count_in_frame: 0,
             consecutive_yields: 0,
             strict_mode: true,
+            frame_pool: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    pub fn recycle_frame(&mut self, mut frame: Frame) {
+        if self.frame_pool.len() < 32 {
+            frame.stack.clear();
+            frame.locals.clear();
+            frame.sync_monitor = None;
+            self.frame_pool.push(frame);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn alloc_frame(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        instructions: std::sync::Arc<Vec<crate::vm::instruction::Instruction>>,
+        max_locals: usize,
+        max_stack: usize,
+        exception_table: &[crate::classfile::attributes::ExceptionTableEntry],
+        pc_map: std::sync::Arc<std::collections::HashMap<u16, usize>>,
+        method_id: u32,
+    ) -> Frame {
+        if let Some(mut recycled) = self.frame_pool.pop() {
+            recycled.reuse(
+                class_name,
+                method_name,
+                descriptor,
+                instructions,
+                max_locals,
+                max_stack,
+                exception_table,
+                pc_map,
+                method_id,
+            );
+            recycled
+        } else {
+            Frame::new(
+                class_name.to_string(),
+                method_name.to_string(),
+                descriptor.to_string(),
+                instructions,
+                max_locals,
+                max_stack,
+                exception_table.to_vec(),
+                pc_map,
+            )
+            .with_method_id(method_id)
         }
     }
 

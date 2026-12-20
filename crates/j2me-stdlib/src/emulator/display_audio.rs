@@ -176,28 +176,41 @@ impl J2meEmulator {
                 .any(|p| p.state == crate::media::manager::STATE_STARTED);
 
         if has_started_player {
-            // Honest synchronous component-wise mixing using pre-allocated scratch buffers (0 allocs/frame)
-            self.audio_mix_buf.clear();
-            self.audio_mix_buf.resize(audio_samples_per_frame, 0.0f32);
-            let mut any_player_rendered = false;
+            if !self.context.sound_enabled {
+                // Sound is muted: advance player timelines & END_OF_MEDIA state in O(1) without
+                // running polyphonic MIDI voice synthesis or WAV mixing.
+                for player in self.context.players.values_mut() {
+                    if player.state == crate::media::manager::STATE_STARTED {
+                        player.advance_silent(audio_samples_per_frame);
+                    }
+                }
+            } else {
+                // Honest synchronous component-wise mixing using pre-allocated scratch buffers (0 allocs/frame)
+                self.audio_mix_buf.clear();
+                self.audio_mix_buf.resize(audio_samples_per_frame, 0.0f32);
+                let mut any_player_rendered = false;
 
-            for player in self.context.players.values_mut() {
-                if player.state == crate::media::manager::STATE_STARTED {
-                    self.audio_player_buf.clear();
-                    player.render_audio_samples(audio_samples_per_frame, &mut self.audio_player_buf);
-                    if !self.audio_player_buf.is_empty() {
-                        any_player_rendered = true;
-                        let count = self.audio_player_buf.len().min(self.audio_mix_buf.len());
-                        for i in 0..count {
-                            self.audio_mix_buf[i] += self.audio_player_buf[i];
+                for player in self.context.players.values_mut() {
+                    if player.state == crate::media::manager::STATE_STARTED {
+                        self.audio_player_buf.clear();
+                        player.render_audio_samples(
+                            audio_samples_per_frame,
+                            &mut self.audio_player_buf,
+                        );
+                        if !self.audio_player_buf.is_empty() {
+                            any_player_rendered = true;
+                            let count = self.audio_player_buf.len().min(self.audio_mix_buf.len());
+                            for i in 0..count {
+                                self.audio_mix_buf[i] += self.audio_player_buf[i];
+                            }
                         }
                     }
                 }
-            }
 
-            if any_player_rendered && self.context.sound_enabled {
-                for &s in &self.audio_mix_buf {
-                    self.context.audio.write_sample(s.clamp(-1.0, 1.0));
+                if any_player_rendered {
+                    for &s in &self.audio_mix_buf {
+                        self.context.audio.write_sample(s.clamp(-1.0, 1.0));
+                    }
                 }
             }
         }

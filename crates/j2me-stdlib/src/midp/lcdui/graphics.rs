@@ -593,31 +593,101 @@ impl Graphics {
         let fb_w = self.width;
 
         if transform == 0 {
-            // Fast path for TRANS_NONE: contiguous row spans with zero inner transform branches
-            for screen_y in vis_y1..vis_y2 {
-                let row = screen_y - draw_y;
-                let sy = src_y + row;
-                if sy < 0 || sy >= img.height {
-                    continue;
-                }
-                let src_row_base = (sy * img_w) as usize;
-                let dst_row_base = (screen_y * fb_w) as usize;
-                for screen_x in vis_x1..vis_x2 {
-                    let col = screen_x - draw_x;
-                    let sx = src_x + col;
-                    if sx < 0 || sx >= img_w {
-                        continue;
+            // Fast path for TRANS_NONE: pre-clip source & destination bounds once outside the loops
+            // so inner scanlines run with zero bounds checks and opaque images use memory.copy.
+            let x_start = vis_x1.max(draw_x - src_x);
+            let x_end = vis_x2.min(draw_x + (img_w - src_x));
+            let y_start = vis_y1.max(draw_y - src_y);
+            let y_end = vis_y2.min(draw_y + (img.height - src_y));
+            if x_start >= x_end || y_start >= y_end {
+                return;
+            }
+            let span_len = (x_end - x_start) as usize;
+            let src_x_base = (src_x + (x_start - draw_x)) as usize;
+            let dst_x_base = x_start as usize;
+            let img_w_u = img_w as usize;
+            let fb_w_u = fb_w as usize;
+            let src_len = src_slice.len();
+            let dst_len = pixels.len();
+
+            if img.is_opaque {
+                for screen_y in y_start..y_end {
+                    let sy = (src_y + (screen_y - draw_y)) as usize;
+                    let s0 = sy * img_w_u + src_x_base;
+                    let d0 = (screen_y as usize) * fb_w_u + dst_x_base;
+                    if s0 + span_len <= src_len && d0 + span_len <= dst_len {
+                        pixels[d0..d0 + span_len].copy_from_slice(&src_slice[s0..s0 + span_len]);
                     }
-                    let src_idx = src_row_base + sx as usize;
-                    let dst_idx = dst_row_base + screen_x as usize;
-                    if let (Some(&src_color), Some(dst_px)) =
-                        (src_slice.get(src_idx), pixels.get_mut(dst_idx))
-                    {
-                        let a = (src_color >> 24) as u8;
-                        if a == 255 {
+                }
+            } else {
+                for screen_y in y_start..y_end {
+                    let sy = (src_y + (screen_y - draw_y)) as usize;
+                    let s0 = sy * img_w_u + src_x_base;
+                    let d0 = (screen_y as usize) * fb_w_u + dst_x_base;
+                    if s0 + span_len <= src_len && d0 + span_len <= dst_len {
+                        let src_row = &src_slice[s0..s0 + span_len];
+                        let dst_row = &mut pixels[d0..d0 + span_len];
+                        for (&src_color, dst_px) in src_row.iter().zip(dst_row.iter_mut()) {
+                            if src_color >= 0xFF00_0000 {
+                                *dst_px = src_color;
+                            } else if src_color >= 0x0100_0000 {
+                                *dst_px = blend_pixels(*dst_px, src_color);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if transform == 2 {
+            // Fast path for TRANS_MIRROR (horizontal flip, heavily used for character sprites):
+            // sx = src_x + (target_w - 1 - (screen_x - draw_x)) = (src_x + target_w - 1 + draw_x) - screen_x
+            let mirror_base = src_x + target_w - 1 + draw_x;
+            // Require 0 <= mirror_base - screen_x < img_w  =>  mirror_base - (img_w - 1) <= screen_x <= mirror_base
+            let x_start = vis_x1.max(mirror_base - (img_w - 1));
+            let x_end = vis_x2.min(mirror_base + 1);
+            let y_start = vis_y1.max(draw_y - src_y);
+            let y_end = vis_y2.min(draw_y + (img.height - src_y));
+            if x_start >= x_end || y_start >= y_end {
+                return;
+            }
+            let span_len = (x_end - x_start) as usize;
+            // As screen_x goes from x_start..x_end, sx goes descending from (mirror_base - x_start) down to (mirror_base - (x_end - 1))
+            let src_x_lo = (mirror_base - (x_end - 1)) as usize;
+            let dst_x_base = x_start as usize;
+            let img_w_u = img_w as usize;
+            let fb_w_u = fb_w as usize;
+            let src_len = src_slice.len();
+            let dst_len = pixels.len();
+
+            if img.is_opaque {
+                for screen_y in y_start..y_end {
+                    let sy = (src_y + (screen_y - draw_y)) as usize;
+                    let s0 = sy * img_w_u + src_x_lo;
+                    let d0 = (screen_y as usize) * fb_w_u + dst_x_base;
+                    if s0 + span_len <= src_len && d0 + span_len <= dst_len {
+                        let src_row = &src_slice[s0..s0 + span_len];
+                        let dst_row = &mut pixels[d0..d0 + span_len];
+                        for (&src_color, dst_px) in src_row.iter().rev().zip(dst_row.iter_mut()) {
                             *dst_px = src_color;
-                        } else if a > 0 {
-                            *dst_px = blend_pixels(*dst_px, src_color);
+                        }
+                    }
+                }
+            } else {
+                for screen_y in y_start..y_end {
+                    let sy = (src_y + (screen_y - draw_y)) as usize;
+                    let s0 = sy * img_w_u + src_x_lo;
+                    let d0 = (screen_y as usize) * fb_w_u + dst_x_base;
+                    if s0 + span_len <= src_len && d0 + span_len <= dst_len {
+                        let src_row = &src_slice[s0..s0 + span_len];
+                        let dst_row = &mut pixels[d0..d0 + span_len];
+                        for (&src_color, dst_px) in src_row.iter().rev().zip(dst_row.iter_mut()) {
+                            if src_color >= 0xFF00_0000 {
+                                *dst_px = src_color;
+                            } else if src_color >= 0x0100_0000 {
+                                *dst_px = blend_pixels(*dst_px, src_color);
+                            }
                         }
                     }
                 }
@@ -719,37 +789,69 @@ impl Graphics {
             return;
         }
 
-        for screen_y in vis_y1..vis_y2 {
-            let row = screen_y - abs_y;
-            let row_offset = (offset as i64) + (row as i64) * (scanlength as i64);
-            let dst_row_base = (screen_y * self.width) as usize;
+        let rgb_len = rgb_data.len() as i64;
+        let dst_len = pixels.len();
+        let fb_w_u = self.width as usize;
 
-            for screen_x in vis_x1..vis_x2 {
-                let col = screen_x - abs_x;
-                let src_idx_i64 = row_offset + (col as i64);
-                if src_idx_i64 < 0 || (src_idx_i64 as usize) >= rgb_data.len() {
+        if process_alpha {
+            for screen_y in vis_y1..vis_y2 {
+                let row = screen_y - abs_y;
+                let row_offset = (offset as i64) + (row as i64) * (scanlength as i64);
+                let col_start = (vis_x1 - abs_x) as i64;
+                let col_end = (vis_x2 - abs_x) as i64;
+                let s_lo = (row_offset + col_start).max(0);
+                let s_hi = (row_offset + col_end).min(rgb_len);
+                if s_lo >= s_hi {
                     continue;
                 }
-
-                let argb = rgb_data[src_idx_i64 as usize];
-                let a = if process_alpha {
-                    ((argb >> 24) & 0xFF) as u8
-                } else {
-                    255
-                };
-                if a > 0 {
-                    let r = ((argb >> 16) & 0xFF) as u8;
-                    let g = ((argb >> 8) & 0xFF) as u8;
-                    let b = (argb & 0xFF) as u8;
-                    let color = make_rgba(r, g, b, a);
-                    let dst_idx = dst_row_base + screen_x as usize;
-                    if dst_idx < pixels.len() {
-                        pixels[dst_idx] = if a == 255 {
-                            color
-                        } else {
-                            blend_pixels(pixels[dst_idx], color)
-                        };
+                let skip = (s_lo - (row_offset + col_start)) as usize;
+                let span = (s_hi - s_lo) as usize;
+                let d0 = (screen_y as usize) * fb_w_u + (vis_x1 as usize) + skip;
+                if d0 + span > dst_len {
+                    continue;
+                }
+                let src_row = &rgb_data[s_lo as usize..s_hi as usize];
+                let dst_row = &mut pixels[d0..d0 + span];
+                for (&argb_i32, dst_px) in src_row.iter().zip(dst_row.iter_mut()) {
+                    let argb = argb_i32 as u32;
+                    let a = argb >> 24;
+                    if a == 255 {
+                        *dst_px = (argb & 0xFF00_FF00)
+                            | ((argb & 0x00FF_0000) >> 16)
+                            | ((argb & 0x0000_00FF) << 16);
+                    } else if a > 0 {
+                        let color = (argb & 0xFF00_FF00)
+                            | ((argb & 0x00FF_0000) >> 16)
+                            | ((argb & 0x0000_00FF) << 16);
+                        *dst_px = blend_pixels(*dst_px, color);
                     }
+                }
+            }
+        } else {
+            for screen_y in vis_y1..vis_y2 {
+                let row = screen_y - abs_y;
+                let row_offset = (offset as i64) + (row as i64) * (scanlength as i64);
+                let col_start = (vis_x1 - abs_x) as i64;
+                let col_end = (vis_x2 - abs_x) as i64;
+                let s_lo = (row_offset + col_start).max(0);
+                let s_hi = (row_offset + col_end).min(rgb_len);
+                if s_lo >= s_hi {
+                    continue;
+                }
+                let skip = (s_lo - (row_offset + col_start)) as usize;
+                let span = (s_hi - s_lo) as usize;
+                let d0 = (screen_y as usize) * fb_w_u + (vis_x1 as usize) + skip;
+                if d0 + span > dst_len {
+                    continue;
+                }
+                let src_row = &rgb_data[s_lo as usize..s_hi as usize];
+                let dst_row = &mut pixels[d0..d0 + span];
+                for (&argb_i32, dst_px) in src_row.iter().zip(dst_row.iter_mut()) {
+                    let argb = argb_i32 as u32;
+                    *dst_px = 0xFF00_0000
+                        | (argb & 0x0000_FF00)
+                        | ((argb & 0x00FF_0000) >> 16)
+                        | ((argb & 0x0000_00FF) << 16);
                 }
             }
         }
@@ -822,35 +924,64 @@ impl Graphics {
         let abs_src_x = x_src + self.trans_x;
         let abs_src_y = y_src + self.trans_y;
 
-        let mut temp = Vec::with_capacity((width * height) as usize);
-        for row in 0..height {
-            for col in 0..width {
-                let sx = abs_src_x + col;
-                let sy = abs_src_y + row;
-                if sx >= 0 && sx < self.width && sy >= 0 && sy < self.height {
-                    let idx = (sy * self.width + sx) as usize;
-                    temp.push(pixels.get(idx).copied().unwrap_or(0));
-                } else {
-                    temp.push(0);
-                }
-            }
+        if self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let cx1 = self.clip_x.max(0);
+        let cy1 = self.clip_y.max(0);
+        let cx2 = (self.clip_x + self.clip_w).min(self.width);
+        let cy2 = (self.clip_y + self.clip_h).min(self.height);
+
+        let vis_x1 = draw_x.max(cx1);
+        let vis_y1 = draw_y.max(cy1);
+        let vis_x2 = (draw_x + width).min(cx2);
+        let vis_y2 = (draw_y + height).min(cy2);
+        if vis_x1 >= vis_x2 || vis_y1 >= vis_y2 {
+            return;
         }
 
-        for row in 0..height {
-            let dy = draw_y + row;
-            if dy < self.clip_y || dy >= self.clip_y + self.clip_h {
+        let fb_w = self.width as usize;
+        let dst_len = pixels.len();
+        let copy_bottom_up = draw_y > abs_src_y;
+
+        // Zero-allocation in-place row copy using copy_within (handles horizontal & vertical overlap safely)
+        let row_count = vis_y2 - vis_y1;
+        for step in 0..row_count {
+            let dy = if copy_bottom_up {
+                vis_y2 - 1 - step
+            } else {
+                vis_y1 + step
+            };
+            let sy = abs_src_y + (dy - draw_y);
+            let dst_row_base = (dy as usize) * fb_w;
+            if sy < 0 || sy >= self.height {
+                let d0 = (dst_row_base + vis_x1 as usize).min(dst_len);
+                let d1 = (dst_row_base + vis_x2 as usize).min(dst_len);
+                pixels[d0..d1].fill(0);
                 continue;
             }
-            for col in 0..width {
-                let dx = draw_x + col;
-                if dx < self.clip_x || dx >= self.clip_x + self.clip_w {
-                    continue;
+            let src_row_base = (sy as usize) * fb_w;
+            // Split visible destination span into [left OOB, in-bounds copy, right OOB].
+            // Copy in-bounds span FIRST so same-row overlapping OOB fills never clobber source pixels.
+            let in_x1 = vis_x1.max(draw_x - abs_src_x);
+            let in_x2 = vis_x2.min(draw_x + (self.width - abs_src_x));
+            if in_x1 < in_x2 {
+                let span = (in_x2 - in_x1) as usize;
+                let s0 = src_row_base + (abs_src_x + (in_x1 - draw_x)) as usize;
+                let d0 = dst_row_base + in_x1 as usize;
+                if s0 + span <= dst_len && d0 + span <= dst_len {
+                    pixels.copy_within(s0..s0 + span, d0);
                 }
-                let src_px = temp[(row * width + col) as usize];
-                let dst_idx = (dy * self.width + dx) as usize;
-                if dst_idx < pixels.len() {
-                    pixels[dst_idx] = src_px;
-                }
+            }
+            if in_x1 > vis_x1 {
+                let d0 = (dst_row_base + vis_x1 as usize).min(dst_len);
+                let d1 = (dst_row_base + in_x1.min(vis_x2) as usize).min(dst_len);
+                pixels[d0..d1].fill(0);
+            }
+            if in_x2 < vis_x2 {
+                let d0 = (dst_row_base + in_x2.max(vis_x1) as usize).min(dst_len);
+                let d1 = (dst_row_base + vis_x2 as usize).min(dst_len);
+                pixels[d0..d1].fill(0);
             }
         }
     }
@@ -863,14 +994,73 @@ fn div255_fast(x: u32) -> u8 {
 
 #[inline(always)]
 fn blend_pixels(bg: u32, fg: u32) -> u32 {
-    let (br, bg_g, bb, ba) = unpack_rgba(bg);
-    let (fr, fg_g, fb, fa) = unpack_rgba(fg);
-    let alpha = fa as u32;
+    let alpha = fg >> 24;
     let inv_alpha = 255 - alpha;
 
-    let r = div255_fast(fr as u32 * alpha + br as u32 * inv_alpha);
-    let g = div255_fast(fg_g as u32 * alpha + bg_g as u32 * inv_alpha);
-    let b = div255_fast(fb as u32 * alpha + bb as u32 * inv_alpha);
-    let out_a = fa.max(ba);
-    make_rgba(r, g, b, out_a)
+    // SWAR: blend R (bits 0..8) and B (bits 16..24) simultaneously in one u32 without channel carry
+    let rb_sum = (fg & 0x00FF_00FF) * alpha + (bg & 0x00FF_00FF) * inv_alpha + 0x0001_0001;
+    let rb = ((rb_sum + ((rb_sum >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+
+    let fg_g = (fg >> 8) & 0xFF;
+    let bg_g = (bg >> 8) & 0xFF;
+    let g = div255_fast(fg_g * alpha + bg_g * inv_alpha) as u32;
+
+    let out_a = alpha.max(bg >> 24);
+    (out_a << 24) | rb | (g << 8)
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    fn blend_reference(bg: u32, fg: u32) -> u32 {
+        let (br, bg_g, bb, ba) = unpack_rgba(bg);
+        let (fr, fg_g, fb, fa) = unpack_rgba(fg);
+        let alpha = fa as u32;
+        let inv_alpha = 255 - alpha;
+        let r = div255_fast(fr as u32 * alpha + br as u32 * inv_alpha);
+        let g = div255_fast(fg_g as u32 * alpha + bg_g as u32 * inv_alpha);
+        let b = div255_fast(fb as u32 * alpha + bb as u32 * inv_alpha);
+        make_rgba(r, g, b, fa.max(ba))
+    }
+
+    #[test]
+    fn swar_blend_matches_reference_exact() {
+        let samples = [0u8, 1, 17, 64, 127, 128, 200, 254, 255];
+        for &ba in &[0u8, 128, 255] {
+            for &fa in &samples {
+                for &br in &[0u8, 77, 255] {
+                    for &fr in &[0u8, 199, 255] {
+                        let bg = make_rgba(br, 255 - br, br.wrapping_mul(3), ba);
+                        let fg = make_rgba(fr, fr.wrapping_add(40), 255 - fr, fa);
+                        assert_eq!(blend_pixels(bg, fg), blend_reference(bg, fg));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_region_opaque_and_mirror_and_copy_area_overlap() {
+        let g = Graphics::new(8, 4);
+        let mut fb = vec![0xFF00_0000u32; 8 * 4];
+        let p0 = make_rgba(10, 20, 30, 255);
+        let p1 = make_rgba(40, 50, 60, 255);
+        let p2 = make_rgba(70, 80, 90, 255);
+        let img = Image::new_immutable(3, 1, vec![p0, p1, p2]);
+        assert!(img.is_opaque);
+
+        g.draw_region(&mut fb, &img, 0, 0, 3, 1, 0, 1, 0, LEFT | TOP);
+        assert_eq!(&fb[1..4], &[p0, p1, p2]);
+
+        g.draw_region(&mut fb, &img, 0, 0, 3, 1, 2, 1, 1, LEFT | TOP);
+        assert_eq!(&fb[8 + 1..8 + 4], &[p2, p1, p0]);
+
+        // Overlapping same-row copy_area with left OOB source (-1 -> 0, width 4)
+        g.copy_area(&mut fb, -1, 0, 4, 1, 0, 0, LEFT | TOP);
+        assert_eq!(fb[0], 0);
+        assert_eq!(fb[1], 0xFF00_0000);
+        assert_eq!(fb[2], p0);
+        assert_eq!(fb[3], p1);
+    }
 }

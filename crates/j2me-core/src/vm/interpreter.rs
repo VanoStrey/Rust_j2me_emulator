@@ -195,6 +195,7 @@ impl Interpreter {
                     if popped.method_name == "<clinit>" {
                         class_loader.mark_initialized(&popped.class_name);
                     }
+                    thread.recycle_frame(popped);
                 }
                 if thread.call_stack.is_empty() {
                     if let Some(m) = top_sync_m {
@@ -1441,7 +1442,9 @@ impl Interpreter {
                 | Instruction::AReturn => {
                     let ret_val = frame.pop().unwrap_or(JavaValue::Int(0));
                     let sync_m = frame.sync_monitor;
-                    thread.call_stack.pop();
+                    if let Some(popped) = thread.call_stack.pop() {
+                        thread.recycle_frame(popped);
+                    }
                     if let Some(caller) = thread.call_stack.last_mut() {
                         caller.push(ret_val);
                         if let Some(m) = sync_m {
@@ -1461,6 +1464,7 @@ impl Interpreter {
                         if popped.method_name == "<clinit>" {
                             class_loader.mark_initialized(&popped.class_name);
                         }
+                        thread.recycle_frame(popped);
                     }
                     if thread.call_stack.is_empty() {
                         if let Some(m) = sync_m {
@@ -1606,18 +1610,18 @@ impl Interpreter {
                                 args: args_slice.to_vec(),
                             };
                         }
-                        // Spawn new Frame on thread call stack
-                        let mut new_frame = Frame::new(
-                            method.class_name.clone(),
-                            method_name.clone(),
-                            descriptor.clone(),
+                        // Spawn new Frame on thread call stack (recycled from pool when available)
+                        let mut new_frame = thread.alloc_frame(
+                            &method.class_name,
+                            method_name,
+                            descriptor,
                             Arc::clone(&method.instructions),
                             method.max_locals,
                             method.max_stack,
-                            method.exception_table.clone(),
+                            &method.exception_table,
                             Arc::clone(&method.pc_map),
-                        )
-                        .with_method_id(method.method_id);
+                            method.method_id,
+                        );
                         let mut local_idx = 0;
                         for &arg in args_slice.iter() {
                             let takes_two =
@@ -1795,17 +1799,17 @@ impl Interpreter {
                                 args: args_slice.to_vec(),
                             };
                         }
-                        let mut new_frame = Frame::new(
-                            method.class_name.clone(),
-                            method_name.clone(),
-                            descriptor.clone(),
+                        let mut new_frame = thread.alloc_frame(
+                            &method.class_name,
+                            method_name,
+                            descriptor,
                             Arc::clone(&method.instructions),
                             method.max_locals,
                             method.max_stack,
-                            method.exception_table.clone(),
+                            &method.exception_table,
                             Arc::clone(&method.pc_map),
-                        )
-                        .with_method_id(method.method_id);
+                            method.method_id,
+                        );
                         new_frame.set_local(0, JavaValue::Object(Some(receiver)));
                         let mut local_idx = 1;
                         for &arg in args_slice.iter() {
@@ -1842,10 +1846,23 @@ impl Interpreter {
                             return StepResult::MonitorEnter(m);
                         }
                     } else {
-                        let owned_target = target_class.into_owned();
+                        // Copy target_class onto the stack to release the immutable `heap` borrow
+                        // before `native_handler.try_handle(&mut heap)` with zero heap allocation.
+                        let mut stack_buf = [0u8; 96];
+                        let (stack_len, fallback_owned) = if target_class.len() <= stack_buf.len() {
+                            let len = target_class.len();
+                            stack_buf[..len].copy_from_slice(target_class.as_bytes());
+                            (len, None)
+                        } else {
+                            (0, Some(target_class.into_owned()))
+                        };
+                        let target_str: &str = match fallback_owned.as_deref() {
+                            Some(s) => s,
+                            None => std::str::from_utf8(&stack_buf[..stack_len]).unwrap_or(""),
+                        };
                         if N::ENABLED {
                             match native_handler.try_handle(
-                                &owned_target,
+                                target_str,
                                 method_name,
                                 descriptor,
                                 Some(receiver),
@@ -1866,7 +1883,11 @@ impl Interpreter {
                             }
                         }
                         return StepResult::NativeCall {
-                            class_name: owned_target,
+                            class_name: fallback_owned.unwrap_or_else(|| {
+                                std::str::from_utf8(&stack_buf[..stack_len])
+                                    .unwrap_or("")
+                                    .to_string()
+                            }),
                             method_name: method_name.clone(),
                             descriptor: descriptor.clone(),
                             receiver: Some(receiver),

@@ -420,6 +420,45 @@ impl Player {
         0
     }
 
+    /// Advances playback timeline and loop/end-of-media state by `count` samples without
+    /// synthesizing PCM samples (used when host audio output is muted).
+    pub fn advance_silent(&mut self, count: usize) {
+        if self.state != STATE_STARTED || count == 0 {
+            return;
+        }
+        if let Some(ref mut synth) = self.midi_synth {
+            synth.advance_silent(count);
+            if !synth.is_playing {
+                self.state = STATE_PREFETCHED;
+            }
+        } else if let Some(ref wav) = self.wav_decoder {
+            let total_len = wav.samples.len();
+            if total_len == 0 {
+                self.state = STATE_PREFETCHED;
+                return;
+            }
+            let mut remaining = count;
+            while remaining > 0 {
+                let available = total_len.saturating_sub(self.wav_play_head);
+                if remaining < available {
+                    self.wav_play_head += remaining;
+                    break;
+                }
+                remaining -= available;
+                if self.loop_count < 0 || self.loop_count > 1 {
+                    if self.loop_count > 1 {
+                        self.loop_count -= 1;
+                    }
+                    self.wav_play_head = 0;
+                } else {
+                    self.wav_play_head = total_len;
+                    self.state = STATE_PREFETCHED;
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn render_audio_samples(&mut self, count: usize, dest: &mut Vec<f32>) {
         if self.state != STATE_STARTED {
             return;
@@ -827,5 +866,28 @@ mod tests {
             player.midi_synth.is_none(),
             "MMMD SMAF stream must not be misrouted to MIDI synth"
         );
+    }
+
+    #[test]
+    fn advance_silent_advances_midi_and_wav_to_prefetched_without_pcm() {
+        let mut audio = AudioRingBuffer::new(8000);
+        let mut midi = Player::new(3, "audio/midi", midi_bytes(), 8000);
+        midi.set_loop_count(1);
+        midi.start(&mut audio);
+        assert_eq!(midi.state, STATE_STARTED);
+        midi.advance_silent(16_000);
+        assert_eq!(midi.state, STATE_PREFETCHED);
+        assert_eq!(audio.len(), 0);
+
+        let mut wav = wav_player();
+        wav.set_loop_count(1);
+        wav.start(&mut audio);
+        assert_eq!(wav.state, STATE_STARTED);
+        wav.advance_silent(400);
+        assert_eq!(wav.state, STATE_STARTED);
+        assert_eq!(wav.wav_play_head, 400);
+        wav.advance_silent(500);
+        assert_eq!(wav.state, STATE_PREFETCHED);
+        assert_eq!(audio.len(), 0);
     }
 }

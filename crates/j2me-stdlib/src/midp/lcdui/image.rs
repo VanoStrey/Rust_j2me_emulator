@@ -71,6 +71,8 @@ pub struct Image {
     pub height: i32,
     pub pixels: PixelBuffer, // RGBA8888 (in memory: byte 0=R, 1=G, 2=B, 3=A)
     pub is_mutable: bool,
+    #[serde(default)]
+    pub is_opaque: bool,
 }
 
 #[inline(always)]
@@ -97,6 +99,7 @@ impl Image {
             height: h,
             pixels: PixelBuffer::new(vec![make_rgba(255, 255, 255, 255); size]), // Default white
             is_mutable: true,
+            is_opaque: false,
         }
     }
 
@@ -114,15 +117,18 @@ impl Image {
             height: h,
             pixels: PixelBuffer::new(vec![pixel; size]),
             is_mutable: true,
+            is_opaque: false,
         }
     }
 
     pub fn new_immutable(width: i32, height: i32, pixels: Vec<u32>) -> Self {
+        let is_opaque = pixels.iter().all(|&p| p >= 0xFF00_0000);
         Self {
             width: width.max(1),
             height: height.max(1),
             pixels: PixelBuffer::new(pixels),
             is_mutable: false,
+            is_opaque,
         }
     }
 

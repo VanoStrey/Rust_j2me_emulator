@@ -45,9 +45,19 @@ impl NativeBridge {
         context: &mut VmContext,
     ) -> Option<Result<Option<JavaValue>, String>> {
         // 21b. javax/microedition/lcdui/game/Sprite & Layer (excluding TiledLayer, which is handled in 21d)
-        let is_tiled_layer = cls == "javax/microedition/lcdui/game/TiledLayer"
-            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/TiledLayer");
-        let is_sprite_or_layer = !is_tiled_layer
+        // Fast-skip hierarchy checks for leaf Graphics/DirectGraphics/Image/Font classes (hottest draw path).
+        let is_leaf_graphics = matches!(
+            cls,
+            "javax/microedition/lcdui/Graphics"
+                | "com/nokia/mid/ui/DirectGraphics"
+                | "javax/microedition/lcdui/Image"
+                | "javax/microedition/lcdui/Font"
+        );
+        let is_tiled_layer = !is_leaf_graphics
+            && (cls == "javax/microedition/lcdui/game/TiledLayer"
+                || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/TiledLayer"));
+        let is_sprite_or_layer = !is_leaf_graphics
+            && !is_tiled_layer
             && (cls == "javax/microedition/lcdui/game/Sprite"
                 || cls == "javax/microedition/lcdui/game/Layer"
                 || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/game/Sprite")

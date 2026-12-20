@@ -426,6 +426,7 @@ impl J2meEmulator {
                 yield_count_in_frame: st.yield_count_in_frame,
                 consecutive_yields: st.consecutive_yields,
                 strict_mode: st.strict_mode,
+                frame_pool: Vec::with_capacity(16),
             });
         }
 

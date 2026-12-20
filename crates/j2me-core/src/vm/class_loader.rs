@@ -948,7 +948,7 @@ impl ClassLoader {
         field_name: &str,
         descriptor: &str,
     ) -> JavaValue {
-        if !self.pending_string_constants.is_empty() {
+        if descriptor == "Ljava/lang/String;" && !self.pending_string_constants.is_empty() {
             let owner = self.resolve_field_owner(class_name, field_name, descriptor);
             let typed_key = format!("{}:{}", field_name, descriptor);
             if let Some(s) = self
@@ -1020,8 +1020,52 @@ impl ClassLoader {
         descriptor: &str,
         val: JavaValue,
     ) {
+        let is_string_pending =
+            descriptor == "Ljava/lang/String;" && !self.pending_string_constants.is_empty();
+        if !is_string_pending {
+            // Zero-allocation hot path: resolve owner from cache and update existing static slot in-place.
+            let normalized = normalize_class_name(class_name);
+            let h = fast_hash3(normalized.as_ref(), field_name, descriptor);
+            let updated_in_place = {
+                let cache = self.field_owner_cache.borrow();
+                if let Some((c, f, d, owner)) = cache.get(&h) {
+                    if c == normalized.as_ref() && f == field_name && d == descriptor {
+                        if let Some(entry) = self.static_fields.get_mut(owner.as_str()) {
+                            let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                                if let Some(slot) = entry.get_mut(typed_key) {
+                                    *slot = val;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if hit {
+                                if let Some(slot) = entry.get_mut(field_name) {
+                                    *slot = val;
+                                } else {
+                                    entry.insert(field_name.to_string(), val);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if updated_in_place {
+                return;
+            }
+        }
+
         let owner = self.resolve_field_owner(class_name, field_name, descriptor);
-        if !self.pending_string_constants.is_empty() {
+        if is_string_pending {
             let typed_key = format!("{}:{}", field_name, descriptor);
             self.pending_string_constants
                 .remove(&(owner.clone(), typed_key));

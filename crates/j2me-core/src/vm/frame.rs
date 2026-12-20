@@ -59,6 +59,49 @@ impl Frame {
         self
     }
 
+    /// Re-initializes a recycled `Frame` in-place, preserving heap capacities of
+    /// `class_name`, `method_name`, `descriptor`, `locals`, `stack`, and `exception_table`
+    /// to eliminate per-call heap allocations in the bytecode interpreter.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn reuse(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        instructions: Arc<Vec<Instruction>>,
+        max_locals: usize,
+        max_stack: usize,
+        exception_table: &[ExceptionTableEntry],
+        pc_map: Arc<HashMap<u16, usize>>,
+        method_id: u32,
+    ) {
+        self.class_name.clear();
+        self.class_name.push_str(class_name);
+        self.method_name.clear();
+        self.method_name.push_str(method_name);
+        self.descriptor.clear();
+        self.descriptor.push_str(descriptor);
+        self.instructions = instructions;
+        self.pc = 0;
+        self.locals.clear();
+        self.locals.resize(max_locals, JavaValue::Int(0));
+        self.stack.clear();
+        if self.stack.capacity() < max_stack {
+            self.stack.reserve(max_stack - self.stack.len());
+        }
+        self.exception_table.clear();
+        if !exception_table.is_empty() {
+            self.exception_table.extend_from_slice(exception_table);
+        }
+        self.pc_map = pc_map;
+        self.sync_monitor = None;
+        self.last_loop_target = usize::MAX;
+        self.loop_iteration_count = 0;
+        self.method_id = method_id;
+        self.prev_pc = u32::MAX;
+    }
+
     #[inline]
     pub fn push(&mut self, val: JavaValue) {
         self.stack.push(val);
