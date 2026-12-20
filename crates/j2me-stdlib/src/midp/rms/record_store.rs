@@ -516,4 +516,20 @@ mod tests {
         assert!(rms.delete("scores"));
         assert!(rms.open("scores", false).is_err());
     }
+
+    #[test]
+    fn record_store_updates_last_modified_and_saturates_next_id() {
+        let mut store = RecordStore::new("meta");
+        assert_eq!(store.last_modified, 0);
+        let id = store.add_record(b"ok");
+        assert_eq!(id, 1);
+        assert!(store.last_modified > 0);
+        let prev_mod = store.last_modified;
+        assert!(store.set_record(id, b"ok2"));
+        assert!(store.last_modified > prev_mod);
+
+        store.next_id = i32::MAX;
+        let _ = store.add_record(b"max");
+        assert_eq!(store.next_id, i32::MAX);
+    }
 }

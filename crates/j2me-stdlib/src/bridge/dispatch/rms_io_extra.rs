@@ -1068,6 +1068,24 @@ impl NativeBridge {
             return Some(Ok(Some(JavaValue::Object(Some(arr)))));
         }
 
+        // 26c3. javax/microedition/pim/* (JSR-75 PIM - 19 games in catalog)
+        if cls == "javax/microedition/pim/PIM" {
+            match method_name {
+                "getInstance" => {
+                    let pim_id = heap.alloc_instance("javax/microedition/pim/PIM");
+                    return Some(Ok(Some(JavaValue::Object(Some(pim_id)))));
+                }
+                "listPIMLists" => {
+                    let arr = heap.alloc_array_typed(
+                        ArrayData::Reference(Vec::new()),
+                        "[Ljava/lang/String;".to_string(),
+                    );
+                    return Some(Ok(Some(JavaValue::Object(Some(arr)))));
+                }
+                _ => {}
+            }
+        }
+
         // 26d. javax/wireless/messaging/* (WMA) Stubs
         if cls.starts_with("javax/wireless/messaging/") {
             match cls.as_str() {
@@ -1100,12 +1118,40 @@ impl NativeBridge {
             }
         }
 
-        // 26e. Vendor Extensions: Siemens & Motorola Multimedia Stubs
+        // 26e. Vendor Extensions: Siemens & Motorola Multimedia
         if cls.starts_with("com/siemens/mp/") || cls.starts_with("com/motorola/multimedia/") {
             match method_name {
-                "play" | "playTone" | "vibrate" | "triggerVibrator" | "setLightOn"
-                | "setLightOff" | "setColor" | "startVibrate" | "stopVibrate"
-                | "backlightOn" | "backlightOff" => {
+                "playTone" => {
+                    context.audio_api_invoked = true;
+                    let note = args.first().and_then(|v| v.as_int().ok()).unwrap_or(60);
+                    let dur = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(200);
+                    if dur > 0 {
+                        context.audio.synthesize_tone(note.clamp(0, 127), dur, 80);
+                    }
+                    return Some(Ok(None));
+                }
+                "vibrate" | "triggerVibrator" | "startVibrate" => {
+                    let ms = args
+                        .first()
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(150)
+                        .max(0);
+                    context.vibration_active = ms > 0;
+                    return Some(Ok(None));
+                }
+                "stopVibrate" => {
+                    context.vibration_active = false;
+                    return Some(Ok(None));
+                }
+                "setLightOn" | "backlightOn" => {
+                    context.lights_level = 100;
+                    return Some(Ok(None));
+                }
+                "setLightOff" | "backlightOff" => {
+                    context.lights_level = 0;
+                    return Some(Ok(None));
+                }
+                "play" | "setColor" => {
                     return Some(Ok(None));
                 }
                 "getMelody" => {
