@@ -653,17 +653,19 @@ impl WavDecoder {
         })
     }
 
-    /// Decodes Yamaha SMAF / MMF (`MMMD`, `audio/x-smaf`) containers by extracting embedded
-    /// `Mwa`/`Atr` PCM/ADPCM wave chunks when present.
+    /// Decodes Yamaha SMAF / MMF (`MMMD`, `audio/x-smaf`) containers:
+    /// 1. Extracts embedded `Mwa`/`Awa` PCM/ADPCM wave chunks when present.
+    /// 2. Falls back to parsing and synthesizing Yamaha `MTR` + `Mtsq` note sequences
+    ///    (MA-2/MA-3/MA-5 Mobile Standard used by virtually all Samsung J2ME games).
     pub fn parse_smaf(data: &[u8], target_sample_rate: u32) -> Result<Self, String> {
         if data.len() < 16 || &data[0..4] != b"MMMD" {
             return Err("Invalid SMAF/MMF (MMMD) header".to_string());
         }
         let sr = target_sample_rate.max(8000);
-        // Scan for embedded wave chunk (`Mwa\x00`..`Mwa\x0f` or `Awa\x00`) inside MMMD
+        // 1. Scan for embedded wave chunk (`Mwa\x00`..`Mwa\x0f` or `Awa\x00`) inside MMMD
         let mut pos = 8usize;
         while pos + 8 <= data.len() {
-            if (&data[pos..pos + 3] == b"Mwa" || &data[pos..pos + 3] == b"Awa") && pos + 8 <= data.len() {
+            if &data[pos..pos + 3] == b"Mwa" || &data[pos..pos + 3] == b"Awa" {
                 let sz = u32::from_be_bytes([
                     data[pos + 4],
                     data[pos + 5],
@@ -673,7 +675,6 @@ impl WavDecoder {
                 let start = pos + 8;
                 let end = start.saturating_add(sz).min(data.len());
                 if end > start {
-                    // Decode Yamaha 4-bit ADPCM / 8-bit PCM payload
                     let raw = &data[start..end];
                     let mut src = Vec::with_capacity(raw.len());
                     for &b in raw {
@@ -692,7 +693,219 @@ impl WavDecoder {
             }
             pos += 1;
         }
-        Err("SMAF/MMF container has no decodable wave chunks".to_string())
+
+        // 2. Parse Yamaha SMAF `MTR` + `Mtsq` note sequence tracks
+        let read_vlq = |buf: &[u8], p: &mut usize| -> u64 {
+            let mut val = 0u64;
+            for _ in 0..4 {
+                if *p >= buf.len() {
+                    break;
+                }
+                let b = buf[*p];
+                *p += 1;
+                val = (val << 7) | (b & 0x7F) as u64;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+            }
+            val
+        };
+        let timebase_ms = |code: u8| -> f64 {
+            match code {
+                0x00 => 1.0,
+                0x01 => 2.0,
+                0x02 => 4.0,
+                0x03 => 5.0,
+                0x10 => 10.0,
+                0x11 => 20.0,
+                0x12 => 40.0,
+                0x13 => 50.0,
+                _ => 4.0,
+            }
+        };
+
+        let mut notes: Vec<(f64, u8, f64, u8)> = Vec::new(); // (start_ms, midi_note, gate_ms, velocity)
+        let mut cur_tb_d = 4.0f64;
+        let mut cur_tb_g = 4.0f64;
+        let mut max_end_ms = 0.0f64;
+        let mut scan = 8usize;
+
+        while scan + 8 <= data.len() {
+            if &data[scan..scan + 3] == b"MTR" {
+                let sz = u32::from_be_bytes([
+                    data[scan + 4],
+                    data[scan + 5],
+                    data[scan + 6],
+                    data[scan + 7],
+                ]) as usize;
+                let hdr_start = scan + 8;
+                if hdr_start + 4 <= data.len() {
+                    cur_tb_d = timebase_ms(data[hdr_start + 2]);
+                    cur_tb_g = timebase_ms(data[hdr_start + 3]);
+                }
+                let mtr_end = hdr_start.saturating_add(sz).min(data.len());
+                // Find Mtsq sub-chunk inside this MTR block
+                let mut inner = hdr_start;
+                while inner + 8 <= mtr_end {
+                    if &data[inner..inner + 4] == b"Mtsq" {
+                        let msz = u32::from_be_bytes([
+                            data[inner + 4],
+                            data[inner + 5],
+                            data[inner + 6],
+                            data[inner + 7],
+                        ]) as usize;
+                        let s_start = inner + 8;
+                        let s_end = s_start.saturating_add(msz).min(data.len());
+                        let seq = &data[s_start..s_end];
+                        let mut p = 0usize;
+                        let mut t_ms = 0.0f64;
+                        let mut running_status: u8 = 0;
+
+                        while p < seq.len() && notes.len() < 4096 {
+                            let delta = read_vlq(seq, &mut p);
+                            t_ms += delta as f64 * cur_tb_d;
+                            if p >= seq.len() {
+                                break;
+                            }
+                            let b = seq[p];
+                            let status = if b >= 0x80 {
+                                p += 1;
+                                if b < 0xF0 {
+                                    running_status = b;
+                                }
+                                b
+                            } else if running_status >= 0x80 {
+                                running_status
+                            } else {
+                                p += 1;
+                                continue;
+                            };
+
+                            match status {
+                                0xF0 => {
+                                    let syx_len = read_vlq(seq, &mut p) as usize;
+                                    p = p.saturating_add(syx_len).min(seq.len());
+                                }
+                                0xFF => {
+                                    if p >= seq.len() {
+                                        break;
+                                    }
+                                    let meta_type = seq[p];
+                                    p += 1;
+                                    if meta_type == 0x2F {
+                                        break;
+                                    }
+                                    let mlen = read_vlq(seq, &mut p) as usize;
+                                    p = p.saturating_add(mlen).min(seq.len());
+                                }
+                                0x80..=0x8F => {
+                                    // MA-3/MA-5 short Note (note, gate_time)
+                                    if p >= seq.len() {
+                                        break;
+                                    }
+                                    let note = seq[p];
+                                    p += 1;
+                                    let gate_ticks = read_vlq(seq, &mut p);
+                                    let gate_ms = (gate_ticks as f64 * cur_tb_g).clamp(15.0, 2000.0);
+                                    if note > 0 && note < 128 {
+                                        notes.push((t_ms, note, gate_ms, 96));
+                                        max_end_ms = max_end_ms.max(t_ms + gate_ms);
+                                    }
+                                }
+                                0x90..=0x9F => {
+                                    // Full Note (note, velocity, gate_time)
+                                    if p + 1 >= seq.len() {
+                                        break;
+                                    }
+                                    let note = seq[p];
+                                    let vel = seq[p + 1];
+                                    p += 2;
+                                    let gate_ticks = read_vlq(seq, &mut p);
+                                    let gate_ms = (gate_ticks as f64 * cur_tb_g).clamp(15.0, 2000.0);
+                                    if vel > 0 && note < 128 {
+                                        notes.push((t_ms, note, gate_ms, vel));
+                                        max_end_ms = max_end_ms.max(t_ms + gate_ms);
+                                    }
+                                }
+                                0xA0..=0xBF | 0xE0..=0xEF => {
+                                    p = p.saturating_add(2).min(seq.len());
+                                }
+                                0xC0..=0xDF => {
+                                    p = p.saturating_add(1).min(seq.len());
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    inner += 1;
+                }
+                scan = mtr_end.max(scan + 8);
+            } else {
+                scan += 1;
+            }
+        }
+
+        if notes.is_empty() {
+            return Err("SMAF/MMF container has no decodable wave or MTR/Mtsq chunks".to_string());
+        }
+
+        // Clamp rendered duration to 30s to keep memory bounded in WASM
+        let total_ms = max_end_ms.min(30_000.0);
+        let total_samples = ((total_ms / 1000.0) * sr as f64).ceil() as usize;
+        if total_samples == 0 {
+            return Err("SMAF/MMF sequence produced zero samples".to_string());
+        }
+        let mut samples = vec![0.0f32; total_samples];
+        let sr_f = sr as f32;
+
+        for (start_ms, midi_note, gate_ms, vel) in notes {
+            if start_ms >= total_ms {
+                continue;
+            }
+            let start_idx = ((start_ms / 1000.0) * sr as f64) as usize;
+            let len = (((gate_ms / 1000.0) * sr as f64).round() as usize)
+                .min(total_samples.saturating_sub(start_idx));
+            if len == 0 {
+                continue;
+            }
+            let freq = 440.0f32 * 2.0f32.powf((midi_note as f32 - 69.0) / 12.0);
+            let amp = (vel as f32 / 127.0) * 0.25;
+            let attack = (sr_f * 0.005).min(len as f32 * 0.25) as usize;
+            let release = (sr_f * 0.025).min(len as f32 * 0.4) as usize;
+
+            for i in 0..len {
+                let env = if attack > 0 && i < attack {
+                    i as f32 / attack as f32
+                } else if release > 0 && i + release >= len {
+                    (len - 1 - i) as f32 / release as f32
+                } else {
+                    1.0
+                };
+                let t = i as f32 / sr_f;
+                let phase = (freq * t).fract();
+                // Warm blend of fundamental sine + subtle triangle harmonic (retro FM feel)
+                let tri = 4.0 * (phase - 0.5).abs() - 1.0;
+                let sine = (std::f32::consts::TAU * phase).sin();
+                samples[start_idx + i] += (sine * 0.65 + tri * 0.35) * amp * env;
+            }
+        }
+
+        // Normalize softly to prevent clipping
+        let peak = samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        if peak > 0.9 {
+            let norm = 0.85 / peak;
+            for s in &mut samples {
+                *s *= norm;
+            }
+        }
+
+        Ok(Self {
+            sample_rate: sr,
+            channels: 1,
+            bits_per_sample: 16,
+            samples,
+        })
     }
 
     fn resample(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
@@ -1007,5 +1220,33 @@ mod tests {
             upsampled.samples.len()
         );
         assert!(upsampled.samples.iter().all(|s| s.abs() < 0.001));
+    }
+
+    #[test]
+    fn parses_smaf_mtr_mtsq_note_sequence() {
+        // Minimal MMMD -> MTR\x05 -> Mtsq with one 0x90 note and one 0x80 MA-3/MA-5 short note
+        let mtsq: &[u8] = &[
+            0x00, 0x90, 0x48, 0x60, 0x10, // delta=0, C5, vel=96, gate=16 (64ms)
+            0x10, 0x80, 0x43, 0x10,       // delta=16 (64ms), G4, gate=16 (64ms)
+            0x08, 0xFF, 0x2F, 0x00,       // EOT
+        ];
+        let mut mtr = Vec::new();
+        mtr.extend_from_slice(&[0x02, 0x00, 0x02, 0x02]); // Mobile Standard, 4ms/tick
+        mtr.extend_from_slice(b"Mtsq");
+        mtr.extend_from_slice(&(mtsq.len() as u32).to_be_bytes());
+        mtr.extend_from_slice(mtsq);
+
+        let mut mmmd = Vec::new();
+        mmmd.extend_from_slice(b"MMMD");
+        let total_sz = (8 + mtr.len()) as u32;
+        mmmd.extend_from_slice(&total_sz.to_be_bytes());
+        mmmd.extend_from_slice(b"MTR\x05");
+        mmmd.extend_from_slice(&(mtr.len() as u32).to_be_bytes());
+        mmmd.extend_from_slice(&mtr);
+
+        let wav = WavDecoder::parse_smaf(&mmmd, 8000).expect("must decode MTR/Mtsq SMAF");
+        assert!(wav.samples.len() > 800, "expected audible PCM length, got {}", wav.samples.len());
+        let peak = wav.samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak > 0.05, "expected audible peak, got {peak}");
     }
 }
