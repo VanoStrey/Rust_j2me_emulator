@@ -1008,57 +1008,61 @@ impl WavDecoder {
     }
 
     /// Synthesize a JSR-135 `ToneControl` sequence (`audio/x-tone-seq`) into mono `f32` PCM.
+    /// Supports VERSION (-2), TEMPO (-3), RESOLUTION (-4), BLOCK_START (-5), BLOCK_END (-6),
+    /// PLAY_BLOCK (-7), SET_VOLUME (-8), REPEAT (-9), SILENCE (-1), and note events (0..=127).
     pub fn parse_tone_sequence(seq: &[i8], target_sample_rate: u32) -> Result<Self, String> {
         let sr = target_sample_rate.max(8000) as f32;
+        let max_samples = (sr as usize).saturating_mul(60); // 60s safety cap
         let mut tempo: f32 = 30.0; // default 30 -> 120 BPM
         let mut resolution: f32 = 64.0;
         let mut volume: f32 = 100.0;
         let mut samples = Vec::new();
-        let mut i = 0;
+        let mut blocks: std::collections::HashMap<i8, (usize, usize)> =
+            std::collections::HashMap::new();
 
+        // Pass 1: index all BLOCK_START (-5) .. BLOCK_END (-6) ranges
+        let mut i = 0;
+        let mut open_block: Option<(i8, usize)> = None;
         while i + 1 < seq.len() {
             let cmd = seq[i];
             let arg = seq[i + 1];
             i += 2;
             match cmd {
-                -2 => {} // VERSION
-                -3 if arg > 0 => {
-                    tempo = arg as f32;
+                -5 => {
+                    // BLOCK_START: start recording body right after this pair
+                    open_block = Some((arg, i));
                 }
-                -4 if arg > 0 => {
-                    resolution = arg as f32;
-                }
-                -7..=-5 => {} // BLOCK_START / BLOCK_END / PLAY_BLOCK
-                -8 => {
-                    volume = (arg as i32).clamp(0, 100) as f32;
-                }
-                -9 if i + 1 < seq.len() => {
-                    // REPEAT: arg = count, followed by note, duration
-                    let count = (arg as i32).clamp(1, 32);
-                    let note = seq[i];
-                    let dur = seq[i + 1];
-                    i += 2;
-                    let dur_sec =
-                        (dur.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
-                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
-                    for _ in 0..count {
-                        Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
+                -6 => {
+                    // BLOCK_END: finalize matching block body
+                    if let Some((block_num, body_start)) = open_block.take() {
+                        if block_num == arg || block_num >= 0 {
+                            blocks.insert(block_num, (body_start, i - 2));
+                        }
                     }
                 }
-                -1 => {
-                    // SILENCE
-                    let dur_sec = (arg.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
-                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
-                    samples.resize(samples.len() + n_samp, 0.0);
-                }
-                note if note >= 0 => {
-                    let dur_sec = (arg.max(1) as f32 * 240.0) / (resolution * tempo.max(1.0) * 4.0);
-                    let n_samp = ((sr * dur_sec) as usize).min(sr as usize * 4);
-                    Self::append_tone_note(&mut samples, note, n_samp, volume, sr);
+                -9 if i + 1 < seq.len() => {
+                    // Skip REPEAT's (note, dur) operand pair
+                    i += 2;
                 }
                 _ => {}
             }
         }
+
+        // Pass 2: render top-level sequence (skipping block definitions, expanding PLAY_BLOCK)
+        Self::render_tone_range(
+            seq,
+            0,
+            seq.len(),
+            &blocks,
+            &mut tempo,
+            &mut resolution,
+            &mut volume,
+            &mut samples,
+            sr,
+            max_samples,
+            0,
+        );
+
         if samples.is_empty() {
             return Err("Empty tone sequence".to_string());
         }
@@ -1068,6 +1072,116 @@ impl WavDecoder {
             bits_per_sample: 16,
             samples,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tone_range(
+        seq: &[i8],
+        start: usize,
+        end: usize,
+        blocks: &std::collections::HashMap<i8, (usize, usize)>,
+        tempo: &mut f32,
+        resolution: &mut f32,
+        volume: &mut f32,
+        samples: &mut Vec<f32>,
+        sr: f32,
+        max_samples: usize,
+        depth: usize,
+    ) {
+        if depth > 8 || start >= end {
+            return;
+        }
+        let mut i = start;
+        let mut in_block_def = false;
+        while i + 1 < end && samples.len() < max_samples {
+            let cmd = seq[i];
+            let arg = seq[i + 1];
+            i += 2;
+
+            if in_block_def {
+                if cmd == -6 {
+                    in_block_def = false;
+                } else if cmd == -9 && i + 1 < end {
+                    i += 2;
+                }
+                continue;
+            }
+
+            match cmd {
+                -2 => {} // VERSION
+                -3 if arg > 0 => {
+                    *tempo = arg as f32;
+                }
+                -4 if arg > 0 => {
+                    *resolution = arg as f32;
+                }
+                -5 => {
+                    // Skip block definition body during top-level playback
+                    if depth == 0 {
+                        in_block_def = true;
+                    }
+                }
+                -6 => {} // BLOCK_END
+                -7 => {
+                    // PLAY_BLOCK
+                    if let Some(&(b_start, b_end)) = blocks.get(&arg) {
+                        Self::render_tone_range(
+                            seq,
+                            b_start,
+                            b_end,
+                            blocks,
+                            tempo,
+                            resolution,
+                            volume,
+                            samples,
+                            sr,
+                            max_samples,
+                            depth + 1,
+                        );
+                    }
+                }
+                -8 => {
+                    *volume = (arg as i32).clamp(0, 100) as f32;
+                }
+                -9 if i + 1 < end => {
+                    // REPEAT: arg = count, followed by note, duration
+                    let count = (arg as i32).clamp(1, 32);
+                    let note = seq[i];
+                    let dur = seq[i + 1];
+                    i += 2;
+                    let dur_sec =
+                        (dur.max(1) as f32 * 240.0) / (*resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize)
+                        .min(sr as usize * 4)
+                        .min(max_samples.saturating_sub(samples.len()));
+                    for _ in 0..count {
+                        if samples.len() >= max_samples {
+                            break;
+                        }
+                        let take = n_samp.min(max_samples.saturating_sub(samples.len()));
+                        Self::append_tone_note(samples, note, take, *volume, sr);
+                    }
+                }
+                -1 => {
+                    // SILENCE
+                    let dur_sec =
+                        (arg.max(1) as f32 * 240.0) / (*resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize)
+                        .min(sr as usize * 4)
+                        .min(max_samples.saturating_sub(samples.len()));
+                    samples.resize(samples.len() + n_samp, 0.0);
+                }
+                note if note >= 0 => {
+                    let dur_sec =
+                        (arg.max(1) as f32 * 240.0) / (*resolution * tempo.max(1.0) * 4.0);
+                    let n_samp = ((sr * dur_sec) as usize)
+                        .min(sr as usize * 4)
+                        .min(max_samples.saturating_sub(samples.len()));
+                    Self::append_tone_note(samples, note, n_samp, *volume, sr);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn append_tone_note(samples: &mut Vec<f32>, note: i8, n_samp: usize, volume: f32, sr: f32) {
@@ -1248,5 +1362,25 @@ mod tests {
         assert!(wav.samples.len() > 800, "expected audible PCM length, got {}", wav.samples.len());
         let peak = wav.samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
         assert!(peak > 0.05, "expected audible peak, got {peak}");
+    }
+
+    #[test]
+    fn parses_tone_control_blocks_and_play_block() {
+        // Define block 0 (C4, E4) and play it twice via PLAY_BLOCK (-7, 0)
+        let seq_single: &[i8] = &[-2, 1, -3, 30, -4, 64, 60, 8, 64, 8];
+        let seq_blocks: &[i8] = &[
+            -2, 1, -3, 30, -4, 64,
+            -5, 0, 60, 8, 64, 8, -6, 0, // block 0
+            -7, 0,                      // play block 0
+            -7, 0,                      // play block 0 again
+        ];
+        let one = WavDecoder::parse_tone_sequence(seq_single, 8000).expect("single seq");
+        let two = WavDecoder::parse_tone_sequence(seq_blocks, 8000).expect("block seq");
+        assert_eq!(two.samples.len(), one.samples.len() * 2);
+
+        // Self-referential block must terminate cleanly under recursion depth guard
+        let seq_rec: &[i8] = &[-2, 1, -5, 0, 60, 8, -7, 0, -6, 0, -7, 0];
+        let rec = WavDecoder::parse_tone_sequence(seq_rec, 8000).expect("recursive block guard");
+        assert!(!rec.samples.is_empty());
     }
 }
