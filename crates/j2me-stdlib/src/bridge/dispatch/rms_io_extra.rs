@@ -249,7 +249,10 @@ impl NativeBridge {
                                 if let Some(dst_obj) = heap.get_mut(byte_arr_id) {
                                     if let Some(ArrayData::Byte(b)) = dst_obj.as_array_mut() {
                                         let u_offset = offset as usize;
-                                        if u_offset + data.len() > b.len() {
+                                        if u_offset
+                                            .checked_add(data.len())
+                                            .is_none_or(|end| end > b.len())
+                                        {
                                             let exc = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
                                             return Some(Err(format!("EXC:java/lang/ArrayIndexOutOfBoundsException:{}", exc.0)));
                                         }
@@ -290,17 +293,31 @@ impl NativeBridge {
                     context.last_native_call = Some("RecordStore.addRecord".to_string());
                     let name = Self::get_rms_name(receiver, heap);
                     let byte_arr_id = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let offset = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
-                    let len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
+                    let raw_offset = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let raw_len = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if raw_offset < 0 || raw_len < 0 {
+                        let exc = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/ArrayIndexOutOfBoundsException:{}",
+                            exc.0
+                        )));
+                    }
+                    let offset = raw_offset as usize;
+                    let len = raw_len as usize;
 
                     let slice: Vec<u8> = if let Some(id) = byte_arr_id {
                         if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(id) {
-                            let end = (offset + len).min(b.len());
-                            if offset <= end {
-                                b[offset..end].iter().map(|&x| x as u8).collect()
-                            } else {
-                                Vec::new()
-                            }
+                            let end = match offset.checked_add(len) {
+                                Some(e) if e <= b.len() => e,
+                                _ => {
+                                    let exc = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
+                                    return Some(Err(format!(
+                                        "EXC:java/lang/ArrayIndexOutOfBoundsException:{}",
+                                        exc.0
+                                    )));
+                                }
+                            };
+                            b[offset..end].iter().map(|&x| x as u8).collect()
                         } else {
                             Vec::new()
                         }
@@ -334,17 +351,31 @@ impl NativeBridge {
                         )));
                     }
                     let byte_arr_id = args.get(1).and_then(|v| v.as_object().ok()).flatten();
-                    let offset = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
-                    let len = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0) as usize;
+                    let raw_offset = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let raw_len = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if raw_offset < 0 || raw_len < 0 {
+                        let exc = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/ArrayIndexOutOfBoundsException:{}",
+                            exc.0
+                        )));
+                    }
+                    let offset = raw_offset as usize;
+                    let len = raw_len as usize;
 
                     let slice: Vec<u8> = if let Some(id) = byte_arr_id {
                         if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(id) {
-                            let end = (offset + len).min(b.len());
-                            if offset <= end {
-                                b[offset..end].iter().map(|&x| x as u8).collect()
-                            } else {
-                                Vec::new()
-                            }
+                            let end = match offset.checked_add(len) {
+                                Some(e) if e <= b.len() => e,
+                                _ => {
+                                    let exc = heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
+                                    return Some(Err(format!(
+                                        "EXC:java/lang/ArrayIndexOutOfBoundsException:{}",
+                                        exc.0
+                                    )));
+                                }
+                            };
+                            b[offset..end].iter().map(|&x| x as u8).collect()
                         } else {
                             Vec::new()
                         }

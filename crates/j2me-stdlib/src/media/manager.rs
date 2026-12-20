@@ -426,6 +426,9 @@ impl Player {
 
         if let Some(ref mut synth) = self.midi_synth {
             synth.render_samples(count, dest);
+            if !synth.is_playing {
+                self.state = STATE_PREFETCHED;
+            }
         } else if let Some(ref wav) = self.wav_decoder {
             let vol = self.volume.clamp(0, 100) as f32 / 100.0;
             let available = wav.samples.len().saturating_sub(self.wav_play_head);
@@ -795,6 +798,22 @@ mod tests {
             dc_bias2.abs() <= 0.0001,
             "Steady-state DC bias after 10k samples must be <= 0.0001, got: {}",
             dc_bias2
+        );
+    }
+
+    #[test]
+    fn midi_player_transitions_to_prefetched_when_finished() {
+        let mut player = Player::new(1, "audio/midi", midi_bytes(), 8000);
+        let mut audio = AudioRingBuffer::new(8000);
+        player.set_loop_count(1);
+        player.start(&mut audio);
+        assert_eq!(player.state, STATE_STARTED);
+
+        let mut out = Vec::new();
+        player.render_audio_samples(16_000, &mut out);
+        assert_eq!(
+            player.state, STATE_PREFETCHED,
+            "Player must transition back to STATE_PREFETCHED when MIDI finishes"
         );
     }
 }

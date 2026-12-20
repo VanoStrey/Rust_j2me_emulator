@@ -755,10 +755,21 @@ impl MidiSynthesizer {
         }
     }
 
+    fn reset_controllers(&mut self) {
+        self.programs = [0; 16];
+        self.pitch_bends = [0.0; 16];
+        self.channel_volumes = [1.0; 16];
+        self.channel_expressions = [1.0; 16];
+        self.channel_modulation = [0.0; 16];
+        self.sustain_pedal = [false; 16];
+        self.tempo_us_per_quarter = 500_000;
+    }
+
     pub fn reset(&mut self) {
         self.current_tick = 0;
         self.event_idx = 0;
         self.tick_accum = 0.0;
+        self.reset_controllers();
         self.dc_blocker.reset();
         for voice in &mut self.voices {
             voice.active = false;
@@ -1039,10 +1050,13 @@ impl MidiSynthesizer {
                         if self.loop_count > 1 {
                             self.loop_count -= 1;
                         }
-                        // Reset stuck notes before restarting timeline to avoid stacking polyphony
+                        // Reset stuck notes and channel/tempo controllers before restarting timeline
+                        // so CC7/CC11 fade-outs or sustain/tempo changes never silence subsequent loops.
                         self.all_notes_off();
+                        self.reset_controllers();
                         self.current_tick = 0;
                         self.event_idx = 0;
+                        self.tick_accum = 0.0;
                     } else {
                         // Finished
                         self.is_playing = false;
@@ -1339,5 +1353,30 @@ mod tests {
         synth.render_samples(1000, &mut tail);
         let peak = tail.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
         assert_eq!(peak, 0.0, "Synth must be completely silent after notes off");
+    }
+
+    #[test]
+    fn loop_wrap_resets_controllers_after_cc7_fadeout() {
+        // Track: NoteOn ch0, then CC7=0 fadeout, then NoteOff & EOT
+        let track = vec![
+            0x00, 0x90, 0x3C, 0x70, // tick 0: NoteOn C4
+            0x30, 0xB0, 0x07, 0x00, // tick 48: CC7 Volume = 0
+            0x30, 0x80, 0x3C, 0x00, // tick 96: NoteOff C4
+            0x00, 0xFF, 0x2F, 0x00, // EOT
+        ];
+        let seq = MidiSequence::parse(&smf(96, &[track])).unwrap();
+        let mut synth = MidiSynthesizer::new(seq, 8000);
+        synth.loop_count = -1;
+        synth.start();
+
+        // Render past first loop (~0.5s = 4000 samples) into second loop
+        let mut first = Vec::new();
+        synth.render_samples(4500, &mut first);
+        assert!(synth.channel_volumes[0] > 0.99, "CC7 must reset to 1.0 on loop wrap");
+
+        let mut second = Vec::new();
+        synth.render_samples(2000, &mut second);
+        let peak = second.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak > 0.01, "Second loop must remain audible after CC7=0 fadeout, got peak={peak}");
     }
 }

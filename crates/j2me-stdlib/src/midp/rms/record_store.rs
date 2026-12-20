@@ -22,9 +22,10 @@ impl RecordStore {
 
     pub fn add_record(&mut self, data: &[u8]) -> i32 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.records.insert(id, data.to_vec());
-        self.version += 1;
+        self.version = self.version.saturating_add(1);
+        self.last_modified = self.last_modified.saturating_add(1);
         id
     }
 
@@ -35,7 +36,8 @@ impl RecordStore {
     pub fn set_record(&mut self, id: i32, data: &[u8]) -> bool {
         if let Some(rec) = self.records.get_mut(&id) {
             *rec = data.to_vec();
-            self.version += 1;
+            self.version = self.version.saturating_add(1);
+            self.last_modified = self.last_modified.saturating_add(1);
             true
         } else {
             false
@@ -44,7 +46,8 @@ impl RecordStore {
 
     pub fn delete_record(&mut self, id: i32) -> bool {
         if self.records.remove(&id).is_some() {
-            self.version += 1;
+            self.version = self.version.saturating_add(1);
+            self.last_modified = self.last_modified.saturating_add(1);
             true
         } else {
             false
@@ -67,9 +70,10 @@ impl RecordStore {
     }
 
     pub fn get_size(&self) -> i32 {
-        let mut total = 0;
+        let mut total: i32 = 0;
         for r in self.records.values() {
-            total += r.len() as i32;
+            let chunk = r.len().min(i32::MAX as usize) as i32;
+            total = total.saturating_add(chunk);
         }
         total
     }
@@ -149,19 +153,19 @@ impl RmsManager {
         let mut parsed_stores = HashMap::new();
 
         for _ in 0..num_stores {
-            if pos + 2 > bytes.len() {
+            if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
                 return Err("Truncated store name length in RMS stream".to_string());
             }
             let name_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
             pos += 2;
-            if pos + name_len > bytes.len() {
+            if pos.checked_add(name_len).is_none_or(|end| end > bytes.len()) {
                 return Err("Truncated store name in RMS stream".to_string());
             }
             let name = String::from_utf8(bytes[pos..pos + name_len].to_vec())
                 .map_err(|e| format!("Invalid UTF-8 store name: {}", e))?;
             pos += name_len;
 
-            if pos + 8 > bytes.len() {
+            if pos.checked_add(8).is_none_or(|end| end > bytes.len()) {
                 return Err("Truncated store metadata in RMS stream".to_string());
             }
             let next_id =
