@@ -31,3 +31,6 @@ dumps/frame_*.raw
 /artifacts/
 /rms/
 
+# Local SpannerCG state & SCIP artifacts
+.spannercg/
+

@@ -78,7 +78,39 @@ When asked to modify a feature, go directly to the designated file. Do NOT grep 
 
 ---
 
-## 4. Agent Verification Suite
+## 4. SpannerCG Code Graph (Local MCP + CLI)
+
+Both `Rust_j2me_emulator` (`VanoStrey/Rust_j2me_emulator`) and companion `j2me_market` (`VanoStrey/j2me_market`) are indexed into a **shared local Spanner Omni code graph** (`omni @ localhost:15000`, Docker container `spannercg-omni`, persistent volume `spannercg-omni`). MCP is registered globally in `~/.gemini/config/mcp_config.json` (restart Antigravity once after initial install to expose `spannercg_*` tools).
+
+- **Use before broad greps / full-file reads:**
+  ```bash
+  spannercg explore "<query>"          # Relevant symbols + source + call paths in one shot
+  spannercg callers <symbol>           # Inbound callers (compiler-verified via SCIP)
+  spannercg impact <symbol> --depth 2  # What breaks if you change <symbol>
+  spannercg affected <file...>         # Tests impacted by modified files
+  spannercg status                     # Check both repos on localhost:15000
+  ```
+- **Refresh SCIP & sync after significant code changes:**
+  ```bash
+  "$(rustup which rust-analyzer)" scip . --output .spannercg/rust.scip --exclude-vendored-libraries
+  spannercg index --scip .spannercg/rust.scip --store-source
+  ```
+- **If `localhost:15000` is unreachable (macOS Docker Desktop):**
+  `spannercg-omni` binds loopback inside the container by default, so start/recreate it with `--listen-addresses 0.0.0.0`:
+  ```bash
+  docker start spannercg-omni
+  # First-time/recreate:
+  docker run -d --name spannercg-omni --restart unless-stopped --cpus=4 \
+    -p 127.0.0.1:15000:15000 -p 127.0.0.1:15026:15026 \
+    -v spannercg-omni:/spanner \
+    us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r4-lts.1 \
+    start-single-server --listen-addresses 0.0.0.0
+  ```
+- **Tracked vs. local:** `spannercg.json` is committed (contains only `repoId`); `.spannercg/` (local state & `rust.scip`) is gitignored.
+
+---
+
+## 5. Agent Verification Suite
 
 Before concluding any work turn, run:
 ```bash
