@@ -109,6 +109,7 @@ Both `Rust_j2me_emulator` (`VanoStrey/Rust_j2me_emulator`) and companion `j2me_m
     start-single-server --listen-addresses 0.0.0.0
   ```
 - **Tracked vs. local:** `spannercg.json` is committed (contains only `repoId`); `.spannercg/` (local state & `rust.scip`) is gitignored.
+- **Live LSP MCP (`lsp-mcp-server`):** Configured globally across all Antigravity profiles (`2`, `3`, `4` + base `~/.gemini/config/mcp_config.json`) wrapping `rust-analyzer` (`/opt/homebrew/bin/rust-analyzer`). Use `spannercg_explore` for indexed cross-repo call graphs and blast radius, and `lsp_*` tools (`lsp_goto_definition`, `lsp_find_references`, `lsp_hover`, diagnostics) for live checks on uncommitted edits.
 
 ---
 
