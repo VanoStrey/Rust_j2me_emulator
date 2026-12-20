@@ -943,10 +943,20 @@ impl NativeBridge {
                                 bytes = b[start..end].iter().map(|&x| x as u8).collect();
                             }
                         }
-                        let content_type = if bytes.starts_with(b"MThd") {
+                        let content_type = if bytes.starts_with(b"MMMD") {
+                            "audio/x-smaf"
+                        } else if bytes.starts_with(b"MThd") {
+                            "audio/midi"
+                        } else if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"RMID" {
                             "audio/midi"
                         } else if bytes.starts_with(b"RIFF") {
                             "audio/wav"
+                        } else if bytes.starts_with(b"#!AMR\n") {
+                            "audio/amr"
+                        } else if bytes.starts_with(b".snd") {
+                            "audio/basic"
+                        } else if clip_type == 1 {
+                            "audio/x-smaf"
                         } else if clip_type == 2 {
                             "audio/mpeg"
                         } else {

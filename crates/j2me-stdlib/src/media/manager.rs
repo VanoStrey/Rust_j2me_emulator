@@ -240,7 +240,11 @@ impl Player {
             .windows(4)
             .take(256)
             .any(|w| w == b"MThd");
-        let is_midi = is_rmid || ct_lower.contains("midi") || has_mthd;
+        let is_smaf = ct_lower.contains("smaf")
+            || ct_lower.contains("mmf")
+            || (media_data.len() >= 4 && &media_data[0..4] == b"MMMD");
+        let has_smaf_magic = media_data.len() >= 4 && &media_data[0..4] == b"MMMD";
+        let is_midi = !has_smaf_magic && (is_rmid || ct_lower.contains("midi") || has_mthd);
         let is_tone_seq = ct_lower.contains("tone-seq") || ct_lower.contains("tone_seq");
         let is_nokia_ott = ct_lower.contains("nokia-ott")
             || ct_lower.contains("ringing-tone")
@@ -248,9 +252,6 @@ impl Player {
         let is_au = ct_lower.contains("audio/basic")
             || ct_lower.contains("audio/au")
             || (media_data.len() >= 4 && &media_data[0..4] == b".snd");
-        let is_smaf = ct_lower.contains("smaf")
-            || ct_lower.contains("mmf")
-            || (media_data.len() >= 4 && &media_data[0..4] == b"MMMD");
         let is_wav = !is_rmid
             && (ct_lower.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF"));
         let is_amr =
@@ -814,6 +815,17 @@ mod tests {
         assert_eq!(
             player.state, STATE_PREFETCHED,
             "Player must transition back to STATE_PREFETCHED when MIDI finishes"
+        );
+    }
+
+    #[test]
+    fn smaf_mmmd_magic_overrides_mislabeled_midi_content_type() {
+        // Minimal valid SMAF (MMMD) header so Player routes to parse_smaf, not MidiSequence::parse
+        let smaf = b"MMMD\x00\x00\x00\x08CNTI\x00\x00\x00\x00".to_vec();
+        let player = Player::new(2, "audio/midi", smaf, 8000);
+        assert!(
+            player.midi_synth.is_none(),
+            "MMMD SMAF stream must not be misrouted to MIDI synth"
         );
     }
 }
