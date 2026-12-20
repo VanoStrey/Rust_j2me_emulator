@@ -20,6 +20,7 @@ use std::fs;
 use std::time::Instant;
 
 mod bench;
+mod capture;
 mod fuzzer;
 mod gui_server;
 mod market;
@@ -34,6 +35,44 @@ fn main() {
             eprintln!("[MCP FATAL] {}", e);
             std::process::exit(1);
         }
+        return;
+    }
+
+    // Isolated smart 4-frame screenshot capture worker (`j2me-cli --capture-worker <jar> --out-dir <dir>`)
+    if args.len() > 2 && args[1] == "--capture-worker" {
+        let jar_path = std::path::PathBuf::from(&args[2]);
+        let mut out_dir = std::path::PathBuf::from("capture_out");
+        let mut width: usize = 240;
+        let mut height: usize = 320;
+        let mut ticks: usize = 450;
+        let mut seed: u64 = 42;
+        let mut idx = 3;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--out-dir" if idx + 1 < args.len() => {
+                    out_dir = std::path::PathBuf::from(&args[idx + 1]);
+                    idx += 2;
+                }
+                "--width" if idx + 1 < args.len() => {
+                    width = args[idx + 1].parse().unwrap_or(240);
+                    idx += 2;
+                }
+                "--height" if idx + 1 < args.len() => {
+                    height = args[idx + 1].parse().unwrap_or(320);
+                    idx += 2;
+                }
+                "--ticks" if idx + 1 < args.len() => {
+                    ticks = args[idx + 1].parse().unwrap_or(450);
+                    idx += 2;
+                }
+                "--seed" if idx + 1 < args.len() => {
+                    seed = args[idx + 1].parse().unwrap_or(42);
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        }
+        capture::run_capture_worker(&jar_path, &out_dir, width, height, ticks, seed);
         return;
     }
 
