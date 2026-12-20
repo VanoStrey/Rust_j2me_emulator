@@ -1,3 +1,10 @@
 {
-  "repoId": "VanoStrey/Rust_j2me_emulator"
+  "repoId": "VanoStrey/Rust_j2me_emulator",
+  "exclude": [
+    "web/freej2me/**",
+    "scripts/archive/**",
+    "fixtures/**",
+    "experiments/**",
+    "testing/**"
+  ]
 }

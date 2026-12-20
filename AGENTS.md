@@ -92,9 +92,11 @@ Both `Rust_j2me_emulator` (`VanoStrey/Rust_j2me_emulator`) and companion `j2me_m
   ```
 - **Refresh SCIP & sync after significant code changes:**
   ```bash
-  "$(rustup which rust-analyzer)" scip . --output .spannercg/rust.scip --exclude-vendored-libraries
-  spannercg index --scip .spannercg/rust.scip --store-source
+  ./scripts/spannercg_refresh.sh            # regenerates rust.scip and runs `spannercg sync`
+  ./scripts/spannercg_refresh.sh --rebuild  # drops and rebuilds graph (use after changing spannercg.json excludes)
   ```
+  A local non-blocking `.git/hooks/post-commit` hook triggers `./scripts/spannercg_refresh.sh` in the background (logs to `.spannercg/sync.log`).
+- **Corpus hygiene:** `spannercg.json` excludes `web/freej2me/**`, `scripts/archive/**`, `fixtures/**`, `experiments/**`, `testing/**` (`96%` compiler-verified coverage across 137 files).
 - **If `localhost:15000` is unreachable (macOS Docker Desktop):**
   `spannercg-omni` binds loopback inside the container by default, so start/recreate it with `--listen-addresses 0.0.0.0`:
   ```bash
