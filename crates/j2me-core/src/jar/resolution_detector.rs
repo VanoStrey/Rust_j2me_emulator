@@ -153,6 +153,10 @@ impl ResolutionDetector {
         const COMBINED_KEYS: &[&str] = &[
             "Nokia-MIDlet-Original-Display-Size",
             "Nokia-MIDlet-Target-Display-Size",
+            "SEMC-Screen-Size",
+            "SEMC-MIDlet-Original-Display-Size",
+            "SEMC-MIDlet-Target-Display-Size",
+            "MIDlet-Screen-Size",
             "MIDlet-ScreenSize",
             "SE-MIDlet-Original-Display-Size",
             "SE-MIDlet-Target-Display-Size",
@@ -708,6 +712,15 @@ mod tests {
         let res = ResolutionDetector::detect(Some(&m), None, None, None);
         assert_eq!(res.width, 240);
         assert_eq!(res.height, 320);
+        assert_eq!(res.source, ResolutionSource::Manifest);
+    }
+
+    #[test]
+    fn test_manifest_semc_screen_size() {
+        let m = Manifest::parse("SEMC-Screen-Size: 640,360\r\n");
+        let res = ResolutionDetector::detect(Some(&m), None, None, None);
+        assert_eq!(res.width, 640);
+        assert_eq!(res.height, 360);
         assert_eq!(res.source, ResolutionSource::Manifest);
     }
 
