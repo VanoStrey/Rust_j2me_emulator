@@ -10,19 +10,24 @@ use super::jad::Jad;
 use super::jar_loader::JarArchive;
 use super::manifest::Manifest;
 
-/// Known standard J2ME display resolutions.
+/// Known standard J2ME display resolutions (portrait and landscape).
 pub const STANDARD_RESOLUTIONS: &[(u32, u32)] = &[
     (128, 128), // Nokia Series 40 v1
     (128, 160), // Nokia Series 40 v2 / Motorola
     (176, 208), // Nokia Series 60 v1/v2 / N-Gage
+    (208, 176), // Landscape S60 v1/v2
     (176, 220), // Sony Ericsson K700/K750, Motorola E398
+    (220, 176), // Landscape SE K700/K750
     (208, 208), // Nokia 6230 / Series 40 square
     (240, 320), // Standard QVGA (Nokia N73/N95, SE K800i)
     (320, 240), // Landscape QVGA (Nokia E61/E71)
     (240, 400), // WQVGA touch (Samsung Star / LG Cookie)
+    (400, 240), // Landscape WQVGA touch
     (352, 416), // Nokia Series 60 v3 high-res (Nokia N90)
     (360, 640), // Symbian^1 / S60v5 touch (Nokia 5800 / N97)
+    (640, 360), // Landscape Symbian^1 / S60v5 touch (Nokia 5800 / N97 / Gameloft HD)
     (480, 800), // High-end WVGA
+    (800, 480), // Landscape WVGA
     (176, 144), // Sub-QCIF
 ];
 
@@ -377,7 +382,7 @@ impl ResolutionDetector {
                 Self::extract_png_ihdr_dimensions(data)
             };
             if let Some((w, h)) = dims {
-                if !is_mbp && base_name.ends_with(".png") && w <= 640 && h <= 640 {
+                if !is_mbp && base_name.ends_with(".png") && w <= 800 && h <= 800 {
                     png_count += 1;
                     max_raw_w = max_raw_w.max(w);
                     max_raw_h = max_raw_h.max(h);
