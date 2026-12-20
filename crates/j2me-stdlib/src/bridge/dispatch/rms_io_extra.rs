@@ -1068,6 +1068,17 @@ impl NativeBridge {
             return Some(Ok(Some(JavaValue::Object(Some(arr)))));
         }
 
+        // 26c2b. javax/microedition/location/Location (JSR-179) & M3G Image.getReferences fallback
+        if cls == "javax/microedition/location/Location" && method_name == "getQualifiedCoordinates" {
+            return Some(Ok(Some(JavaValue::NULL)));
+        }
+        if cls == "javax/microedition/lcdui/Image"
+            && method_name == "getReferences"
+            && descriptor.contains("m3g/Object3D")
+        {
+            return Some(Ok(Some(JavaValue::Int(0))));
+        }
+
         // 26c3. javax/microedition/pim/* (JSR-75 PIM - 19 games in catalog)
         if cls == "javax/microedition/pim/PIM" {
             match method_name {

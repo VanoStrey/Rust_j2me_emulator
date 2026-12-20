@@ -263,7 +263,24 @@ impl NativeBridge {
                     };
                     return Some(Ok(Some(JavaValue::Int(val))));
                 }
-                "setTime" | "set" | "setTimeInMillis" => {
+                "setTime" => {
+                    if let (Some(r_id), Some(d_id)) =
+                        (receiver, args.first().and_then(|v| v.as_object().ok()).flatten())
+                    {
+                        let ms = context.dates.get(&d_id).copied().unwrap_or_else(|| {
+                            heap.get_field(d_id, "fastTime").as_long().unwrap_or(0)
+                        });
+                        heap.set_field(r_id, "timeMs", JavaValue::Long(ms));
+                    }
+                    return Some(Ok(None));
+                }
+                "setTimeInMillis" => {
+                    if let (Some(r_id), Some(Ok(ms))) = (receiver, args.first().map(|v| v.as_long())) {
+                        heap.set_field(r_id, "timeMs", JavaValue::Long(ms));
+                    }
+                    return Some(Ok(None));
+                }
+                "set" => {
                     return Some(Ok(None));
                 }
                 "setTimeZone" => {
@@ -289,14 +306,48 @@ impl NativeBridge {
                 }
                 "getTime" => {
                     let date_id = heap.alloc_instance("java/util/Date");
-                    let now = crate::bridge::native_bridge::wall_clock_ms(scheduler.current_time_ms) as i64;
-                    heap.set_field(date_id, "fastTime", JavaValue::Long(now));
-                    context.dates.insert(date_id, now);
+                    let default_now = crate::bridge::native_bridge::wall_clock_ms(scheduler.current_time_ms) as i64;
+                    let ms = receiver
+                        .and_then(|r_id| heap.get_field(r_id, "timeMs").as_long().ok())
+                        .unwrap_or(default_now);
+                    heap.set_field(date_id, "fastTime", JavaValue::Long(ms));
+                    context.dates.insert(date_id, ms);
                     return Some(Ok(Some(JavaValue::Object(Some(date_id)))));
                 }
                 "getTimeInMillis" => {
-                    let now = crate::bridge::native_bridge::wall_clock_ms(scheduler.current_time_ms) as i64;
-                    return Some(Ok(Some(JavaValue::Long(now))));
+                    let default_now = crate::bridge::native_bridge::wall_clock_ms(scheduler.current_time_ms) as i64;
+                    let ms = receiver
+                        .and_then(|r_id| heap.get_field(r_id, "timeMs").as_long().ok())
+                        .unwrap_or(default_now);
+                    return Some(Ok(Some(JavaValue::Long(ms))));
+                }
+                "before" | "after" => {
+                    let default_now = crate::bridge::native_bridge::wall_clock_ms(scheduler.current_time_ms) as i64;
+                    let self_ms = receiver
+                        .and_then(|r_id| heap.get_field(r_id, "timeMs").as_long().ok())
+                        .unwrap_or(default_now);
+                    let other_ms = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|oid| {
+                            heap.get_field(oid, "timeMs")
+                                .as_long()
+                                .ok()
+                                .or_else(|| context.dates.get(&oid).copied())
+                                .or_else(|| heap.get_field(oid, "fastTime").as_long().ok())
+                        });
+                    let res = match other_ms {
+                        Some(o) => {
+                            if method_name == "before" {
+                                self_ms < o
+                            } else {
+                                self_ms > o
+                            }
+                        }
+                        None => false,
+                    };
+                    return Some(Ok(Some(JavaValue::Int(if res { 1 } else { 0 }))));
                 }
                 _ => {}
             }

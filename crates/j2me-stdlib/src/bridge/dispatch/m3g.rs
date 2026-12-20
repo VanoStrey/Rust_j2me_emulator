@@ -3075,7 +3075,7 @@ impl NativeBridge {
                     heap.set_field(ht, "vals", JavaValue::Object(Some(vals_id)));
                     return Some(Ok(Some(JavaValue::Object(Some(ht)))));
                 }
-                "resetLights" => return Some(Ok(None)),
+                "resetLights" | "setLight" => return Some(Ok(None)),
                 "addLight" => return Some(Ok(Some(JavaValue::Int(0)))),
                 "getHints" => return Some(Ok(Some(JavaValue::Int(0)))),
                 "isDepthBufferEnabled" => return Some(Ok(Some(JavaValue::Int(1)))),

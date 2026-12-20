@@ -533,6 +533,26 @@ impl NativeBridge {
             try_mod!(Self::dispatch_mascot(&cls, class_name, method_name, descriptor, receiver, args, heap, class_loader, scheduler, context, thread_idx));
         }
 
+        // Universal java.lang.Object fallback for built-in classes that didn't override equals/hashCode/toString
+        if (method_name == "equals" && descriptor == "(Ljava/lang/Object;)Z")
+            || (method_name == "hashCode" && descriptor == "()I")
+            || (method_name == "toString" && descriptor == "()Ljava/lang/String;")
+        {
+            try_mod!(Self::dispatch_cldc_core(
+                &cls,
+                class_name,
+                method_name,
+                descriptor,
+                receiver,
+                args,
+                heap,
+                class_loader,
+                scheduler,
+                context,
+                thread_idx
+            ));
+        }
+
         // Generic M3G & MascotCapsule fallback: strictly respect return_desc for primitives and objects
         if cls.contains("micro3d") || cls.contains("m3g") {
             let sig = format!("{}.{}{}", cls, method_name, descriptor);
