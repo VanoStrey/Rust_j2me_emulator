@@ -1955,6 +1955,8 @@ impl NativeBridge {
                         if let Ok(dec) =
                             crate::media::wav::WavDecoder::parse_tone_sequence(&seq_bytes, sr)
                         {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            dump_tone_wav_if_enabled(&dec, &seq_bytes);
                             if let Some(player) = context.players.get_mut(&player_obj) {
                                 player.wav_decoder = Some(dec);
                                 player.wav_play_head = 0;
@@ -1970,4 +1972,45 @@ impl NativeBridge {
 
         None
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dump_tone_wav_if_enabled(dec: &crate::media::wav::WavDecoder, seq_bytes: &[i8]) {
+    let dir = match std::env::var("RETROJAR_DUMP_TONE_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    if dec.samples.is_empty() {
+        return;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in seq_bytes {
+        hash ^= (b as u8) as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let path = std::path::Path::new(&dir).join(format!("tone_{hash:016x}.wav"));
+    if path.exists() {
+        return;
+    }
+    let data_bytes = (dec.samples.len() as u32).saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes());  // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes());  // mono
+    out.extend_from_slice(&dec.sample_rate.to_le_bytes());
+    out.extend_from_slice(&(dec.sample_rate.saturating_mul(2)).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());  // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in &dec.samples {
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+    let _ = std::fs::write(path, out);
 }
