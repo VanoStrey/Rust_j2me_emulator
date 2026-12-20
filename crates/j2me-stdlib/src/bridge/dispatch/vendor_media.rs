@@ -790,18 +790,20 @@ impl NativeBridge {
                                             && bytes[2] == 0x3A)
                                     {
                                         "audio/x-nokia-ott"
+                                    } else if bytes.starts_with(b"MMMD") {
+                                        "audio/x-smaf"
                                     } else if bytes.starts_with(b"MThd")
                                         || (bytes.len() >= 12
                                             && &bytes[0..4] == b"RIFF"
                                             && &bytes[8..12] == b"RMID")
                                     {
                                         "audio/midi"
-                                    } else if bytes.starts_with(b"RIFF") {
+                                    } else if fmt_type == 5 || bytes.starts_with(b"RIFF") {
                                         "audio/wav"
+                                    } else if bytes.starts_with(b"#!AMR\n") {
+                                        "audio/amr"
                                     } else if bytes.starts_with(b".snd") {
                                         "audio/basic"
-                                    } else if bytes.starts_with(b"MMMD") {
-                                        "audio/x-smaf"
                                     } else {
                                         "audio/midi"
                                     };
@@ -850,6 +852,7 @@ impl NativeBridge {
                     return Some(Ok(None));
                 }
                 "resume" => {
+                    context.audio_api_invoked = true;
                     if let Some(r) = receiver {
                         if let Some(player) = context.players.get_mut(&r) {
                             player.start(&mut context.audio);
@@ -880,8 +883,8 @@ impl NativeBridge {
                 }
                 "getGain" => {
                     let gain = receiver
-                        .map(|r| heap.get_field(r, "gain").as_int().unwrap_or(100))
-                        .unwrap_or(100);
+                        .map(|r| heap.get_field(r, "gain").as_int().unwrap_or(255))
+                        .unwrap_or(255);
                     return Some(Ok(Some(JavaValue::Int(gain))));
                 }
                 "release" => {
@@ -1379,7 +1382,18 @@ impl NativeBridge {
                     let arr = heap.alloc_array(ArrayData::Reference(Vec::new()));
                     return Some(Ok(Some(JavaValue::Object(Some(arr)))));
                 }
-                "playTone" => return Some(Ok(None)),
+                "playTone" => {
+                    context.audio_api_invoked = true;
+                    let note = args.first().and_then(|v| v.as_int().ok()).unwrap_or(60);
+                    let dur = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(200);
+                    let vol = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(80);
+                    if dur > 0 {
+                        context
+                            .audio
+                            .synthesize_tone(note.clamp(0, 127), dur, vol.clamp(0, 100));
+                    }
+                    return Some(Ok(None));
+                }
                 _ => {}
             }
         }
@@ -1405,15 +1419,97 @@ impl NativeBridge {
 
         if cls == "mmpp/media/MediaPlayer" {
             match method_name {
+                "setMediaLocation" => {
+                    if let (Some(r), Some(arg0_id)) =
+                        (receiver, args.first().and_then(|v| v.as_object().ok()).flatten())
+                    {
+                        if let Some(loc) = heap.get_string_utf8(arg0_id) {
+                            let stripped = loc
+                                .trim_start_matches("resource:")
+                                .trim_start_matches('/')
+                                .to_string();
+                            let norm = Self::normalize_jar_resource_path(&stripped);
+                            let bytes = context
+                                .jar
+                                .as_ref()
+                                .and_then(|j| j.get_entry(&norm))
+                                .map(|d| d.to_vec())
+                                .unwrap_or_default();
+                            if !bytes.is_empty() {
+                                let ct = if bytes.starts_with(b"MMMD") {
+                                    "audio/x-smaf"
+                                } else if bytes.starts_with(b"RIFF") {
+                                    "audio/wav"
+                                } else if bytes.starts_with(b"#!AMR\n") {
+                                    "audio/amr"
+                                } else {
+                                    "audio/midi"
+                                };
+                                let (_, player) = context.alloc_player(ct, bytes);
+                                context.players.insert(r, player);
+                            }
+                        }
+                    }
+                    return Some(Ok(None));
+                }
                 "start" | "resume" => {
                     context.audio_api_invoked = true;
+                    if let Some(r) = receiver {
+                        let audio = &mut context.audio;
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.start(audio);
+                        }
+                    }
                     return Some(Ok(None));
                 }
-                "<init>" | "setMediaLocation" | "stop" | "pause" | "close" | "setLoopCount"
-                | "setVolume" => {
+                "stop" | "pause" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.stop();
+                        }
+                    }
                     return Some(Ok(None));
                 }
-                "getState" => return Some(Ok(Some(JavaValue::Int(0)))),
+                "close" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.close();
+                        }
+                    }
+                    return Some(Ok(None));
+                }
+                "setLoopCount" => {
+                    let lp = args.first().and_then(|v| v.as_int().ok()).unwrap_or(1);
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.set_loop_count(if lp == 0 { -1 } else { lp });
+                        }
+                    }
+                    return Some(Ok(None));
+                }
+                "setVolume" => {
+                    let vol = args.first().and_then(|v| v.as_int().ok()).unwrap_or(100);
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get_mut(&r) {
+                            player.set_volume(vol.clamp(0, 100));
+                        }
+                    }
+                    return Some(Ok(None));
+                }
+                "getState" => {
+                    if let Some(r) = receiver {
+                        if let Some(player) = context.players.get(&r) {
+                            let st = if player.state == crate::media::manager::STATE_STARTED {
+                                1
+                            } else {
+                                0
+                            };
+                            return Some(Ok(Some(JavaValue::Int(st))));
+                        }
+                    }
+                    return Some(Ok(Some(JavaValue::Int(0))));
+                }
+                "<init>" => return Some(Ok(None)),
                 _ => {}
             }
         }
@@ -1584,6 +1680,7 @@ impl NativeBridge {
                     return Some(Ok(None));
                 }
                 "resume" => {
+                    context.audio_api_invoked = true;
                     if let Some(r) = receiver {
                         if let Some(player) = context.players.get_mut(&r) {
                             player.start(&mut context.audio);
