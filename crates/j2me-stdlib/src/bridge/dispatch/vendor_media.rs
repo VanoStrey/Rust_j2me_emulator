@@ -1070,7 +1070,7 @@ impl NativeBridge {
                 "<init>" | "setupCamera" | "setTexture" | "render" | "bindTarget"
                 | "releaseTarget" | "clear" | "loadIdentity" | "pushMatrix" | "popMatrix"
                 | "scale" | "translate" | "rotate" | "frustum" | "ortho" | "viewport"
-                | "vertexPointer" | "colorPointer" | "texCoordPointer" | "drawElements"
+                | "vertexPointer" | "vertexPointerub" | "colorPointer" | "texCoordPointer" | "drawElements"
                 | "drawArrays" | "bindTexture" | "color4ub" | "clearColor" | "blit" => {
                     return Some(Ok(None));
                 }

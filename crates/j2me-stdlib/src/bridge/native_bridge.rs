@@ -533,6 +533,17 @@ impl NativeBridge {
             try_mod!(Self::dispatch_mascot(&cls, class_name, method_name, descriptor, receiver, args, heap, class_loader, scheduler, context, thread_idx));
         }
 
+        // Targeted fallbacks for remaining JSR-179 & M3G Image.getReferences callers
+        if cls == "javax/microedition/location/LocationProvider" && method_name == "getInstance" {
+            return Ok(Some(JavaValue::NULL));
+        }
+        if cls == "javax/microedition/lcdui/Image"
+            && method_name == "getReferences"
+            && descriptor.contains("m3g/Object3D")
+        {
+            return Ok(Some(JavaValue::Int(0)));
+        }
+
         // Universal java.lang.Object fallback for built-in classes that didn't override equals/hashCode/toString
         if (method_name == "equals" && descriptor == "(Ljava/lang/Object;)Z")
             || (method_name == "hashCode" && descriptor == "()I")
