@@ -583,6 +583,34 @@ impl NativeBridge {
             context.dg_to_graphics.insert(dg_id, g_id);
             return Some(Ok(Some(JavaValue::Object(Some(dg_id)))));
         }
+        if class_name == "java/io/ByteArrayInputStream" && args.is_empty() {
+            if let Some(id) = receiver {
+                let r_id = Self::resolve_stream_source(heap, id);
+                let pos = heap.get_field(r_id, "pos").as_int().unwrap_or(0);
+                let count = heap.get_field(r_id, "count").as_int().unwrap_or(0);
+                match method_name {
+                    "read" => {
+                        if pos >= count || pos < 0 {
+                            return Some(Ok(Some(JavaValue::Int(-1))));
+                        }
+                        if let Some(bid) = heap.get_field(r_id, "buf").as_object().ok().flatten() {
+                            if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(bid) {
+                                if (pos as usize) < b.len() {
+                                    let val = b[pos as usize] as u8 as i32;
+                                    heap.set_field(r_id, "pos", JavaValue::Int(pos + 1));
+                                    return Some(Ok(Some(JavaValue::Int(val))));
+                                }
+                            }
+                        }
+                        return Some(Ok(Some(JavaValue::Int(-1))));
+                    }
+                    "available" => {
+                        return Some(Ok(Some(JavaValue::Int((count - pos).max(0)))));
+                    }
+                    _ => {}
+                }
+            }
+        }
         if class_name == "javax/microedition/media/Player" && method_name == "getState" && args.is_empty() {
             let state = receiver
                 .and_then(|r| context.players.get(&r))

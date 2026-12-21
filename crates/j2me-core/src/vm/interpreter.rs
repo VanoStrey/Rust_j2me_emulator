@@ -361,6 +361,13 @@ impl Interpreter {
                         };
                         match op {
                             CompactOp::Fallback => {
+                                if let Some(ins) = frame.instructions.get(pc) {
+                                    if try_exec_long_op(ins, &mut frame.stack, &mut frame.locals) {
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
                                 hit_fallback = true;
                                 break;
                             }
@@ -3610,6 +3617,200 @@ impl Interpreter {
         } else {
             StepResult::UnhandledException(exc_id)
         }
+    }
+}
+
+/// Out-of-line fast handler for 64-bit `long` ops and `Dup2` invoked only from `CompactOp::Fallback`.
+/// Keeping this `#[inline(never)]` preserves the compact I-cache footprint of the pure-int `CompactOp`
+/// loop (zero regression on `god_of_war`) while eliminating millions of full loop exits in Gameloft titles.
+#[inline(never)]
+fn try_exec_long_op(
+    ins: &Instruction,
+    stack: &mut Vec<JavaValue>,
+    locals: &mut [JavaValue],
+) -> bool {
+    match *ins {
+        Instruction::LConst(v) | Instruction::LdcLong(v) => {
+            stack.push(JavaValue::Long(v));
+            true
+        }
+        Instruction::LLoad(idx) => {
+            if let Some(&v) = locals.get(idx as usize) {
+                if matches!(v, JavaValue::Long(_)) {
+                    stack.push(v);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LStore(idx) => {
+            if let Some(JavaValue::Long(v)) = stack.last().copied() {
+                if let Some(slot) = locals.get_mut(idx as usize) {
+                    stack.pop();
+                    *slot = JavaValue::Long(v);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::I2L => {
+            if let Some(JavaValue::Int(v)) = stack.last().copied() {
+                *stack.last_mut().unwrap() = JavaValue::Long(v as i64);
+                return true;
+            }
+            false
+        }
+        Instruction::L2I => {
+            if let Some(JavaValue::Long(v)) = stack.last().copied() {
+                *stack.last_mut().unwrap() = JavaValue::Int(v as i32);
+                return true;
+            }
+            false
+        }
+        Instruction::LNeg => {
+            if let Some(JavaValue::Long(v)) = stack.last().copied() {
+                *stack.last_mut().unwrap() = JavaValue::Long(v.wrapping_neg());
+                return true;
+            }
+            false
+        }
+        Instruction::LAdd => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a.wrapping_add(b));
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LSub => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a.wrapping_sub(b));
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LMul => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a.wrapping_mul(b));
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LAnd => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a & b);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LOr => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a | b);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LXor => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a ^ b);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LShl => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Int(s)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a.wrapping_shl((s & 0x3F) as u32));
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LShr => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Int(s)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] = JavaValue::Long(a.wrapping_shr((s & 0x3F) as u32));
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LUShr => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Int(s)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    stack[n - 2] =
+                        JavaValue::Long(((a as u64).wrapping_shr((s & 0x3F) as u32)) as i64);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::LCmp => {
+            let n = stack.len();
+            if n >= 2 {
+                if let (JavaValue::Long(a), JavaValue::Long(b)) = (stack[n - 2], stack[n - 1]) {
+                    stack.pop();
+                    let cmp = if a > b {
+                        1
+                    } else if a < b {
+                        -1
+                    } else {
+                        0
+                    };
+                    stack[n - 2] = JavaValue::Int(cmp);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::Dup2 => {
+            if let Some(&top) = stack.last() {
+                if matches!(top, JavaValue::Long(_) | JavaValue::Double(_)) {
+                    stack.push(top);
+                    return true;
+                }
+                let n = stack.len();
+                if n >= 2 {
+                    let a = stack[n - 2];
+                    if !matches!(a, JavaValue::Long(_) | JavaValue::Double(_)) {
+                        stack.push(a);
+                        stack.push(top);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
