@@ -108,4 +108,9 @@ fn bench_catalog_baseline() {
     for r in roms {
         bench_rom(r, 150);
     }
+    if let Ok(extra) = std::env::var("J2ME_EXTRA_ROMS") {
+        for r in extra.split(':').filter(|s| !s.is_empty()) {
+            bench_rom(r, 150);
+        }
+    }
 }

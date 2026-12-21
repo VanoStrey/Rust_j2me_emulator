@@ -559,6 +559,132 @@ impl NativeBridge {
                 _ => return None,
             }
         }
+        if class_name == "java/util/VectorEnumerator" && args.is_empty() {
+            if let Some(r_id) = receiver {
+                let cursor = heap.get_field(r_id, "cursor").as_int().unwrap_or(0);
+                let arr_id = heap
+                    .get_field(r_id, "array")
+                    .as_object()
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        let target = heap.get_field(r_id, "target").as_object().ok().flatten()?;
+                        heap.get_field(target, "elementData")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                    });
+                match method_name {
+                    "hasMoreElements" => {
+                        let len = arr_id
+                            .and_then(|id| heap.get(id))
+                            .and_then(|o| o.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        return Some(Ok(Some(JavaValue::Int(
+                            if cursor >= 0 && (cursor as usize) < len {
+                                1
+                            } else {
+                                0
+                            },
+                        ))));
+                    }
+                    "nextElement" => {
+                        if cursor >= 0 {
+                            if let Some(aid) = arr_id {
+                                if let Some(ObjectData::Array(ArrayData::Reference(v))) =
+                                    heap.get(aid)
+                                {
+                                    let cur = cursor as usize;
+                                    if cur < v.len() {
+                                        let elem = v[cur];
+                                        heap.set_field(r_id, "cursor", JavaValue::Int(cursor + 1));
+                                        return Some(Ok(Some(JavaValue::Object(elem))));
+                                    }
+                                }
+                            }
+                        }
+                        let exc = heap.alloc_instance("java/util/NoSuchElementException");
+                        return Some(Err(format!(
+                            "EXC:java/util/NoSuchElementException:{}",
+                            exc.0
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if class_name == "java/util/Vector" && args.is_empty() {
+            if let Some(r_id) = receiver {
+                let count = heap.get_field(r_id, "elementCount").as_int().unwrap_or(0);
+                match method_name {
+                    "size" => return Some(Ok(Some(JavaValue::Int(count)))),
+                    "isEmpty" => {
+                        return Some(Ok(Some(JavaValue::Int(if count == 0 { 1 } else { 0 }))))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if class_name == "javax/microedition/lcdui/Image" {
+            match method_name {
+                "getWidth" if args.is_empty() => {
+                    let w = receiver
+                        .and_then(|id| context.images.get(&id))
+                        .map(|i| i.width)
+                        .unwrap_or(1);
+                    return Some(Ok(Some(JavaValue::Int(w))));
+                }
+                "getHeight" if args.is_empty() => {
+                    let h = receiver
+                        .and_then(|id| context.images.get(&id))
+                        .map(|i| i.height)
+                        .unwrap_or(1);
+                    return Some(Ok(Some(JavaValue::Int(h))));
+                }
+                "isMutable" if args.is_empty() => {
+                    let m = receiver
+                        .and_then(|id| context.images.get(&id))
+                        .map(|i| i.is_mutable)
+                        .unwrap_or(false);
+                    return Some(Ok(Some(JavaValue::Int(if m { 1 } else { 0 }))));
+                }
+                _ => {}
+            }
+        }
+        if class_name == "javax/microedition/lcdui/Font" && args.is_empty() {
+            match method_name {
+                "getHeight" | "getBaselinePosition" => {
+                    let font = if let Some(fid) = receiver {
+                        let face = heap.get_field(fid, "face").as_int().unwrap_or(0);
+                        let style = heap.get_field(fid, "style").as_int().unwrap_or(0);
+                        let size = heap.get_field(fid, "size").as_int().unwrap_or(0);
+                        crate::midp::lcdui::font::FontSpec::new(face, style, size)
+                    } else {
+                        crate::midp::lcdui::font::FontSpec::default()
+                    };
+                    let val = if method_name == "getHeight" {
+                        font.get_height()
+                    } else {
+                        font.get_baseline_position()
+                    };
+                    return Some(Ok(Some(JavaValue::Int(val))));
+                }
+                "getStyle" => {
+                    let style = receiver
+                        .map(|fid| heap.get_field(fid, "style").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Int(style))));
+                }
+                "getSize" => {
+                    let size = receiver
+                        .map(|fid| heap.get_field(fid, "size").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Int(size))));
+                }
+                _ => {}
+            }
+        }
         if matches!(
             class_name,
             "javax/microedition/lcdui/Graphics"
