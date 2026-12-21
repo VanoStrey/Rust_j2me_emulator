@@ -365,6 +365,38 @@ impl NativeBridge {
             }
             return None;
         }
+        if class_name == "java/lang/StringBuffer" && args.is_empty() {
+            if let Some(r_id) = receiver {
+                match method_name {
+                    "<init>" => {
+                        let sid = heap.alloc_string("");
+                        heap.set_field(r_id, "str", JavaValue::Object(Some(sid)));
+                        heap.set_field(r_id, "cap", JavaValue::Int(16));
+                        heap.set_field(r_id, "utf16_len", JavaValue::Int(0));
+                        heap.set_field(r_id, "len_sid", JavaValue::Object(Some(sid)));
+                        heap.set_field(r_id, "shared", JavaValue::Int(0));
+                        return Some(Ok(None));
+                    }
+                    "toString" => {
+                        if let Some(sid) = heap.get_field(r_id, "str").as_object().ok().flatten() {
+                            heap.set_field(r_id, "shared", JavaValue::Int(1));
+                            return Some(Ok(Some(JavaValue::Object(Some(sid)))));
+                        }
+                    }
+                    "length" => {
+                        let sid = heap.get_field(r_id, "str").as_object().ok().flatten();
+                        let len_sid = heap.get_field(r_id, "len_sid").as_object().ok().flatten();
+                        let len = if sid.is_some() && sid == len_sid {
+                            heap.get_field(r_id, "utf16_len").as_int().unwrap_or(0)
+                        } else {
+                            sid.and_then(|id| heap.get_string_length(id)).unwrap_or(0) as i32
+                        };
+                        return Some(Ok(Some(JavaValue::Int(len))));
+                    }
+                    _ => {}
+                }
+            }
+        }
         if class_name == "java/lang/String" {
             if let Some(obj_id) = receiver {
                 match method_name {
