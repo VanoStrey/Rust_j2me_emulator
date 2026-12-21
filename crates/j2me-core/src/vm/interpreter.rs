@@ -273,6 +273,30 @@ impl Interpreter {
                 }
                 continue;
             }
+            if pc == 0 && !O::ENABLED {
+                if let Some(jit_ret) = super::wasm_jit::try_execute_jit(frame, class_loader) {
+                    let top_sync_m = frame.sync_monitor;
+                    if let Some(popped) = thread.call_stack.pop() {
+                        thread.recycle_frame(popped);
+                    }
+                    if let Some(ret_val) = jit_ret {
+                        if let Some(caller) = thread.call_stack.last_mut() {
+                            caller.stack.push(JavaValue::Int(ret_val));
+                        }
+                    }
+                    if thread.call_stack.is_empty() {
+                        if let Some(m) = top_sync_m {
+                            thread.pending_monitor_releases.push(m);
+                        }
+                        thread.state = ThreadState::Terminated;
+                        return StepResult::ThreadFinished;
+                    }
+                    if let Some(m) = top_sync_m {
+                        return StepResult::MonitorExit(m);
+                    }
+                    continue;
+                }
+            }
             if pc >= top_len {
                 let top_sync_m = frame.sync_monitor;
                 // Reached end of method without explicit return
@@ -360,6 +384,10 @@ impl Interpreter {
                             break;
                         };
                         match op {
+                            CompactOp::IReturn | CompactOp::Return => {
+                                hit_fallback = true;
+                                break;
+                            }
                             CompactOp::Fallback => {
                                 if let Some(ins) = frame.instructions.get(pc) {
                                     if try_exec_long_op(

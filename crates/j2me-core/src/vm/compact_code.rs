@@ -159,6 +159,8 @@ pub enum CompactOp {
     IfNull(u32),
     IfNonNull(u32),
     Goto(u32),
+    IReturn,
+    Return,
 
     // Super-instructions (fused 2- and 3-op hot sequences). Original tail ops remain intact
     // at pc+1/pc+2 so branches jumping into the middle execute identically without rewiring.
@@ -325,6 +327,8 @@ pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
                 to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfNonNull)
             }
             Instruction::Goto(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::Goto),
+            Instruction::IReturn => CompactOp::IReturn,
+            Instruction::Return => CompactOp::Return,
 
             _ => CompactOp::Fallback,
         };

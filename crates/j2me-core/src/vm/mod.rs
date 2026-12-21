@@ -5,6 +5,7 @@ pub mod frame;
 pub mod instruction;
 pub mod interpreter;
 pub mod symbol;
+pub mod wasm_jit;
 
 pub use class_loader::{parse_param_count, ClassLoader, PredecodedMethod};
 pub use compact_code::{CompactMethod, CompactOp};

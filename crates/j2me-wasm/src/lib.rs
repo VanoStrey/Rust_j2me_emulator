@@ -17,7 +17,19 @@ struct WasmState {
     parity_state_buffer: Vec<u8>,
     auto_healing_sig_buffer: Vec<u8>,
     observability_buffer: Vec<u8>,
+    jit_wasm_buffer: Vec<u8>,
     allocations: HashMap<usize, usize>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn jit_call_i32(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_jit_trampoline(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> i32 {
+    unsafe { jit_call_i32(slot, a0, a1, a2, a3) }
 }
 
 #[inline]
@@ -123,8 +135,13 @@ fn validate_mut_slice<'a, T>(
 
 #[no_mangle]
 pub extern "C" fn emu_init(width: u32, height: u32, sample_rate: u32) {
+    j2me_core::vm::wasm_jit::reset_jit_runtime();
+    #[cfg(target_arch = "wasm32")]
+    j2me_core::vm::wasm_jit::set_jit_caller(Some(wasm_jit_trampoline));
     STATE.with(|s| {
-        s.borrow_mut().emulator = Some(J2meEmulator::new(width, height, sample_rate));
+        let mut st = s.borrow_mut();
+        st.jit_wasm_buffer.clear();
+        st.emulator = Some(J2meEmulator::new(width, height, sample_rate));
     });
 }
 
@@ -187,9 +204,11 @@ pub extern "C" fn emu_load_jar_with_filename(
         None => return 0,
     };
     let filename_opt = validate_slice(name_ptr, name_len).and_then(|b| std::str::from_utf8(b).ok());
+    j2me_core::vm::wasm_jit::reset_jit_runtime();
 
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        st.jit_wasm_buffer.clear();
         if let Some(ref mut emu) = st.emulator {
             match emu.load_jar_with_filename(bytes, filename_opt) {
                 Ok(_) => 1,
@@ -1239,6 +1258,48 @@ pub extern "C" fn emu_rewind_ticks(ticks_back: u32) -> i32 {
             -1
         }
     })
+}
+
+/// Polls the Tier-1 WASM JIT compiler queue for the next compiled method module.
+/// Returns `method_id > 0` when a `.wasm` binary has been staged into the internal
+/// JIT buffer (readable via `emu_get_jit_wasm_ptr` / `emu_get_jit_wasm_len`), or `0`
+/// if no compiled jobs are pending.
+#[no_mangle]
+pub extern "C" fn emu_poll_jit_job() -> i32 {
+    if let Some((method_id, wasm_bytes)) = j2me_core::vm::wasm_jit::poll_jit_job() {
+        STATE.with(|s| {
+            s.borrow_mut().jit_wasm_buffer = wasm_bytes;
+        });
+        method_id
+    } else {
+        0
+    }
+}
+
+/// Returns a pointer to the currently staged JIT `.wasm` module bytes.
+#[no_mangle]
+pub extern "C" fn emu_get_jit_wasm_ptr() -> *const u8 {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if st.jit_wasm_buffer.is_empty() {
+            std::ptr::null()
+        } else {
+            st.jit_wasm_buffer.as_ptr()
+        }
+    })
+}
+
+/// Returns the byte length of the currently staged JIT `.wasm` module.
+#[no_mangle]
+pub extern "C" fn emu_get_jit_wasm_len() -> usize {
+    STATE.with(|s| s.borrow().jit_wasm_buffer.len())
+}
+
+/// Registers a host/browser-instantiated JIT table `slot` for `method_id`.
+/// Pass `slot < 0` if browser compilation/instantiation failed so the method is not retried.
+#[no_mangle]
+pub extern "C" fn emu_register_jit_slot(method_id: i32, slot: i32) {
+    j2me_core::vm::wasm_jit::register_jit_slot(method_id, slot);
 }
 
 #[cfg(test)]
