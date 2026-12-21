@@ -362,7 +362,12 @@ impl Interpreter {
                         match op {
                             CompactOp::Fallback => {
                                 if let Some(ins) = frame.instructions.get(pc) {
-                                    if try_exec_long_op(ins, &mut frame.stack, &mut frame.locals) {
+                                    if try_exec_long_op(
+                                        ins,
+                                        &mut frame.stack,
+                                        &mut frame.locals,
+                                        class_loader,
+                                    ) {
                                         pc += 1;
                                         exec_guard.val += 1;
                                         continue;
@@ -3628,14 +3633,15 @@ fn try_exec_long_op(
     ins: &Instruction,
     stack: &mut Vec<JavaValue>,
     locals: &mut [JavaValue],
+    class_loader: &mut ClassLoader,
 ) -> bool {
-    match *ins {
+    match ins {
         Instruction::LConst(v) | Instruction::LdcLong(v) => {
-            stack.push(JavaValue::Long(v));
+            stack.push(JavaValue::Long(*v));
             true
         }
         Instruction::LLoad(idx) => {
-            if let Some(&v) = locals.get(idx as usize) {
+            if let Some(&v) = locals.get(*idx as usize) {
                 if matches!(v, JavaValue::Long(_)) {
                     stack.push(v);
                     return true;
@@ -3645,9 +3651,22 @@ fn try_exec_long_op(
         }
         Instruction::LStore(idx) => {
             if let Some(JavaValue::Long(v)) = stack.last().copied() {
-                if let Some(slot) = locals.get_mut(idx as usize) {
+                if let Some(slot) = locals.get_mut(*idx as usize) {
                     stack.pop();
                     *slot = JavaValue::Long(v);
+                    return true;
+                }
+            }
+            false
+        }
+        Instruction::PutStatic {
+            class_name,
+            field_name,
+            descriptor,
+        } => {
+            if class_loader.initialized_classes.contains(class_name.as_str()) {
+                if let Some(val) = stack.pop() {
+                    class_loader.set_static(class_name, field_name, descriptor, val);
                     return true;
                 }
             }
