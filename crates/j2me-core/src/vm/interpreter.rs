@@ -309,6 +309,153 @@ impl Interpreter {
                                 hit_fallback = true;
                                 break;
                             }
+                            CompactOp::BALoadU8 => {
+                                let s_len = frame.stack.len();
+                                if s_len < 2 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                let (JavaValue::Object(Some(arr_ref)), JavaValue::Int(idx)) =
+                                    (frame.stack[s_len - 2], frame.stack[s_len - 1])
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                if idx < 0 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                let Some(crate::heap::object::ObjectData::Array(
+                                    ArrayData::Byte(v),
+                                )) = heap.get(arr_ref)
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let Some(&b) = v.get(idx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                frame.stack.pop();
+                                *frame.stack.last_mut().unwrap() = JavaValue::Int((b as u8) as i32);
+                                pc += 3;
+                                exec_guard.val += 3;
+                            }
+                            CompactOp::ILoadAdd(idx) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let (JavaValue::Int(a), JavaValue::Int(b)) =
+                                    (frame.stack[s_len - 1], frame.get_local(idx as usize))
+                                {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_add(b));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::ILoadSub(idx) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let (JavaValue::Int(a), JavaValue::Int(b)) =
+                                    (frame.stack[s_len - 1], frame.get_local(idx as usize))
+                                {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_sub(b));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::IAddConst(k) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let JavaValue::Int(a) = frame.stack[s_len - 1] {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_add(k));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::ISubConst(k) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let JavaValue::Int(a) = frame.stack[s_len - 1] {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_sub(k));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::IAndConst(k) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let JavaValue::Int(a) = frame.stack[s_len - 1] {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a & k);
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::IShrConst(k) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let JavaValue::Int(a) = frame.stack[s_len - 1] {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_shr(k as u32));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::IShlConst(k) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 1 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                if let JavaValue::Int(a) = frame.stack[s_len - 1] {
+                                    frame.stack[s_len - 1] = JavaValue::Int(a.wrapping_shl(k as u32));
+                                    pc += 2;
+                                    exec_guard.val += 2;
+                                } else {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            }
+                            CompactOp::IMove(src, dst) => {
+                                let v = frame.get_local(src as usize);
+                                frame.set_local(dst as usize, v);
+                                pc += 2;
+                                exec_guard.val += 2;
+                            }
                             CompactOp::MathMaxI => {
                                 let b = pop_val!(frame.pop_int());
                                 let a = pop_val!(frame.pop_int());

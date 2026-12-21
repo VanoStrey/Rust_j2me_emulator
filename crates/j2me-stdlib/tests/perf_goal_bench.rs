@@ -94,6 +94,11 @@ fn bench_catalog_baseline() {
     let roms = [
         "/Users/foolvan/Desktop/j2me_market/roms/raw/god_of_war.jar",
         "/Users/foolvan/Desktop/j2me_market/roms/Games/GodOfWarBetrayal-240.jar",
+        "/Users/foolvan/Desktop/j2me_market/roms/Games/Bounce-v1.13.jar",
+        "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaDoS-240.jar",
+        "/Users/foolvan/Desktop/j2me_market/roms/Games/DoomRPG.jar",
+        "/Users/foolvan/Desktop/j2me_market/roms/Games/Asphalt6_240x320.jar",
+        "/Users/foolvan/Desktop/j2me_market/roms/Games/Asphalt3_3D.jar",
     ];
     println!(
         "size_of::<Instruction>() = {} bytes, size_of::<JavaValue>() = {} bytes",

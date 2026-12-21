@@ -159,6 +159,18 @@ pub enum CompactOp {
     IfNull(u32),
     IfNonNull(u32),
     Goto(u32),
+
+    // Super-instructions (fused 2- and 3-op hot sequences). Original tail ops remain intact
+    // at pc+1/pc+2 so branches jumping into the middle execute identically without rewiring.
+    BALoadU8,          // BALoad + IConst(255) + IAnd   (pc += 3, exec += 3)
+    ILoadAdd(u16),     // ILoad(i) + IAdd               (pc += 2, exec += 2)
+    ILoadSub(u16),     // ILoad(i) + ISub               (pc += 2, exec += 2)
+    IAddConst(i32),    // IConst(k) + IAdd              (pc += 2, exec += 2)
+    ISubConst(i32),    // IConst(k) + ISub              (pc += 2, exec += 2)
+    IAndConst(i32),    // IConst(k) + IAnd              (pc += 2, exec += 2)
+    IShrConst(i32),    // IConst(k) + IShr              (pc += 2, exec += 2)
+    IShlConst(i32),    // IConst(k) + IShl              (pc += 2, exec += 2)
+    IMove(u16, u16),   // ILoad(src) + IStore(dst)      (pc += 2, exec += 2)
 }
 
 // Compile-time guarantee: 8 CompactOps fit inside a single 64-byte cache line (10× smaller than Instruction).
@@ -318,6 +330,39 @@ pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
         };
         ops.push(op);
     }
+
+    // Peephole fusion pass: replace head op of hot 2/3-instruction patterns in-place.
+    // Tail ops stay untouched so any branch landing at i+1 or i+2 remains 100% valid.
+    let len = ops.len();
+    for i in 0..len {
+        let op0 = ops[i];
+        if i + 2 < len
+            && matches!(
+                (op0, ops[i + 1], ops[i + 2]),
+                (CompactOp::BALoad, CompactOp::IConst(255), CompactOp::IAnd)
+            )
+        {
+            ops[i] = CompactOp::BALoadU8;
+            continue;
+        }
+        if i + 1 < len {
+            let fused = match (op0, ops[i + 1]) {
+                (CompactOp::ILoad(idx), CompactOp::IAdd) => Some(CompactOp::ILoadAdd(idx)),
+                (CompactOp::ILoad(idx), CompactOp::ISub) => Some(CompactOp::ILoadSub(idx)),
+                (CompactOp::IConst(k), CompactOp::IAdd) => Some(CompactOp::IAddConst(k)),
+                (CompactOp::IConst(k), CompactOp::ISub) => Some(CompactOp::ISubConst(k)),
+                (CompactOp::IConst(k), CompactOp::IAnd) => Some(CompactOp::IAndConst(k)),
+                (CompactOp::IConst(k), CompactOp::IShr) => Some(CompactOp::IShrConst(k)),
+                (CompactOp::IConst(k), CompactOp::IShl) => Some(CompactOp::IShlConst(k)),
+                (CompactOp::ILoad(src), CompactOp::IStore(dst)) => Some(CompactOp::IMove(src, dst)),
+                _ => None,
+            };
+            if let Some(f) = fused {
+                ops[i] = f;
+            }
+        }
+    }
+
     CompactMethod {
         ops: ops.into_boxed_slice(),
         field_refs: field_refs.into_boxed_slice(),
