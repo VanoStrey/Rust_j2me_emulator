@@ -559,6 +559,30 @@ impl NativeBridge {
                 _ => return None,
             }
         }
+        if method_name == "repaint" && (descriptor == "()V" || descriptor == "(IIII)V") {
+            if let Some(disp_id) = receiver {
+                if context.current_displayable == Some(disp_id) {
+                    context.repaint_requested = true;
+                    context.request_repaint(disp_id);
+                    return Some(Ok(None));
+                }
+            }
+        }
+        if class_name == "com/nokia/mid/ui/DirectUtils" && method_name == "getDirectGraphics" {
+            let g_id = args
+                .first()
+                .and_then(|v| v.as_object().ok())
+                .flatten()
+                .unwrap_or(ObjectId(0));
+            if let Some((&dg_id, _)) = context.dg_to_graphics.iter().find(|(_, &v)| v == g_id) {
+                if matches!(heap.get(dg_id), Some(ObjectData::Instance(inst)) if inst.class_name == "com/nokia/mid/ui/DirectGraphics") {
+                    return Some(Ok(Some(JavaValue::Object(Some(dg_id)))));
+                }
+            }
+            let dg_id = heap.alloc_instance("com/nokia/mid/ui/DirectGraphics");
+            context.dg_to_graphics.insert(dg_id, g_id);
+            return Some(Ok(Some(JavaValue::Object(Some(dg_id)))));
+        }
         if class_name == "java/util/VectorEnumerator" && args.is_empty() {
             if let Some(r_id) = receiver {
                 let cursor = heap.get_field(r_id, "cursor").as_int().unwrap_or(0);
