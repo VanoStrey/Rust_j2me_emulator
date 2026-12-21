@@ -62,12 +62,17 @@ impl GarbageCollector {
             }
         }
 
-        // 2. Static class fields
+        // 2. Static class fields (HashMap + flat static_slots fast-path)
         for class_fields in class_loader.static_fields.values() {
             for val in class_fields.values() {
                 if let JavaValue::Object(Some(id)) = val {
                     roots.push(*id);
                 }
+            }
+        }
+        for val in &class_loader.static_slots {
+            if let JavaValue::Object(Some(id)) = val {
+                roots.push(*id);
             }
         }
 

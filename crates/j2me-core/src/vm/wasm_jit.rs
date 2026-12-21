@@ -218,7 +218,10 @@ fn op_step(op: CompactOp) -> usize {
         | CompactOp::IAndConst(_)
         | CompactOp::IShrConst(_)
         | CompactOp::IShlConst(_)
-        | CompactOp::IMove(_, _) => 2,
+        | CompactOp::IMove(_, _)
+        | CompactOp::ALoad0GetField(_)
+        | CompactOp::ILoadIALoad(_)
+        | CompactOp::ILoadBALoad(_) => 2,
         _ => 1,
     }
 }
@@ -289,7 +292,9 @@ fn is_supported_op(
         | CompactOp::SALoad
         | CompactOp::SAStore => true,
 
-        CompactOp::GetField(fidx) | CompactOp::PutField(fidx) => {
+        CompactOp::GetField(fidx)
+        | CompactOp::PutField(fidx)
+        | CompactOp::ALoad0GetField(fidx) => {
             allow_fields && fidx_map.get(fidx as usize).copied().flatten().is_some()
         }
 
@@ -299,7 +304,9 @@ fn is_supported_op(
         | CompactOp::AStore(idx)
         | CompactOp::IInc(idx, _)
         | CompactOp::ILoadAdd(idx)
-        | CompactOp::ILoadSub(idx) => (idx as usize) < MAX_JIT_LOCALS,
+        | CompactOp::ILoadSub(idx)
+        | CompactOp::ILoadIALoad(idx)
+        | CompactOp::ILoadBALoad(idx) => (idx as usize) < MAX_JIT_LOCALS,
 
         CompactOp::IMove(src, dst) => {
             (src as usize) < MAX_JIT_LOCALS && (dst as usize) < MAX_JIT_LOCALS
@@ -333,7 +340,10 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         CompactOp::Nop | CompactOp::IInc(_, _) | CompactOp::IMove(_, _) | CompactOp::Goto(_) => {
             (0, 0)
         }
-        CompactOp::IConst(_) | CompactOp::ILoad(_) | CompactOp::ALoad(_) => (0, 1),
+        CompactOp::IConst(_)
+        | CompactOp::ILoad(_)
+        | CompactOp::ALoad(_)
+        | CompactOp::ALoad0GetField(_) => (0, 1),
         CompactOp::IStore(_)
         | CompactOp::AStore(_)
         | CompactOp::Pop
@@ -356,6 +366,8 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::GetField(_)
         | CompactOp::ILoadAdd(_)
         | CompactOp::ILoadSub(_)
+        | CompactOp::ILoadIALoad(_)
+        | CompactOp::ILoadBALoad(_)
         | CompactOp::IAddConst(_)
         | CompactOp::ISubConst(_)
         | CompactOp::IAndConst(_)
@@ -417,7 +429,9 @@ fn collect_instance_fields(
             CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => {
                 has_array_store = true;
             }
-            CompactOp::GetField(fidx) | CompactOp::PutField(fidx) => {
+            CompactOp::GetField(fidx)
+            | CompactOp::PutField(fidx)
+            | CompactOp::ALoad0GetField(fidx) => {
                 if sig.is_static {
                     return None;
                 }
@@ -505,7 +519,9 @@ fn analyze_method(
             | CompactOp::AStore(i)
             | CompactOp::IInc(i, _)
             | CompactOp::ILoadAdd(i)
-            | CompactOp::ILoadSub(i) => {
+            | CompactOp::ILoadSub(i)
+            | CompactOp::ILoadIALoad(i)
+            | CompactOp::ILoadBALoad(i) => {
                 max_locals = max_locals.max(i as usize + 1);
             }
             CompactOp::IMove(s, d) => {
@@ -1221,6 +1237,60 @@ pub fn emit_wasm_module_with_loader(
                     expr.push(store_op);
                     expr.push(align);
                     expr.push(0x00); // offset 0
+                }
+                CompactOp::ILoadIALoad(lidx) | CompactOp::ILoadBALoad(lidx) => {
+                    // Stack: [..., arr_id] -> [..., val]; index comes from local `lidx`.
+                    let (expected_kind, shift, load_op, align) = match op {
+                        CompactOp::ILoadIALoad(_) => (JitParamKind::IntArray, 2u8, 0x28u8, 2u8),
+                        CompactOp::ILoadBALoad(_) => (JitParamKind::ByteArray, 0u8, 0x2Cu8, 0u8),
+                        _ => unreachable!(),
+                    };
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    emit_local_set(&mut expr, tmp_local);
+                    emit_resolve_array(
+                        &mut expr,
+                        tmp_local,
+                        &arr_kinds,
+                        Some(expected_kind),
+                        arr_ptr_base,
+                        arr_len_base,
+                        Some(tmp_local),
+                        tmp2_local,
+                    );
+                    emit_local_get(&mut expr, j_loc(lidx));
+                    emit_local_get(&mut expr, tmp2_local);
+                    expr.push(0x4F); // i32.ge_u
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end if
+
+                    emit_local_get(&mut expr, tmp_local);
+                    emit_local_get(&mut expr, j_loc(lidx));
+                    if shift > 0 {
+                        emit_i32_const(&mut expr, shift as i32);
+                        expr.push(0x74); // i32.shl
+                    }
+                    expr.push(0x6A); // i32.add
+                    expr.push(load_op);
+                    expr.push(align);
+                    expr.push(0x00);
+                    emit_local_set(&mut expr, s_slot(d - 1));
+                }
+                CompactOp::ALoad0GetField(fidx) => {
+                    let scratch_idx = fidx_map.get(fidx as usize).copied().flatten()? as u32;
+                    emit_local_get(&mut expr, j_loc(0));
+                    emit_i32_const(&mut expr, THIS_REF_ID);
+                    expr.push(0x47); // i32.ne
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end
+                    emit_local_get(&mut expr, fields_ptr_local);
+                    expr.push(0x28); // i32.load
+                    write_uleb128(&mut expr, 2); // align = 4
+                    write_uleb128(&mut expr, scratch_idx * 4);
+                    emit_local_set(&mut expr, s_slot(d));
                 }
                 CompactOp::GetField(fidx) => {
                     let scratch_idx = fidx_map.get(fidx as usize).copied().flatten()? as u32;

@@ -26,6 +26,8 @@ pub struct CompactFieldRef {
     cached_slot: Cell<u32>,
     /// Set to `true` once the owning class has completed `<clinit>` (for `GetStatic`).
     pub clinit_done: Cell<bool>,
+    /// Monomorphic inline cache for resolved flat `ClassLoader::static_slots` index (`SLOT_UNRESOLVED` = unresolved).
+    cached_static_slot: Cell<u32>,
     /// Epoch-validated inline cache for `GetStatic` (0 = empty/invalid).
     cached_static_ver: Cell<u64>,
     cached_static_val: Cell<crate::heap::value::JavaValue>,
@@ -44,9 +46,25 @@ impl CompactFieldRef {
             typed_key,
             cached_slot: Cell::new(SLOT_UNRESOLVED),
             clinit_done: Cell::new(false),
+            cached_static_slot: Cell::new(SLOT_UNRESOLVED),
             cached_static_ver: Cell::new(0),
             cached_static_val: Cell::new(crate::heap::value::JavaValue::Int(0)),
         }
+    }
+
+    #[inline(always)]
+    pub fn cached_static_slot(&self) -> Option<u32> {
+        let v = self.cached_static_slot.get();
+        if v == SLOT_UNRESOLVED {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_static_slot(&self, slot: u32) {
+        self.cached_static_slot.set(slot);
     }
 
     #[inline(always)]
@@ -143,6 +161,7 @@ pub enum CompactOp {
     GetField(u32),
     PutField(u32),
     GetStatic(u32),
+    PutStatic(u32),
 
     IfEq(u32),
     IfNe(u32),
@@ -173,6 +192,9 @@ pub enum CompactOp {
     IShrConst(i32),    // IConst(k) + IShr              (pc += 2, exec += 2)
     IShlConst(i32),    // IConst(k) + IShl              (pc += 2, exec += 2)
     IMove(u16, u16),   // ILoad(src) + IStore(dst)      (pc += 2, exec += 2)
+    ALoad0GetField(u32), // ALoad(0) + GetField(fidx)   (pc += 2, exec += 2)
+    ILoadIALoad(u16),  // ILoad(i) + IALoad             (pc += 2, exec += 2)
+    ILoadBALoad(u16),  // ILoad(i) + BALoad             (pc += 2, exec += 2)
 }
 
 // Compile-time guarantee: 8 CompactOps fit inside a single 64-byte cache line (10× smaller than Instruction).
@@ -259,6 +281,22 @@ pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
                         descriptor.clone(),
                     ));
                     CompactOp::GetStatic(idx)
+                } else {
+                    CompactOp::Fallback
+                }
+            }
+            Instruction::PutStatic {
+                class_name,
+                field_name,
+                descriptor,
+            } => {
+                if let Ok(idx) = u32::try_from(field_refs.len()) {
+                    field_refs.push(CompactFieldRef::new(
+                        class_name.clone(),
+                        field_name.clone(),
+                        descriptor.clone(),
+                    ));
+                    CompactOp::PutStatic(idx)
                 } else {
                     CompactOp::Fallback
                 }
@@ -359,6 +397,17 @@ pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
                 (CompactOp::IConst(k), CompactOp::IShr) => Some(CompactOp::IShrConst(k)),
                 (CompactOp::IConst(k), CompactOp::IShl) => Some(CompactOp::IShlConst(k)),
                 (CompactOp::ILoad(src), CompactOp::IStore(dst)) => Some(CompactOp::IMove(src, dst)),
+                (CompactOp::ALoad(0), CompactOp::GetField(fidx)) => {
+                    Some(CompactOp::ALoad0GetField(fidx))
+                }
+                (CompactOp::ILoad(idx), CompactOp::IALoad) => Some(CompactOp::ILoadIALoad(idx)),
+                (CompactOp::ILoad(idx), CompactOp::BALoad)
+                    if !(i + 3 < len
+                        && ops[i + 2] == CompactOp::IConst(255)
+                        && ops[i + 3] == CompactOp::IAnd) =>
+                {
+                    Some(CompactOp::ILoadBALoad(idx))
+                }
                 _ => None,
             };
             if let Some(f) = fused {

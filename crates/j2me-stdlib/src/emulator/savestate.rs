@@ -291,7 +291,7 @@ impl J2meEmulator {
         let state = EmulatorSaveState {
             version: 1,
             heap: self.heap.clone(),
-            static_fields: self.class_loader.static_fields.clone(),
+            static_fields: self.class_loader.static_fields_snapshot(),
             initialized_classes: self.class_loader.initialized_classes.clone(),
             class_objects: self.class_loader.class_objects.clone(),
             threads: saved_threads,
@@ -432,6 +432,7 @@ impl J2meEmulator {
 
         self.heap = state.heap;
         self.class_loader.static_fields = state.static_fields;
+        self.class_loader.sync_static_fields_to_slots();
         self.class_loader.static_version = self.class_loader.static_version.wrapping_add(1).max(1);
         self.class_loader.initialized_classes = state.initialized_classes;
         for err_cls in &state.erroneous_classes {

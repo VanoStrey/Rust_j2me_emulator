@@ -7,6 +7,15 @@ use crate::threads::green_thread::{ExceptionEvent, GreenThread, ThreadState};
 use std::sync::Arc;
 
 #[derive(Debug)]
+pub struct NativeCallData {
+    pub class_name: String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub receiver: Option<ObjectId>,
+    pub args: Vec<JavaValue>,
+}
+
+#[derive(Debug)]
 pub enum StepResult {
     Continue,
     QuantumYield,
@@ -16,16 +25,13 @@ pub enum StepResult {
     MonitorEnter(ObjectId),
     MonitorExit(ObjectId),
     ThreadFinished,
-    NativeCall {
-        class_name: String,
-        method_name: String,
-        descriptor: String,
-        receiver: Option<ObjectId>,
-        args: Vec<JavaValue>,
-    },
+    NativeCall(Box<NativeCallData>),
     UnhandledException(ObjectId),
     Error(String),
 }
+
+// Keep StepResult compact (<= 32 bytes) so hot step returns avoid large stack-sret copies.
+const _: () = assert!(std::mem::size_of::<StepResult>() <= 32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClinitAction {
@@ -291,11 +297,7 @@ impl Interpreter {
             let ptr = Arc::as_ptr(&frame.instructions) as usize;
             let cache_hit = matches!(&cached_code, Some((len, p, _, _)) if *len == stack_len && *p == ptr);
             if !cache_hit {
-                let compact = if !O::ENABLED {
-                    Some(class_loader.get_or_compile_compact(&frame.instructions))
-                } else {
-                    None
-                };
+                let compact = Some(class_loader.get_or_compile_compact(&frame.instructions));
                 cached_code = Some((stack_len, ptr, Arc::clone(&frame.instructions), compact));
             }
             let Some((_, _, arc_instrs, compact_opt)) = cached_code.as_ref() else {
@@ -304,9 +306,11 @@ impl Interpreter {
 
             // Fast 8-byte CompactOp inner loop (10× smaller L1 cache footprint than 80-byte Instruction).
             // Runs directly with `pc`, `frame`, and `exec_guard.val` in CPU registers.
+            // When `O::ENABLED == true` (white-box bench), CFG branch/return edges are recorded directly
+            // without falling back to the 80-byte Instruction loop; when `false` (WASM prod), `if O::ENABLED`
+            // compiles away to zero instructions.
             let mut pc = pc;
-            if !O::ENABLED {
-                if let Some(compact_method) = compact_opt.as_ref() {
+            if let Some(compact_method) = compact_opt.as_ref() {
                     use super::compact_code::CompactOp;
                     let ops = compact_method.ops.as_ref();
                     let field_refs = compact_method.field_refs.as_ref();
@@ -349,6 +353,11 @@ impl Interpreter {
                         }};
                     }
                     let mut fast_return: Option<Option<JavaValue>> = None;
+                    if O::ENABLED {
+                        let cur_pc_u32 = pc as u32;
+                        observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                        frame.prev_pc = cur_pc_u32;
+                    }
                     while exec_guard.val < max_instructions {
                         let Some(&op) = ops.get(pc) else {
                             break;
@@ -360,6 +369,14 @@ impl Interpreter {
                                     && frame.method_name != "<clinit>"
                                 {
                                     if let Some(val @ JavaValue::Int(_)) = frame.stack.pop() {
+                                        if O::ENABLED {
+                                            observer.on_edge(
+                                                frame.method_id,
+                                                frame.prev_pc,
+                                                pc as u32,
+                                            );
+                                            frame.prev_pc = pc as u32;
+                                        }
                                         exec_guard.val += 1;
                                         fast_return = Some(Some(val));
                                         break;
@@ -373,6 +390,14 @@ impl Interpreter {
                                     && stack_len >= 2
                                     && frame.method_name != "<clinit>"
                                 {
+                                    if O::ENABLED {
+                                        observer.on_edge(
+                                            frame.method_id,
+                                            frame.prev_pc,
+                                            pc as u32,
+                                        );
+                                        frame.prev_pc = pc as u32;
+                                    }
                                     exec_guard.val += 1;
                                     fast_return = Some(None);
                                     break;
@@ -599,39 +624,154 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
-                                let sv = class_loader.static_version;
-                                if let Some(val) = fref.cached_static(sv) {
-                                    frame.push(val);
-                                    pc += 1;
-                                    exec_guard.val += 1;
-                                    continue;
-                                }
-                                if !fref.clinit_done.get() {
-                                    if !class_loader.initialized_classes.contains(&fref.class_name) {
-                                        hit_fallback = true;
-                                        break;
+                                if let Some(slot) = fref.cached_static_slot() {
+                                    if let Some(val) = class_loader.get_static_slot(slot) {
+                                        frame.push(val);
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
                                     }
-                                    fref.clinit_done.set(true);
                                 }
-                                let val = if let Some(v) = class_loader
-                                    .static_fields
-                                    .get(&fref.class_name)
-                                    .and_then(|fields| fields.get(&fref.typed_key))
-                                    .copied()
-                                {
-                                    v
-                                } else {
-                                    class_loader.get_static_with_heap(
-                                        heap,
-                                        &fref.class_name,
-                                        &fref.field_name,
-                                        &fref.descriptor,
-                                    )
+                                if let Some(slot) = class_loader.resolve_static_slot(
+                                    &fref.class_name,
+                                    &fref.field_name,
+                                    &fref.descriptor,
+                                ) {
+                                    fref.store_static_slot(slot);
+                                    if let Some(val) = class_loader.get_static_slot(slot) {
+                                        frame.push(val);
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
+                                hit_fallback = true;
+                                break;
+                            }
+                            CompactOp::PutStatic(fidx) => {
+                                let Some(fref) = field_refs.get(fidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
                                 };
-                                fref.store_static(class_loader.static_version, val);
-                                frame.push(val);
-                                pc += 1;
-                                exec_guard.val += 1;
+                                let Some(val) = frame.stack.last().copied() else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                if let Some(slot) = fref.cached_static_slot() {
+                                    if class_loader.set_static_slot(slot, val) {
+                                        frame.stack.pop();
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
+                                if let Some(slot) = class_loader.resolve_static_slot(
+                                    &fref.class_name,
+                                    &fref.field_name,
+                                    &fref.descriptor,
+                                ) {
+                                    fref.store_static_slot(slot);
+                                    if class_loader.set_static_slot(slot, val) {
+                                        frame.stack.pop();
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
+                                hit_fallback = true;
+                                break;
+                            }
+                            CompactOp::ALoad0GetField(fidx) => {
+                                let Some(fref) = field_refs.get(fidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Object(Some(obj_ref)) = frame.get_local(0) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let slot_opt = match fref.cached_slot() {
+                                    Some(s) => s,
+                                    None => {
+                                        let s = class_loader.resolve_field_slot(
+                                            &fref.class_name,
+                                            &fref.field_name,
+                                            &fref.descriptor,
+                                        );
+                                        fref.store_slot(s);
+                                        s
+                                    }
+                                };
+                                if let Some(slot) = slot_opt {
+                                    if let Some(v) = heap.get_field_slot(obj_ref, slot) {
+                                        frame.push(v);
+                                        pc += 2;
+                                        exec_guard.val += 2;
+                                        continue;
+                                    }
+                                }
+                                hit_fallback = true;
+                                break;
+                            }
+                            CompactOp::ILoadIALoad(lidx) => {
+                                let Some(JavaValue::Object(Some(arr_ref))) =
+                                    frame.stack.last().copied()
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Int(idx) = frame.get_local(lidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                if idx < 0 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                let Some(crate::heap::object::ObjectData::Array(
+                                    ArrayData::Int(v),
+                                )) = heap.get(arr_ref)
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let Some(&val) = v.get(idx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                *frame.stack.last_mut().unwrap() = JavaValue::Int(val);
+                                pc += 2;
+                                exec_guard.val += 2;
+                            }
+                            CompactOp::ILoadBALoad(lidx) => {
+                                let Some(JavaValue::Object(Some(arr_ref))) =
+                                    frame.stack.last().copied()
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Int(idx) = frame.get_local(lidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                if idx < 0 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                let Some(crate::heap::object::ObjectData::Array(
+                                    ArrayData::Byte(v),
+                                )) = heap.get(arr_ref)
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let Some(&val) = v.get(idx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                *frame.stack.last_mut().unwrap() = JavaValue::Int(val as i32);
+                                pc += 2;
+                                exec_guard.val += 2;
                             }
                             CompactOp::GetField(fidx) => {
                                 let Some(fref) = field_refs.get(fidx as usize) else {
@@ -958,6 +1098,10 @@ impl Interpreter {
                         CompactOp::Goto(t) => {
                             exec_guard.val += 1;
                             let target = t as usize;
+                            if O::ENABLED {
+                                observer.on_edge(frame.method_id, pc as u32, target as u32);
+                                frame.prev_pc = target as u32;
+                            }
                             if let Some(res) = Self::branch_to(frame, pc, target) {
                                 return res;
                             }
@@ -985,11 +1129,19 @@ impl Interpreter {
                             };
                             if take {
                                 let target = t as usize;
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, target as u32);
+                                    frame.prev_pc = target as u32;
+                                }
                                 if let Some(res) = Self::branch_to(frame, pc, target) {
                                     return res;
                                 }
                                 pc = target;
                             } else {
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, (pc + 1) as u32);
+                                    frame.prev_pc = (pc + 1) as u32;
+                                }
                                 pc += 1;
                             }
                         }
@@ -1022,11 +1174,19 @@ impl Interpreter {
                             };
                             if take {
                                 let target = t as usize;
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, target as u32);
+                                    frame.prev_pc = target as u32;
+                                }
                                 if let Some(res) = Self::branch_to(frame, pc, target) {
                                     return res;
                                 }
                                 pc = target;
                             } else {
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, (pc + 1) as u32);
+                                    frame.prev_pc = (pc + 1) as u32;
+                                }
                                 pc += 1;
                             }
                         }
@@ -1043,35 +1203,40 @@ impl Interpreter {
                             };
                             if take {
                                 let target = t as usize;
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, target as u32);
+                                    frame.prev_pc = target as u32;
+                                }
                                 if let Some(res) = Self::branch_to(frame, pc, target) {
                                     return res;
                                 }
                                 pc = target;
                             } else {
+                                if O::ENABLED {
+                                    observer.on_edge(frame.method_id, pc as u32, (pc + 1) as u32);
+                                    frame.prev_pc = (pc + 1) as u32;
+                                }
                                 pc += 1;
                             }
                         }
                     }
                 }
-                    if let Some(ret_val_opt) = fast_return {
-                        if let Some(popped) = thread.call_stack.pop() {
-                            thread.recycle_frame(popped);
-                        }
-                        if let Some(ret_val) = ret_val_opt {
-                            if let Some(caller) = thread.call_stack.last_mut() {
-                                caller.stack.push(ret_val);
-                            }
-                        }
-                        continue;
+                if let Some(ret_val_opt) = fast_return {
+                    if let Some(popped) = thread.call_stack.pop() {
+                        thread.recycle_frame(popped);
                     }
-                    if !hit_fallback {
-                        frame.pc = pc;
-                        continue;
+                    if let Some(ret_val) = ret_val_opt {
+                        if let Some(caller) = thread.call_stack.last_mut() {
+                            caller.stack.push(ret_val);
+                        }
                     }
-                    frame.pc = pc + 1;
-                } else {
-                    frame.pc = pc + 1;
+                    continue;
                 }
+                if !hit_fallback {
+                    frame.pc = pc;
+                    continue;
+                }
+                frame.pc = pc + 1;
             } else {
                 frame.pc = pc + 1;
             }

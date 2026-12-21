@@ -1542,13 +1542,13 @@ impl Interpreter {
                                     NativeDispatchResult::Fallback => {}
                                 }
                             }
-                            return StepResult::NativeCall {
+                            return StepResult::NativeCall(Box::new(super::interpreter::NativeCallData {
                                 class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: None,
                                 args: args_slice.to_vec(),
-                            };
+                            }));
                         }
                         // Spawn new Frame on thread call stack (recycled from pool when available)
                         let mut new_frame = thread.alloc_frame(
@@ -1613,13 +1613,13 @@ impl Interpreter {
                             }
                         }
                         // Native method not loaded via bytecode, dispatch to native bridge
-                        return StepResult::NativeCall {
+                        return StepResult::NativeCall(Box::new(super::interpreter::NativeCallData {
                             class_name: class_name.clone(),
                             method_name: method_name.clone(),
                             descriptor: descriptor.clone(),
                             receiver: None,
                             args: args_slice.to_vec(),
-                        };
+                        }));
                     }
                 }
                 Instruction::InvokeSpecial {
@@ -1731,13 +1731,13 @@ impl Interpreter {
                                     NativeDispatchResult::Fallback => {}
                                 }
                             }
-                            return StepResult::NativeCall {
+                            return StepResult::NativeCall(Box::new(super::interpreter::NativeCallData {
                                 class_name: method.class_name.clone(),
                                 method_name: method_name.clone(),
                                 descriptor: descriptor.clone(),
                                 receiver: Some(receiver),
                                 args: args_slice.to_vec(),
-                            };
+                            }));
                         }
                         let mut new_frame = thread.alloc_frame(
                             &method.class_name,
@@ -1822,7 +1822,7 @@ impl Interpreter {
                                 NativeDispatchResult::Fallback => {}
                             }
                         }
-                        return StepResult::NativeCall {
+                        return StepResult::NativeCall(Box::new(super::interpreter::NativeCallData {
                             class_name: fallback_owned.unwrap_or_else(|| {
                                 std::str::from_utf8(&stack_buf[..stack_len])
                                     .unwrap_or("")
@@ -1832,7 +1832,7 @@ impl Interpreter {
                             descriptor: descriptor.clone(),
                             receiver: Some(receiver),
                             args: args_slice.to_vec(),
-                        };
+                        }));
                     }
                 }
 

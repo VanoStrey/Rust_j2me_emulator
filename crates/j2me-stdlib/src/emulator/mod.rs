@@ -501,13 +501,14 @@ impl J2meEmulator {
                         self.dispatch_ui();
                     }
                 }
-                StepResult::NativeCall {
-                    class_name,
-                    method_name,
-                    descriptor,
-                    receiver,
-                    args,
-                } => {
+                StepResult::NativeCall(call) => {
+                    let j2me_core::vm::interpreter::NativeCallData {
+                        class_name,
+                        method_name,
+                        descriptor,
+                        receiver,
+                        args,
+                    } = *call;
                     total_executed += if class_name == "java/lang/Thread" && method_name == "start" {
                         100
                     } else {

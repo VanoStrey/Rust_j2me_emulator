@@ -1024,13 +1024,14 @@ impl NativeBridge {
                 | j2me_core::vm::interpreter::StepResult::Yield
                 | j2me_core::vm::interpreter::StepResult::MonitorEnter(_)
                 | j2me_core::vm::interpreter::StepResult::MonitorExit(_) => {}
-                j2me_core::vm::interpreter::StepResult::NativeCall {
-                    class_name,
-                    method_name,
-                    descriptor,
-                    receiver,
-                    args,
-                } => {
+                j2me_core::vm::interpreter::StepResult::NativeCall(call) => {
+                    let j2me_core::vm::interpreter::NativeCallData {
+                        class_name,
+                        method_name,
+                        descriptor,
+                        receiver,
+                        args,
+                    } = *call;
                     if class_name == "<native_equals_sentinel>" {
                         break;
                     }

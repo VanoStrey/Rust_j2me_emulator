@@ -580,6 +580,7 @@ impl NativeBridge {
                         if let Some(src_buf) = context.game_canvas_buffers.get(&canvas_id) {
                             if src_buf.len() == context.framebuffer.len() {
                                 context.repaints_this_tick += 1;
+                                context.paint_calls_count += 1;
                                 if context.repaints_this_tick >= context.max_repaints_per_tick {
                                     context.tick_budget_exhausted = true;
                                 }

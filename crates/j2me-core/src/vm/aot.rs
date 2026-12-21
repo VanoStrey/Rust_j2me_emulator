@@ -138,27 +138,21 @@ fn try_gow_fire_shader(
     if !class_loader.initialized_classes.contains(fields.class_name) {
         return false;
     }
-    let Some(statics) = class_loader.static_fields.get(fields.class_name) else {
-        return false;
-    };
-    let it_key = format!("{}:Z", fields.it_field);
-    let Some(JavaValue::Int(it_val)) = statics.get(&it_key).copied() else {
+    let JavaValue::Int(it_val) = class_loader.get_static(fields.class_name, fields.it_field, "Z")
+    else {
         return false;
     };
     if it_val != 0 {
         return false;
     }
-    let ir_key = format!("{}:[B", fields.ir_field);
-    let is_key = format!("{}:[I", fields.is_field);
-    let pal_key = format!("{}:[I", fields.palette_field);
     let (
-        Some(JavaValue::Object(Some(ir_ref))),
-        Some(JavaValue::Object(Some(is_ref))),
-        Some(JavaValue::Object(Some(r_ref))),
+        JavaValue::Object(Some(ir_ref)),
+        JavaValue::Object(Some(is_ref)),
+        JavaValue::Object(Some(r_ref)),
     ) = (
-        statics.get(&ir_key).copied(),
-        statics.get(&is_key).copied(),
-        statics.get(&pal_key).copied(),
+        class_loader.get_static(fields.class_name, fields.ir_field, "[B"),
+        class_loader.get_static(fields.class_name, fields.is_field, "[I"),
+        class_loader.get_static(fields.class_name, fields.palette_field, "[I"),
     )
     else {
         return false;

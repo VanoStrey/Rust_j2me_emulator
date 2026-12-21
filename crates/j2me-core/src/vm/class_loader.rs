@@ -93,6 +93,12 @@ pub struct ClassLoader {
     pub classes: HashMap<String, Arc<ClassFile>>,
     pub predecoded_methods: HashMap<(String, String, String), Arc<PredecodedMethod>>,
     pub static_fields: HashMap<String, HashMap<String, JavaValue>>,
+    /// Flat O(1) storage for resolved static fields accessed from `CompactOp::GetStatic`/`PutStatic`.
+    pub static_slots: Vec<JavaValue>,
+    /// Lookup `(owner_class -> (typed_key -> slot_index))` for zero-alloc coherence with `static_fields`.
+    pub static_slot_map: HashMap<String, HashMap<String, u32>>,
+    /// Reverse metadata `(owner_class, typed_key, field_name)` for savestate snapshot/restore.
+    pub static_slot_keys: Vec<(String, String, String)>,
     /// Monotonic epoch bumped whenever `static_fields` is mutated so `CompactOp::GetStatic`
     /// inline caches stay 100% coherent with a single integer compare.
     pub static_version: u64,
@@ -953,8 +959,103 @@ impl ClassLoader {
         f(&owner)
     }
 
+    #[inline(always)]
+    pub fn get_static_slot(&self, slot: u32) -> Option<JavaValue> {
+        self.static_slots.get(slot as usize).copied()
+    }
+
+    #[inline(always)]
+    pub fn set_static_slot(&mut self, slot: u32, val: JavaValue) -> bool {
+        if let Some(cell) = self.static_slots.get_mut(slot as usize) {
+            *cell = val;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolve a static field to a flat O(1) slot index once its declaring class is initialized.
+    pub fn resolve_static_slot(
+        &mut self,
+        class_name: &str,
+        field_name: &str,
+        descriptor: &str,
+    ) -> Option<u32> {
+        if descriptor.is_empty()
+            || field_name == "SELECT_COMMAND"
+            || (descriptor == "Ljava/lang/String;" && !self.pending_string_constants.is_empty())
+        {
+            return None;
+        }
+        let owner = self.resolve_field_owner(class_name, field_name, descriptor);
+        if !self.initialized_classes.contains(&owner) {
+            return None;
+        }
+        let typed_key = format!("{}:{}", field_name, descriptor);
+        if let Some(&slot) = self
+            .static_slot_map
+            .get(&owner)
+            .and_then(|m| m.get(&typed_key))
+        {
+            return Some(slot);
+        }
+        let init_val = self
+            .static_fields
+            .get(&owner)
+            .and_then(|f| f.get(&typed_key).copied())
+            .unwrap_or_else(|| JavaValue::default_for_descriptor(descriptor));
+        let slot = u32::try_from(self.static_slots.len()).ok()?;
+        self.static_slots.push(init_val);
+        self.static_slot_keys
+            .push((owner.clone(), typed_key.clone(), field_name.to_string()));
+        self.static_slot_map
+            .entry(owner)
+            .or_default()
+            .insert(typed_key, slot);
+        Some(slot)
+    }
+
+    /// Build a complete `static_fields` snapshot with all `static_slots` overlaid (for savestates).
+    pub fn static_fields_snapshot(&self) -> HashMap<String, HashMap<String, JavaValue>> {
+        let mut out = self.static_fields.clone();
+        for (idx, (owner, typed_key, field_name)) in self.static_slot_keys.iter().enumerate() {
+            if let Some(&val) = self.static_slots.get(idx) {
+                let entry = out.entry(owner.clone()).or_default();
+                entry.insert(typed_key.clone(), val);
+                entry.insert(field_name.clone(), val);
+            }
+        }
+        out
+    }
+
+    /// Refresh all existing `static_slots` from `static_fields` after restoring a savestate.
+    pub fn sync_static_fields_to_slots(&mut self) {
+        for (idx, (owner, typed_key, field_name)) in self.static_slot_keys.iter().enumerate() {
+            let val = self
+                .static_fields
+                .get(owner)
+                .and_then(|f| f.get(typed_key).or_else(|| f.get(field_name)).copied())
+                .unwrap_or(JavaValue::Int(0));
+            if let Some(cell) = self.static_slots.get_mut(idx) {
+                *cell = val;
+            }
+        }
+    }
+
     pub fn get_static(&self, class_name: &str, field_name: &str, descriptor: &str) -> JavaValue {
         self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
+            if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
+                if let Some(slot_map) = self.static_slot_map.get(owner) {
+                    let slot_hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                        slot_map.get(typed_key).copied()
+                    });
+                    if let Some(slot) = slot_hit {
+                        if let Some(&val) = self.static_slots.get(slot as usize) {
+                            return val;
+                        }
+                    }
+                }
+            }
             if let Some(fields) = self.static_fields.get(owner) {
                 let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
                     fields.get(typed_key).copied()
@@ -998,6 +1099,18 @@ impl ClassLoader {
             }
         }
         let fast_val = self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
+            if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
+                if let Some(slot_map) = self.static_slot_map.get(owner) {
+                    let slot_hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                        slot_map.get(typed_key).copied()
+                    });
+                    if let Some(slot) = slot_hit {
+                        if let Some(&val) = self.static_slots.get(slot as usize) {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
             if let Some(fields) = self.static_fields.get(owner) {
                 let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
                     fields.get(typed_key).copied()
@@ -1078,6 +1191,18 @@ impl ClassLoader {
                                 } else {
                                     entry.insert(field_name.to_string(), val);
                                 }
+                                if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
+                                    if let Some(slot_map) = self.static_slot_map.get(owner.as_str()) {
+                                        let slot_opt = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                                            slot_map.get(typed_key).copied()
+                                        });
+                                        if let Some(s) = slot_opt {
+                                            if let Some(cell) = self.static_slots.get_mut(s as usize) {
+                                                *cell = val;
+                                            }
+                                        }
+                                    }
+                                }
                                 true
                             } else {
                                 false
@@ -1121,11 +1246,32 @@ impl ClassLoader {
                 } else {
                     entry.insert(field_name.to_string(), val);
                 }
+                if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
+                    if let Some(slot_map) = self.static_slot_map.get(&owner) {
+                        let slot_opt = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                            slot_map.get(typed_key).copied()
+                        });
+                        if let Some(s) = slot_opt {
+                            if let Some(cell) = self.static_slots.get_mut(s as usize) {
+                                *cell = val;
+                            }
+                        }
+                    }
+                }
                 self.static_version = self.static_version.wrapping_add(1).max(1);
                 return;
             }
         }
         let typed_key = format!("{}:{}", field_name, descriptor);
+        if let Some(&slot) = self
+            .static_slot_map
+            .get(&owner)
+            .and_then(|m| m.get(&typed_key))
+        {
+            if let Some(cell) = self.static_slots.get_mut(slot as usize) {
+                *cell = val;
+            }
+        }
         let entry = self.static_fields.entry(owner).or_default();
         entry.insert(typed_key, val);
         entry.insert(field_name.to_string(), val);
