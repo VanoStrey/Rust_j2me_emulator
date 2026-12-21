@@ -583,6 +583,13 @@ impl NativeBridge {
             context.dg_to_graphics.insert(dg_id, g_id);
             return Some(Ok(Some(JavaValue::Object(Some(dg_id)))));
         }
+        if class_name == "javax/microedition/media/Player" && method_name == "getState" && args.is_empty() {
+            let state = receiver
+                .and_then(|r| context.players.get(&r))
+                .map(|p| p.state)
+                .unwrap_or(crate::media::manager::STATE_UNREALIZED);
+            return Some(Ok(Some(JavaValue::Int(state))));
+        }
         if class_name == "java/util/VectorEnumerator" && args.is_empty() {
             if let Some(r_id) = receiver {
                 let cursor = heap.get_field(r_id, "cursor").as_int().unwrap_or(0);
