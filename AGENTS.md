@@ -5,6 +5,22 @@
 
 ---
 
+## 0. MANDATORY FIRST TOOL: SpannerCG Code Graph (Token Economy)
+
+**Before running broad `rg`/`grep` or reading unfamiliar files**, query the live **SpannerCG Omni code graph** (`omni @ localhost:15000`, indexed across BOTH `VanoStrey/Rust_j2me_emulator` and `VanoStrey/j2me_market` — **6,489 nodes · 32,741 edges**, auto-refreshed on `post-commit`):
+- **MCP (preferred):** `spannercg_explore` (pass `repo: "VanoStrey/Rust_j2me_emulator"` or `"VanoStrey/j2me_market"`), `spannercg_list_repos`.
+- **CLI:**
+  ```bash
+  spannercg explore "<query>"          # Relevant symbols + source + call paths in one shot
+  spannercg callers <symbol>           # Inbound callers (compiler-verified SCIP)
+  spannercg impact <symbol> --depth 2  # Blast radius before editing <symbol>
+  spannercg affected <file...>         # Tests impacted by modified files
+  ```
+- **Live uncommitted edits:** use `lsp_*` MCP tools (`lsp_goto_definition`, `lsp_find_references`, `lsp_hover`, diagnostics).
+- See Section 4 below for refresh (`./scripts/spannercg_refresh.sh`) and Docker restart commands.
+
+---
+
 ## 1. Quick File-to-Feature Topology Map
 
 When asked to modify a feature, go directly to the designated file. Do NOT grep the entire repo:
