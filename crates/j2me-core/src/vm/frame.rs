@@ -102,19 +102,19 @@ impl Frame {
         self.prev_pc = u32::MAX;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, val: JavaValue) {
         self.stack.push(val);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop(&mut self) -> Result<JavaValue, String> {
         self.stack
             .pop()
             .ok_or_else(|| "Operand stack underflow".to_string())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn peek(&self) -> Result<JavaValue, String> {
         self.stack
             .last()
@@ -122,7 +122,7 @@ impl Frame {
             .ok_or_else(|| "Operand stack empty".to_string())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop_int(&mut self) -> Result<i32, String> {
         match self.pop()? {
             JavaValue::Int(v) => Ok(v),
@@ -134,7 +134,7 @@ impl Frame {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop_long(&mut self) -> Result<i64, String> {
         match self.pop()? {
             JavaValue::Long(v) => Ok(v),
@@ -146,7 +146,7 @@ impl Frame {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop_float(&mut self) -> Result<f32, String> {
         match self.pop()? {
             JavaValue::Float(v) => Ok(v),
@@ -157,7 +157,7 @@ impl Frame {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop_double(&mut self) -> Result<f64, String> {
         match self.pop()? {
             JavaValue::Double(v) => Ok(v),
@@ -168,7 +168,7 @@ impl Frame {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop_ref(&mut self) -> Result<Option<ObjectId>, String> {
         match self.pop()? {
             JavaValue::Object(v) => Ok(v),
@@ -180,12 +180,12 @@ impl Frame {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get_local(&self, index: usize) -> JavaValue {
         self.locals.get(index).copied().unwrap_or(JavaValue::Int(0))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn set_local(&mut self, index: usize, val: JavaValue) {
         if index >= self.locals.len() {
             self.locals.resize(index + 1, JavaValue::Int(0));

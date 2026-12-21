@@ -1,0 +1,171 @@
+//! Compact 8-byte `Copy` bytecode fast-path representation.
+//!
+//! `Instruction` is 80 bytes (non-`Copy`) because it embeds `String`/`Vec` payloads
+//! for field/method/switch metadata. On budget ARM Cortex-A55 CPUs (32 KiB L1 D-cache),
+//! scanning 80-byte instructions thrashes the cache.
+//!
+//! `CompactOp` packs the hottest register/stack/ALU/branch/array opcodes into exactly
+//! **8 bytes** (`Copy`), giving **10× better L1 cache density**. Any opcode that can
+//! change the call stack, trigger `<clinit>`, allocate objects, or invoke native methods
+//! compiles to `CompactOp::Fallback` and executes the exact original `Instruction` arm.
+
+use super::instruction::Instruction;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompactOp {
+    Fallback,
+    Nop,
+    AConstNull,
+    IConst(i32),
+
+    ILoad(u16),
+    ALoad(u16),
+    IStore(u16),
+    AStore(u16),
+
+    IALoad,
+    BALoad,
+    CALoad,
+    SALoad,
+    IAStore,
+    BAStore,
+    CAStore,
+    SAStore,
+    ArrayLength,
+
+    Pop,
+    Dup,
+    DupX1,
+    Swap,
+
+    IAdd,
+    ISub,
+    IMul,
+    IDiv,
+    IRem,
+    INeg,
+    IShl,
+    IShr,
+    IUShr,
+    IAnd,
+    IOr,
+    IXor,
+    IInc(u16, i16),
+    I2B,
+    I2C,
+    I2S,
+
+    IfEq(u32),
+    IfNe(u32),
+    IfLt(u32),
+    IfGe(u32),
+    IfGt(u32),
+    IfLe(u32),
+    IfICmpEq(u32),
+    IfICmpNe(u32),
+    IfICmpLt(u32),
+    IfICmpGe(u32),
+    IfICmpGt(u32),
+    IfICmpLe(u32),
+    IfNull(u32),
+    IfNonNull(u32),
+    Goto(u32),
+}
+
+// Compile-time guarantee: 8 CompactOps fit inside a single 64-byte cache line (10× smaller than Instruction).
+const _: () = assert!(std::mem::size_of::<CompactOp>() == 8);
+
+#[inline]
+fn to_u32_target(t: usize) -> Option<u32> {
+    u32::try_from(t).ok()
+}
+
+pub fn compile_compact(instrs: &[Instruction]) -> Box<[CompactOp]> {
+    let mut out = Vec::with_capacity(instrs.len());
+    for ins in instrs {
+        let op = match *ins {
+            Instruction::Nop => CompactOp::Nop,
+            Instruction::AConstNull => CompactOp::AConstNull,
+            Instruction::IConst(v) | Instruction::LdcInt(v) => CompactOp::IConst(v),
+            Instruction::BiPush(v) => CompactOp::IConst(v as i32),
+            Instruction::SiPush(v) => CompactOp::IConst(v as i32),
+
+            Instruction::ILoad(i) => CompactOp::ILoad(i),
+            Instruction::ALoad(i) => CompactOp::ALoad(i),
+            Instruction::IStore(i) => CompactOp::IStore(i),
+            Instruction::AStore(i) => CompactOp::AStore(i),
+
+            Instruction::IALoad => CompactOp::IALoad,
+            Instruction::BALoad => CompactOp::BALoad,
+            Instruction::CALoad => CompactOp::CALoad,
+            Instruction::SALoad => CompactOp::SALoad,
+            Instruction::IAStore => CompactOp::IAStore,
+            Instruction::BAStore => CompactOp::BAStore,
+            Instruction::CAStore => CompactOp::CAStore,
+            Instruction::SAStore => CompactOp::SAStore,
+            Instruction::ArrayLength => CompactOp::ArrayLength,
+
+            Instruction::Pop => CompactOp::Pop,
+            Instruction::Dup => CompactOp::Dup,
+            Instruction::DupX1 => CompactOp::DupX1,
+            Instruction::Swap => CompactOp::Swap,
+
+            Instruction::IAdd => CompactOp::IAdd,
+            Instruction::ISub => CompactOp::ISub,
+            Instruction::IMul => CompactOp::IMul,
+            Instruction::IDiv => CompactOp::IDiv,
+            Instruction::IRem => CompactOp::IRem,
+            Instruction::INeg => CompactOp::INeg,
+            Instruction::IShl => CompactOp::IShl,
+            Instruction::IShr => CompactOp::IShr,
+            Instruction::IUShr => CompactOp::IUShr,
+            Instruction::IAnd => CompactOp::IAnd,
+            Instruction::IOr => CompactOp::IOr,
+            Instruction::IXor => CompactOp::IXor,
+            Instruction::IInc { index, const_val } => match i16::try_from(const_val) {
+                Ok(d) => CompactOp::IInc(index, d),
+                Err(_) => CompactOp::Fallback,
+            },
+            Instruction::I2B => CompactOp::I2B,
+            Instruction::I2C => CompactOp::I2C,
+            Instruction::I2S => CompactOp::I2S,
+
+            Instruction::IfEq(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfEq),
+            Instruction::IfNe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNe),
+            Instruction::IfLt(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfLt),
+            Instruction::IfGe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfGe),
+            Instruction::IfGt(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfGt),
+            Instruction::IfLe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfLe),
+            Instruction::IfICmpEq(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpEq)
+            }
+            Instruction::IfICmpNe(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpNe)
+            }
+            Instruction::IfICmpLt(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpLt)
+            }
+            Instruction::IfICmpGe(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpGe)
+            }
+            Instruction::IfICmpGt(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpGt)
+            }
+            Instruction::IfICmpLe(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpLe)
+            }
+            Instruction::IfNull(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNull)
+            }
+            Instruction::IfNonNull(t) => {
+                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNonNull)
+            }
+            Instruction::Goto(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::Goto),
+
+            _ => CompactOp::Fallback,
+        };
+        out.push(op);
+    }
+    out.into_boxed_slice()
+}

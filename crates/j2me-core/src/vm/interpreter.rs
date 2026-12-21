@@ -167,7 +167,44 @@ impl Interpreter {
         observer: &mut O,
         native_handler: &mut N,
     ) -> StepResult {
-        let mut executed = 0;
+        let mut executed = 0usize;
+        let res = Self::step_slice_inner(
+            thread,
+            class_loader,
+            heap,
+            max_instructions,
+            observer,
+            native_handler,
+            &mut executed,
+        );
+        thread.instructions_executed += executed as u64;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_slice_inner<O: ExecutionObserver, N: NativeCallHandler>(
+        thread: &mut GreenThread,
+        class_loader: &mut ClassLoader,
+        heap: &mut Heap,
+        max_instructions: usize,
+        observer: &mut O,
+        native_handler: &mut N,
+        executed_out: &mut usize,
+    ) -> StepResult {
+        struct CommitExecuted<'a> {
+            out: &'a mut usize,
+            val: usize,
+        }
+        impl Drop for CommitExecuted<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                *self.out = self.val;
+            }
+        }
+        let mut exec_guard = CommitExecuted {
+            out: executed_out,
+            val: 0,
+        };
         macro_rules! pop_val {
             ($expr:expr) => {
                 match $expr {
@@ -177,19 +214,49 @@ impl Interpreter {
             };
         }
 
-        let mut cached_code: Option<(usize, usize, Arc<Vec<Instruction>>)> = None;
+        let mut cached_code: Option<(
+            usize,
+            usize,
+            Arc<Vec<Instruction>>,
+            Arc<[super::compact_code::CompactOp]>,
+        )> = None;
 
-        while executed < max_instructions {
-            let Some((top_pc, top_len, top_sync_m)) = thread
-                .call_stack
-                .last()
-                .map(|f| (f.pc, f.instructions.len(), f.sync_monitor))
-            else {
+        macro_rules! ensure_clinit {
+            ($cls:expr) => {
+                match Self::check_and_trigger_clinit(thread, class_loader, $cls) {
+                    ClinitAction::Proceed => {}
+                    ClinitAction::PushedFrames => {
+                        continue;
+                    }
+                    ClinitAction::YieldWait => {
+                        thread.on_yield();
+                        return StepResult::Yield;
+                    }
+                    ClinitAction::Erroneous => {
+                        let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
+                        return Self::handle_athrow_observed(
+                            thread,
+                            heap,
+                            class_loader,
+                            exc,
+                            observer,
+                        );
+                    }
+                }
+            };
+        }
+
+        while exec_guard.val < max_instructions {
+            let stack_len = thread.call_stack.len();
+            let Some(frame) = thread.call_stack.last_mut() else {
                 thread.state = ThreadState::Terminated;
                 return StepResult::ThreadFinished;
             };
 
-            if top_pc >= top_len {
+            let pc = frame.pc;
+            let top_len = frame.instructions.len();
+            if pc >= top_len {
+                let top_sync_m = frame.sync_monitor;
                 // Reached end of method without explicit return
                 if let Some(popped) = thread.call_stack.pop() {
                     if popped.method_name == "<clinit>" {
@@ -210,69 +277,437 @@ impl Interpreter {
                 continue;
             }
 
-            let pc = {
-                let stack_len = thread.call_stack.len();
-                let Some(frame) = thread.call_stack.last_mut() else {
-                    thread.state = ThreadState::Terminated;
-                    return StepResult::ThreadFinished;
+            let ptr = Arc::as_ptr(&frame.instructions) as usize;
+            let cache_hit = matches!(&cached_code, Some((len, p, _, _)) if *len == stack_len && *p == ptr);
+            if !cache_hit {
+                let compact = if !O::ENABLED {
+                    class_loader.get_or_compile_compact(&frame.instructions)
+                } else {
+                    Arc::from([])
                 };
-                let pc = frame.pc;
-                frame.pc += 1;
-                let ptr = Arc::as_ptr(&frame.instructions) as usize;
-                let cache_hit = matches!(&cached_code, Some((len, p, _)) if *len == stack_len && *p == ptr);
-                if !cache_hit {
-                    cached_code = Some((stack_len, ptr, Arc::clone(&frame.instructions)));
-                }
-                pc
+                cached_code = Some((stack_len, ptr, Arc::clone(&frame.instructions), compact));
+            }
+            let Some((_, _, arc_instrs, compact_arc)) = cached_code.as_ref() else {
+                return StepResult::Error("Missing cached code".to_string());
             };
-            let Some(instr) = cached_code.as_ref().and_then(|(_, _, arc)| arc.get(pc)) else {
-                return StepResult::Error(format!("Bytecode PC {} out of bounds", pc));
-            };
-            executed += 1;
-            thread.instructions_executed += 1;
 
-            match instr {
-                Instruction::New(cls)
-                | Instruction::GetStatic {
-                    class_name: cls, ..
+            // Fast 8-byte CompactOp inner loop (10× smaller L1 cache footprint than 80-byte Instruction).
+            // Runs directly with `pc`, `frame`, and `exec_guard.val` in CPU registers.
+            let mut pc = pc;
+            if !O::ENABLED && !compact_arc.is_empty() {
+                use super::compact_code::CompactOp;
+                let ops = compact_arc.as_ref();
+                let mut hit_fallback = false;
+                while exec_guard.val < max_instructions {
+                    let Some(&op) = ops.get(pc) else {
+                        break;
+                    };
+                    match op {
+                        CompactOp::Fallback => {
+                            hit_fallback = true;
+                            break;
+                        }
+                        CompactOp::Nop => {
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::AConstNull => {
+                            frame.push(JavaValue::NULL);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IConst(v) => {
+                            frame.push(JavaValue::Int(v));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::ILoad(i) | CompactOp::ALoad(i) => {
+                            frame.push(frame.get_local(i as usize));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IStore(i) | CompactOp::AStore(i) => {
+                            let val = pop_val!(frame.pop());
+                            frame.set_local(i as usize, val);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::Pop => {
+                            let _ = pop_val!(frame.pop());
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::Dup => {
+                            let v = pop_val!(frame.peek());
+                            frame.push(v);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::DupX1 => {
+                            let v1 = pop_val!(frame.pop());
+                            let v2 = pop_val!(frame.pop());
+                            frame.push(v1);
+                            frame.push(v2);
+                            frame.push(v1);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::Swap => {
+                            let v1 = pop_val!(frame.pop());
+                            let v2 = pop_val!(frame.pop());
+                            frame.push(v1);
+                            frame.push(v2);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IAdd => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_add(b)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::ISub => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_sub(b)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IMul => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_mul(b)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IDiv => {
+                            let b = match frame.stack.last().copied() {
+                                Some(JavaValue::Int(v)) => v,
+                                _ => {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            };
+                            if b == 0 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let _ = frame.stack.pop();
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_div(b)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IRem => {
+                            let b = match frame.stack.last().copied() {
+                                Some(JavaValue::Int(v)) => v,
+                                _ => {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            };
+                            if b == 0 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let _ = frame.stack.pop();
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_rem(b)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::INeg => {
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_neg()));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IShl => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_shl(b as u32)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IShr => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a.wrapping_shr(b as u32)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IUShr => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int((a as u32).wrapping_shr(b as u32) as i32));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IAnd => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a & b));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IOr => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a | b));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IXor => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int(a ^ b));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IInc(idx, delta) => {
+                            let cur = match frame.get_local(idx as usize) {
+                                JavaValue::Int(v) => v,
+                                _ => {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            };
+                            frame.set_local(idx as usize, JavaValue::Int(cur.wrapping_add(delta as i32)));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::I2B => {
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int((a as i8) as i32));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::I2C => {
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int((a as u16) as i32));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::I2S => {
+                            let a = pop_val!(frame.pop_int());
+                            frame.push(JavaValue::Int((a as i16) as i32));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::ArrayLength => {
+                            let Some(JavaValue::Object(Some(arr_ref))) = frame.stack.last().copied() else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            let Some(crate::heap::object::ObjectData::Array(arr)) = heap.get(arr_ref) else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            let len = arr.len() as i32;
+                            let _ = frame.stack.pop();
+                            frame.push(JavaValue::Int(len));
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IALoad
+                        | CompactOp::BALoad
+                        | CompactOp::CALoad
+                        | CompactOp::SALoad => {
+                            let s_len = frame.stack.len();
+                            if s_len < 2 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let (JavaValue::Object(Some(arr_ref)), JavaValue::Int(idx)) =
+                                (frame.stack[s_len - 2], frame.stack[s_len - 1])
+                            else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            if idx < 0 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let Some(crate::heap::object::ObjectData::Array(arr)) = heap.get(arr_ref) else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            let ui = idx as usize;
+                            let val = match arr {
+                                ArrayData::Int(v) => v.get(ui).copied(),
+                                ArrayData::Byte(v) => v.get(ui).copied().map(|b| b as i32),
+                                ArrayData::Boolean(v) => v.get(ui).copied().map(|b| if b { 1 } else { 0 }),
+                                ArrayData::Char(v) => v.get(ui).copied().map(|c| c as i32),
+                                ArrayData::Short(v) => v.get(ui).copied().map(|s| s as i32),
+                                _ => {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                            };
+                            let Some(v) = val else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            frame.stack.pop();
+                            *frame.stack.last_mut().unwrap() = JavaValue::Int(v);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::IAStore
+                        | CompactOp::BAStore
+                        | CompactOp::CAStore
+                        | CompactOp::SAStore => {
+                            let s_len = frame.stack.len();
+                            if s_len < 3 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let (
+                                JavaValue::Object(Some(arr_ref)),
+                                JavaValue::Int(idx),
+                                JavaValue::Int(val),
+                            ) = (
+                                frame.stack[s_len - 3],
+                                frame.stack[s_len - 2],
+                                frame.stack[s_len - 1],
+                            )
+                            else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            if idx < 0 {
+                                hit_fallback = true;
+                                break;
+                            }
+                            let Some(crate::heap::object::ObjectData::Array(arr)) = heap.get_mut(arr_ref) else {
+                                hit_fallback = true;
+                                break;
+                            };
+                            let ui = idx as usize;
+                            let ok = match arr {
+                                ArrayData::Int(v) => v.get_mut(ui).map(|e| *e = val).is_some(),
+                                ArrayData::Byte(v) => v.get_mut(ui).map(|e| *e = val as i8).is_some(),
+                                ArrayData::Boolean(v) => v.get_mut(ui).map(|e| *e = (val & 1) != 0).is_some(),
+                                ArrayData::Char(v) => v.get_mut(ui).map(|e| *e = val as u16).is_some(),
+                                ArrayData::Short(v) => v.get_mut(ui).map(|e| *e = val as i16).is_some(),
+                                _ => false,
+                            };
+                            if !ok {
+                                hit_fallback = true;
+                                break;
+                            }
+                            frame.stack.truncate(s_len - 3);
+                            pc += 1;
+                            exec_guard.val += 1;
+                        }
+                        CompactOp::Goto(t) => {
+                            exec_guard.val += 1;
+                            let target = t as usize;
+                            if let Some(res) = Self::branch_to(frame, pc, target) {
+                                return res;
+                            }
+                            pc = target;
+                        }
+                        CompactOp::IfEq(t)
+                        | CompactOp::IfNe(t)
+                        | CompactOp::IfLt(t)
+                        | CompactOp::IfGe(t)
+                        | CompactOp::IfGt(t)
+                        | CompactOp::IfLe(t) => {
+                            let a = pop_val!(frame.pop_int());
+                            exec_guard.val += 1;
+                            let take = match op {
+                                CompactOp::IfEq(_) => a == 0,
+                                CompactOp::IfNe(_) => a != 0,
+                                CompactOp::IfLt(_) => a < 0,
+                                CompactOp::IfGe(_) => a >= 0,
+                                CompactOp::IfGt(_) => a > 0,
+                                _ => a <= 0,
+                            };
+                            if take {
+                                let target = t as usize;
+                                if let Some(res) = Self::branch_to(frame, pc, target) {
+                                    return res;
+                                }
+                                pc = target;
+                            } else {
+                                pc += 1;
+                            }
+                        }
+                        CompactOp::IfICmpEq(t)
+                        | CompactOp::IfICmpNe(t)
+                        | CompactOp::IfICmpLt(t)
+                        | CompactOp::IfICmpGe(t)
+                        | CompactOp::IfICmpGt(t)
+                        | CompactOp::IfICmpLe(t) => {
+                            let b = pop_val!(frame.pop_int());
+                            let a = pop_val!(frame.pop_int());
+                            exec_guard.val += 1;
+                            let take = match op {
+                                CompactOp::IfICmpEq(_) => a == b,
+                                CompactOp::IfICmpNe(_) => a != b,
+                                CompactOp::IfICmpLt(_) => a < b,
+                                CompactOp::IfICmpGe(_) => a >= b,
+                                CompactOp::IfICmpGt(_) => a > b,
+                                _ => a <= b,
+                            };
+                            if take {
+                                let target = t as usize;
+                                if let Some(res) = Self::branch_to(frame, pc, target) {
+                                    return res;
+                                }
+                                pc = target;
+                            } else {
+                                pc += 1;
+                            }
+                        }
+                        CompactOp::IfNull(t) | CompactOp::IfNonNull(t) => {
+                            let r = pop_val!(frame.pop_ref());
+                            exec_guard.val += 1;
+                            let take = match op {
+                                CompactOp::IfNull(_) => r.is_none(),
+                                _ => r.is_some(),
+                            };
+                            if take {
+                                let target = t as usize;
+                                if let Some(res) = Self::branch_to(frame, pc, target) {
+                                    return res;
+                                }
+                                pc = target;
+                            } else {
+                                pc += 1;
+                            }
+                        }
+                    }
                 }
-                | Instruction::PutStatic {
-                    class_name: cls, ..
+                if !hit_fallback {
+                    frame.pc = pc;
+                    continue;
                 }
-                | Instruction::InvokeStatic {
-                    class_name: cls, ..
-                } => match Self::check_and_trigger_clinit(thread, class_loader, cls) {
-                    ClinitAction::Proceed => {}
-                    ClinitAction::PushedFrames => {
-                        continue;
-                    }
-                    ClinitAction::YieldWait => {
-                        thread.on_yield();
-                        return StepResult::Yield;
-                    }
-                    ClinitAction::Erroneous => {
-                        let exc = heap.alloc_instance("java/lang/NoClassDefFoundError");
-                        return Self::handle_athrow_observed(
-                            thread,
-                            heap,
-                            class_loader,
-                            exc,
-                            observer,
-                        );
-                    }
-                },
-                _ => {}
+                frame.pc = pc + 1;
+            } else {
+                frame.pc = pc + 1;
             }
 
-            let Some(frame) = thread.call_stack.last_mut() else {
-                thread.state = ThreadState::Terminated;
-                return StepResult::ThreadFinished;
+            let Some(instr) = arc_instrs.get(pc) else {
+                return StepResult::Error(format!("Bytecode PC {} out of bounds", pc));
             };
-            let cur_pc = frame.pc.saturating_sub(1);
+            exec_guard.val += 1;
+
+            let cur_pc = pc;
             if O::ENABLED {
-                let cur_pc_u32 = cur_pc as u32;
-                observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
-                frame.prev_pc = cur_pc_u32;
+                if !matches!(
+                    instr,
+                    Instruction::New(_)
+                        | Instruction::GetStatic { .. }
+                        | Instruction::PutStatic { .. }
+                        | Instruction::InvokeStatic { .. }
+                ) {
+                    let cur_pc_u32 = pc as u32;
+                    observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                    frame.prev_pc = cur_pc_u32;
+                }
             }
 
             match *instr {
@@ -1484,6 +1919,16 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
+                    ensure_clinit!(class_name);
+                    let Some(frame) = thread.call_stack.last_mut() else {
+                        thread.state = ThreadState::Terminated;
+                        return StepResult::ThreadFinished;
+                    };
+                    if O::ENABLED {
+                        let cur_pc_u32 = pc as u32;
+                        observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                        frame.prev_pc = cur_pc_u32;
+                    }
                     let val =
                         class_loader.get_static_with_heap(heap, class_name, field_name, descriptor);
                     frame.push(val);
@@ -1493,6 +1938,16 @@ impl Interpreter {
                     ref field_name,
                     ref descriptor,
                 } => {
+                    ensure_clinit!(class_name);
+                    let Some(frame) = thread.call_stack.last_mut() else {
+                        thread.state = ThreadState::Terminated;
+                        return StepResult::ThreadFinished;
+                    };
+                    if O::ENABLED {
+                        let cur_pc_u32 = pc as u32;
+                        observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                        frame.prev_pc = cur_pc_u32;
+                    }
                     let val = match frame.pop() {
                         Ok(v) => v,
                         Err(e) => return StepResult::Error(e),
@@ -1559,6 +2014,122 @@ impl Interpreter {
                     ref method_name,
                     ref descriptor,
                 } => {
+                    if class_name == "java/lang/Math" {
+                        let handled = match (method_name.as_str(), descriptor.as_str()) {
+                            ("max", "(II)I") => {
+                                let b = pop_val!(frame.pop_int());
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.max(b)));
+                                true
+                            }
+                            ("min", "(II)I") => {
+                                let b = pop_val!(frame.pop_int());
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.min(b)));
+                                true
+                            }
+                            ("abs", "(I)I") => {
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.wrapping_abs()));
+                                true
+                            }
+                            ("max", "(JJ)J") => {
+                                let b = pop_val!(frame.pop_long());
+                                let a = pop_val!(frame.pop_long());
+                                frame.push(JavaValue::Long(a.max(b)));
+                                true
+                            }
+                            ("min", "(JJ)J") => {
+                                let b = pop_val!(frame.pop_long());
+                                let a = pop_val!(frame.pop_long());
+                                frame.push(JavaValue::Long(a.min(b)));
+                                true
+                            }
+                            ("abs", "(J)J") => {
+                                let a = pop_val!(frame.pop_long());
+                                frame.push(JavaValue::Long(a.wrapping_abs()));
+                                true
+                            }
+                            ("max", "(FF)F") => {
+                                let b = pop_val!(frame.pop_float());
+                                let a = pop_val!(frame.pop_float());
+                                frame.push(JavaValue::Float(a.max(b)));
+                                true
+                            }
+                            ("min", "(FF)F") => {
+                                let b = pop_val!(frame.pop_float());
+                                let a = pop_val!(frame.pop_float());
+                                frame.push(JavaValue::Float(a.min(b)));
+                                true
+                            }
+                            ("abs", "(F)F") => {
+                                let a = pop_val!(frame.pop_float());
+                                frame.push(JavaValue::Float(a.abs()));
+                                true
+                            }
+                            ("max", "(DD)D") => {
+                                let b = pop_val!(frame.pop_double());
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.max(b)));
+                                true
+                            }
+                            ("min", "(DD)D") => {
+                                let b = pop_val!(frame.pop_double());
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.min(b)));
+                                true
+                            }
+                            ("abs", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.abs()));
+                                true
+                            }
+                            ("sin", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.sin()));
+                                true
+                            }
+                            ("cos", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.cos()));
+                                true
+                            }
+                            ("sqrt", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.sqrt()));
+                                true
+                            }
+                            ("floor", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.floor()));
+                                true
+                            }
+                            ("ceil", "(D)D") => {
+                                let a = pop_val!(frame.pop_double());
+                                frame.push(JavaValue::Double(a.ceil()));
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            if O::ENABLED {
+                                let cur_pc_u32 = pc as u32;
+                                observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                                frame.prev_pc = cur_pc_u32;
+                            }
+                            continue;
+                        }
+                    }
+                    ensure_clinit!(class_name);
+                    let Some(frame) = thread.call_stack.last_mut() else {
+                        thread.state = ThreadState::Terminated;
+                        return StepResult::ThreadFinished;
+                    };
+                    if O::ENABLED {
+                        let cur_pc_u32 = pc as u32;
+                        observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                        frame.prev_pc = cur_pc_u32;
+                    }
                     let param_count = parse_param_count(descriptor);
                     let mut small_args = [JavaValue::Int(0); 8];
                     let mut extra_args = Vec::new();
@@ -1898,6 +2469,16 @@ impl Interpreter {
 
                 // Objects & Arrays
                 Instruction::New(ref cls_name) => {
+                    ensure_clinit!(cls_name);
+                    let Some(frame) = thread.call_stack.last_mut() else {
+                        thread.state = ThreadState::Terminated;
+                        return StepResult::ThreadFinished;
+                    };
+                    if O::ENABLED {
+                        let cur_pc_u32 = pc as u32;
+                        observer.on_edge(frame.method_id, frame.prev_pc, cur_pc_u32);
+                        frame.prev_pc = cur_pc_u32;
+                    }
                     let layout = class_loader.get_instance_layout(cls_name);
                     let id = if layout.is_empty() {
                         heap.alloc_instance(cls_name)

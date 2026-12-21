@@ -34,7 +34,7 @@ use std::sync::Arc;
 impl NativeBridge {
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_cldc_core(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,
@@ -501,7 +501,7 @@ impl NativeBridge {
                     let name = receiver
                         .and_then(|id| heap.get_field(id, "name").as_object().ok().flatten())
                         .and_then(|id| heap.get_string_utf8(id))
-                        .unwrap_or_else(|| cls.clone());
+                        .unwrap_or_else(|| cls.to_string());
                     let binary_name = if name.starts_with('[') {
                         // Array descriptor: replace internal slashes with dots in class reference,
                         // e.g. "[Ljava/lang/String;" -> "[Ljava.lang.String;", "[B" -> "[B"
@@ -925,7 +925,7 @@ impl NativeBridge {
 
                         if let Some(run_m) = class_loader.find_method(&target_cls, "run", "()V") {
                             let mut run_frame = Frame::new(
-                                target_cls.clone(),
+                                target_cls.to_string(),
                                 "run".to_string(),
                                 "()V".to_string(),
                                 Arc::clone(&run_m.instructions),

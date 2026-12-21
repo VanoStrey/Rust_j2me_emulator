@@ -324,6 +324,67 @@ impl NativeBridge {
         if class_name.contains('.') {
             return None;
         }
+        if class_name == "java/lang/Object" && method_name == "<init>" {
+            return Some(Ok(None));
+        }
+        if class_name == "java/lang/Math" {
+            let res = match method_name {
+                "max" if args.len() == 2 => match (args[0], args[1]) {
+                    (JavaValue::Int(a), JavaValue::Int(b)) => Some(JavaValue::Int(a.max(b))),
+                    (JavaValue::Long(a), JavaValue::Long(b)) => Some(JavaValue::Long(a.max(b))),
+                    (JavaValue::Float(a), JavaValue::Float(b)) => Some(JavaValue::Float(a.max(b))),
+                    (JavaValue::Double(a), JavaValue::Double(b)) => Some(JavaValue::Double(a.max(b))),
+                    _ => None,
+                },
+                "min" if args.len() == 2 => match (args[0], args[1]) {
+                    (JavaValue::Int(a), JavaValue::Int(b)) => Some(JavaValue::Int(a.min(b))),
+                    (JavaValue::Long(a), JavaValue::Long(b)) => Some(JavaValue::Long(a.min(b))),
+                    (JavaValue::Float(a), JavaValue::Float(b)) => Some(JavaValue::Float(a.min(b))),
+                    (JavaValue::Double(a), JavaValue::Double(b)) => Some(JavaValue::Double(a.min(b))),
+                    _ => None,
+                },
+                "abs" if args.len() == 1 => match args[0] {
+                    JavaValue::Int(v) => Some(JavaValue::Int(v.wrapping_abs())),
+                    JavaValue::Long(v) => Some(JavaValue::Long(v.wrapping_abs())),
+                    JavaValue::Float(v) => Some(JavaValue::Float(v.abs())),
+                    JavaValue::Double(v) => Some(JavaValue::Double(v.abs())),
+                    _ => None,
+                },
+                "sin" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.sin())),
+                "cos" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.cos())),
+                "tan" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.tan())),
+                "sqrt" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.sqrt())),
+                "floor" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.floor())),
+                "ceil" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.ceil())),
+                "toRadians" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.to_radians())),
+                "toDegrees" if args.len() == 1 => args[0].as_double().ok().map(|a| JavaValue::Double(a.to_degrees())),
+                _ => None,
+            };
+            if let Some(val) = res {
+                return Some(Ok(Some(val)));
+            }
+            return None;
+        }
+        if class_name == "java/lang/String" {
+            if let Some(obj_id) = receiver {
+                if let Some(ObjectData::String(s)) = heap.get(obj_id) {
+                    match method_name {
+                        "length" if args.is_empty() => {
+                            return Some(Ok(Some(JavaValue::Int(s.encode_utf16().count() as i32))));
+                        }
+                        "hashCode" if args.is_empty() => {
+                            let mut h: i32 = 0;
+                            for u in s.encode_utf16() {
+                                h = h.wrapping_mul(31).wrapping_add(u as i32);
+                            }
+                            return Some(Ok(Some(JavaValue::Int(h))));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return None;
+        }
         if class_name == "java/lang/System" {
             match method_name {
                 "currentTimeMillis" => {
@@ -395,8 +456,8 @@ impl NativeBridge {
         if class_name == "java/lang/Object" && method_name == "<init>" {
             return Ok(None);
         }
-        let cls = j2me_core::vm::class_loader::normalize_class_name(class_name).into_owned();
-        let cls_s = cls.as_str();
+        let cls = j2me_core::vm::class_loader::normalize_class_name(class_name);
+        let cls_s = cls.as_ref();
         let is_app_class = class_loader.classes.contains_key(cls_s);
         macro_rules! try_mod {
             ($call:expr) => {

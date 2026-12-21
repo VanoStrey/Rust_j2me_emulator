@@ -34,7 +34,7 @@ use std::sync::Arc;
 impl NativeBridge {
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_io(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,

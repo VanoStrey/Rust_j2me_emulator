@@ -65,32 +65,34 @@ impl NativeCallHandler for EmulatorNativeHandler<'_> {
         };
         self.inline_calls += 1;
         self.context.native_calls_count += 1;
-        thread_local! {
-            static INLINE_KEY_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+        if self.context.track_native_telemetry {
+            thread_local! {
+                static INLINE_KEY_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+            }
+            let already_recorded = INLINE_KEY_BUF.with(|buf| {
+                let mut b = buf.borrow_mut();
+                b.clear();
+                b.push_str(class_name);
+                b.push('.');
+                b.push_str(method_name);
+                self.context.apis_invoked.contains(&**b)
+            });
+            if !already_recorded {
+                let method_key = format!("{}.{}", class_name, method_name);
+                self.context.apis_invoked.insert(method_key.clone());
+                self.context.platform_apis_invoked.insert(method_key);
+            }
+            let mut entry = if self.context.recent_native_calls.len() >= 8 {
+                self.context.recent_native_calls.pop_front().unwrap_or_default()
+            } else {
+                String::with_capacity(64)
+            };
+            entry.clear();
+            entry.push_str(class_name);
+            entry.push('.');
+            entry.push_str(method_name);
+            self.context.recent_native_calls.push_back(entry);
         }
-        let already_recorded = INLINE_KEY_BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            b.push_str(class_name);
-            b.push('.');
-            b.push_str(method_name);
-            self.context.apis_invoked.contains(&**b)
-        });
-        if !already_recorded {
-            let method_key = format!("{}.{}", class_name, method_name);
-            self.context.apis_invoked.insert(method_key.clone());
-            self.context.platform_apis_invoked.insert(method_key);
-        }
-        let mut entry = if self.context.recent_native_calls.len() >= 8 {
-            self.context.recent_native_calls.pop_front().unwrap_or_default()
-        } else {
-            String::with_capacity(64)
-        };
-        entry.clear();
-        entry.push_str(class_name);
-        entry.push('.');
-        entry.push_str(method_name);
-        self.context.recent_native_calls.push_back(entry);
         NativeDispatchResult::Continue(ret_opt)
     }
 }
@@ -366,6 +368,11 @@ impl J2meEmulator {
                 current_time_ms,
                 inline_calls: 0,
             };
+            let slice_quantum = if self.scheduler.active_thread_count() <= 1 {
+                25_000
+            } else {
+                5_000
+            };
             let step_result = if let Some(ref mut wb_inner) = wb_owned {
                 let mut obs = WhiteBoxObserver {
                     tick: tick_count,
@@ -375,7 +382,7 @@ impl J2meEmulator {
                     &mut self.scheduler.threads[ready_idx],
                     &mut self.class_loader,
                     &mut self.heap,
-                    5000,
+                    slice_quantum,
                     &mut obs,
                     &mut native_handler,
                 )
@@ -385,7 +392,7 @@ impl J2meEmulator {
                     &mut self.scheduler.threads[ready_idx],
                     &mut self.class_loader,
                     &mut self.heap,
-                    5000,
+                    slice_quantum,
                     &mut noop,
                     &mut native_handler,
                 )
@@ -505,21 +512,23 @@ impl J2meEmulator {
                     } else {
                         5
                     };
-                    thread_local! {
-                        static METHOD_KEY_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
-                    }
-                    let already_recorded = METHOD_KEY_BUF.with(|buf| {
-                        let mut b = buf.borrow_mut();
-                        b.clear();
-                        b.push_str(&class_name);
-                        b.push('.');
-                        b.push_str(&method_name);
-                        self.context.apis_invoked.contains(&**b)
-                    });
-                    if !already_recorded {
-                        let method_key = format!("{}.{}", class_name, method_name);
-                        self.context.apis_invoked.insert(method_key.clone());
-                        self.context.platform_apis_invoked.insert(method_key);
+                    if self.context.track_native_telemetry {
+                        thread_local! {
+                            static METHOD_KEY_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+                        }
+                        let already_recorded = METHOD_KEY_BUF.with(|buf| {
+                            let mut b = buf.borrow_mut();
+                            b.clear();
+                            b.push_str(&class_name);
+                            b.push('.');
+                            b.push_str(&method_name);
+                            self.context.apis_invoked.contains(&**b)
+                        });
+                        if !already_recorded {
+                            let method_key = format!("{}.{}", class_name, method_name);
+                            self.context.apis_invoked.insert(method_key.clone());
+                            self.context.platform_apis_invoked.insert(method_key);
+                        }
                     }
                     let res = NativeBridge::dispatch(
                         &class_name,
@@ -534,20 +543,22 @@ impl J2meEmulator {
                         ready_idx,
                     );
                     self.context.native_calls_count += 1;
-                    let mut rec = if self.context.recent_native_calls.len() >= 8 {
-                        self.context.recent_native_calls.pop_front().unwrap_or_default()
-                    } else {
-                        String::with_capacity(64)
-                    };
-                    rec.clear();
-                    rec.push_str(&class_name);
-                    rec.push('.');
-                    rec.push_str(&method_name);
-                    if res.is_err() {
-                        rec.push_str(&descriptor);
-                        rec.push_str(" -> Err");
+                    if self.context.track_native_telemetry || res.is_err() {
+                        let mut rec = if self.context.recent_native_calls.len() >= 8 {
+                            self.context.recent_native_calls.pop_front().unwrap_or_default()
+                        } else {
+                            String::with_capacity(64)
+                        };
+                        rec.clear();
+                        rec.push_str(&class_name);
+                        rec.push('.');
+                        rec.push_str(&method_name);
+                        if res.is_err() {
+                            rec.push_str(&descriptor);
+                            rec.push_str(" -> Err");
+                        }
+                        self.context.recent_native_calls.push_back(rec);
                     }
-                    self.context.recent_native_calls.push_back(rec);
 
                     if self.context.is_destroyed {
                         self.is_running = false;

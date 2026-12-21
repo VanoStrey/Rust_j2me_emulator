@@ -360,7 +360,7 @@ impl NativeBridge {
 
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_m3g(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,
@@ -1874,7 +1874,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"
@@ -2528,7 +2528,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"
@@ -2943,7 +2943,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/SkinnedMesh" | "javax/microedition/m3g/MorphingMesh"
                     ) {
                         if let Some(vb) = args.first() {
@@ -3646,7 +3646,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"
@@ -4000,7 +4000,7 @@ impl NativeBridge {
                         if let Some(ObjectData::Instance(inst)) = heap.get(r) {
                             (inst.class_name.clone(), Some(inst.fields.clone()))
                         } else {
-                            (cls.clone(), None)
+                            (cls.to_string(), None)
                         };
                     let dup_id = heap.alloc_instance(&dup_cls);
                     if let Some(fields) = orig_fields {

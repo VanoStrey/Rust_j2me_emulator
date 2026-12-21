@@ -34,7 +34,7 @@ use std::sync::Arc;
 impl NativeBridge {
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_vendor_media(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,
@@ -1872,7 +1872,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"
@@ -1928,7 +1928,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"

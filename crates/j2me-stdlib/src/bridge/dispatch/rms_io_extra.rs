@@ -34,7 +34,7 @@ use std::sync::Arc;
 impl NativeBridge {
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_rms_io_extra(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,
@@ -842,7 +842,7 @@ impl NativeBridge {
 
         // 26c. javax/bluetooth/* (JSR-82) Stubs
         if cls.starts_with("javax/bluetooth/") {
-            match cls.as_str() {
+            match cls {
                 "javax/bluetooth/LocalDevice" => match method_name {
                     "getLocalDevice" => {
                         let ld_id = heap.alloc_instance("javax/bluetooth/LocalDevice");
@@ -969,7 +969,7 @@ impl NativeBridge {
                 "javax/bluetooth/DataElement" => match method_name {
                     "<init>" => {
                     if !matches!(
-                        cls.as_str(),
+                        cls,
                         "javax/microedition/m3g/MorphingMesh"
                             | "javax/microedition/m3g/SkinnedMesh"
                             | "javax/microedition/m3g/AnimationController"
@@ -992,7 +992,7 @@ impl NativeBridge {
         // 26b2. javax/microedition/pim/* Stubs (JSR-75 FileConnection is implemented below with virtual FS)
 
         if cls.starts_with("javax/microedition/pim/") {
-            match cls.as_str() {
+            match cls {
                 "javax/microedition/pim/PIM" => match method_name {
                     "openPIMList" => {
                         let l_id = heap.alloc_instance("javax/microedition/pim/PIMList");
@@ -1040,7 +1040,7 @@ impl NativeBridge {
         }
 
         if cls.starts_with("javax/xml/parsers/") {
-            match cls.as_str() {
+            match cls {
                 "javax/xml/parsers/SAXParserFactory" => match method_name {
                     "newInstance" => {
                         let f_id = heap.alloc_instance("javax/xml/parsers/SAXParserFactory");
@@ -1093,7 +1093,7 @@ impl NativeBridge {
 
         // 26d. javax/wireless/messaging/* (WMA) Stubs
         if cls.starts_with("javax/wireless/messaging/") {
-            match cls.as_str() {
+            match cls {
                 "javax/wireless/messaging/MessageConnection" => match method_name {
                     "newMessage" => {
                         let msg_id = heap.alloc_instance("javax/wireless/messaging/TextMessage");

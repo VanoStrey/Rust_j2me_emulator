@@ -34,7 +34,7 @@ use std::sync::Arc;
 impl NativeBridge {
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_lcdui(
-        cls: &String,
+        cls: &str,
         class_name: &str,
         method_name: &str,
         descriptor: &str,
@@ -166,7 +166,7 @@ impl NativeBridge {
                                     let cls = inst.class_name.clone();
                                     if let Some(show_m) = class_loader.find_method(&cls, "showNotify", "()V") {
                                         let mut show_frame = Frame::new(
-                                            cls.clone(),
+                                            cls.to_string(),
                                             "showNotify".to_string(),
                                             "()V".to_string(),
                                             Arc::clone(&show_m.instructions),
@@ -441,7 +441,7 @@ impl NativeBridge {
                                 let g_id = heap.alloc_instance("javax/microedition/lcdui/Graphics");
                                 context.get_or_create_graphics(g_id, GraphicsTarget::Display);
                                 let mut paint_frame = Frame::new(
-                                    cls.clone(),
+                                    cls.to_string(),
                                     "paint".to_string(),
                                     "(Ljavax/microedition/lcdui/Graphics;)V".to_string(),
                                     Arc::clone(&paint_m.instructions),

@@ -126,6 +126,7 @@ pub struct VmContext {
     pub draw_pixels_count: u32,
     next_player_id: i32,
     pub sound_enabled: bool,
+    pub track_native_telemetry: bool,
     pub whitebox: Option<Box<crate::bridge::whitebox::WhiteBoxState>>,
 }
 
@@ -506,6 +507,7 @@ impl VmContext {
             draw_pixels_count: 0,
             next_player_id: 1,
             sound_enabled: true,
+            track_native_telemetry: !cfg!(target_arch = "wasm32"),
             whitebox: None,
         };
         ctx.render_standby();

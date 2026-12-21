@@ -95,6 +95,16 @@ pub struct ClassLoader {
     pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry, IdentityBuildHasher>>,
     pub field_owner_cache: FieldOwnerCache,
     pub field_slot_cache: std::cell::RefCell<HashMap<u64, FieldSlotCacheEntry, IdentityBuildHasher>>,
+    pub compact_code_cache: std::cell::RefCell<
+        HashMap<
+            u64,
+            (
+                std::sync::Weak<Vec<crate::vm::instruction::Instruction>>,
+                Arc<[crate::vm::compact_code::CompactOp]>,
+            ),
+            IdentityBuildHasher,
+        >,
+    >,
     pub instance_layouts: std::cell::RefCell<HashMap<String, Arc<InstanceLayout>>>,
     pub instance_of_cache:
         std::cell::RefCell<HashMap<u64, (String, String, bool), IdentityBuildHasher>>,
@@ -622,6 +632,26 @@ impl ClassLoader {
             ),
         );
         slot
+    }
+
+    #[inline]
+    pub fn get_or_compile_compact(
+        &self,
+        instrs: &Arc<Vec<crate::vm::instruction::Instruction>>,
+    ) -> Arc<[crate::vm::compact_code::CompactOp]> {
+        let ptr = Arc::as_ptr(instrs);
+        let key = ptr as usize as u64;
+        if let Some((weak, compact)) = self.compact_code_cache.borrow().get(&key) {
+            if std::ptr::eq(weak.as_ptr(), ptr) && weak.strong_count() > 0 {
+                return Arc::clone(compact);
+            }
+        }
+        let compiled: Arc<[crate::vm::compact_code::CompactOp]> =
+            crate::vm::compact_code::compile_compact(instrs.as_slice()).into();
+        self.compact_code_cache
+            .borrow_mut()
+            .insert(key, (Arc::downgrade(instrs), Arc::clone(&compiled)));
+        compiled
     }
 
     pub fn is_initialized(&self, class_name: &str) -> bool {
