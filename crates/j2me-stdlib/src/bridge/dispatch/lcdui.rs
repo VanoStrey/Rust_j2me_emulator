@@ -2070,19 +2070,26 @@ impl NativeBridge {
                     let h = args[2].as_int().unwrap_or(1);
                     let process_alpha = args[3].as_int().unwrap_or(0) != 0;
 
-                    let mut pixels = vec![0u32; (w * h) as usize];
+                    let n = (w.max(0) as usize).saturating_mul(h.max(0) as usize);
+                    let mut pixels = vec![0u32; n];
                     if let Some(aid) = rgb_arr_id {
                         if let Some(ObjectData::Array(ArrayData::Int(data))) = heap.get(aid) {
-                            for (i, &argb) in data.iter().take(pixels.len()).enumerate() {
-                                let a = if process_alpha {
-                                    ((argb >> 24) & 0xFF) as u8
-                                } else {
-                                    255
-                                };
-                                let r = ((argb >> 16) & 0xFF) as u8;
-                                let g = ((argb >> 8) & 0xFF) as u8;
-                                let b = (argb & 0xFF) as u8;
-                                pixels[i] = make_rgba(r, g, b, a);
+                            let len = n.min(data.len());
+                            if process_alpha {
+                                for (dst, &argb) in pixels[..len].iter_mut().zip(&data[..len]) {
+                                    let p = argb as u32;
+                                    *dst = (p & 0xFF00_FF00)
+                                        | ((p & 0x00FF_0000) >> 16)
+                                        | ((p & 0x0000_00FF) << 16);
+                                }
+                            } else {
+                                for (dst, &argb) in pixels[..len].iter_mut().zip(&data[..len]) {
+                                    let p = argb as u32;
+                                    *dst = 0xFF00_0000
+                                        | (p & 0x0000_FF00)
+                                        | ((p & 0x00FF_0000) >> 16)
+                                        | ((p & 0x0000_00FF) << 16);
+                                }
                             }
                         }
                     }

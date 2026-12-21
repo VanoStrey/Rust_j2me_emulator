@@ -385,6 +385,48 @@ impl NativeBridge {
             }
             return None;
         }
+        if class_name == "java/lang/Integer" {
+            match method_name {
+                "<init>" if descriptor == "(I)V" => {
+                    if let Some(r_id) = receiver {
+                        let v = args.first().copied().unwrap_or(JavaValue::Int(0));
+                        heap.set_field(r_id, "value", v);
+                    }
+                    return Some(Ok(None));
+                }
+                "intValue" if args.is_empty() => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Int(v))));
+                }
+                "byteValue" if args.is_empty() => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Int((v as i8) as i32))));
+                }
+                "shortValue" if args.is_empty() => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Int((v as i16) as i32))));
+                }
+                "longValue" if args.is_empty() => {
+                    let v = receiver
+                        .map(|id| heap.get_field(id, "value").as_int().unwrap_or(0))
+                        .unwrap_or(0);
+                    return Some(Ok(Some(JavaValue::Long(v as i64))));
+                }
+                "valueOf" if descriptor == "(I)Ljava/lang/Integer;" && args.len() == 1 => {
+                    let v = args[0].as_int().unwrap_or(0);
+                    let obj = heap.alloc_instance("java/lang/Integer");
+                    heap.set_field(obj, "value", JavaValue::Int(v));
+                    return Some(Ok(Some(JavaValue::Object(Some(obj)))));
+                }
+                _ => return None,
+            }
+        }
         if class_name == "java/lang/System" {
             match method_name {
                 "currentTimeMillis" => {
