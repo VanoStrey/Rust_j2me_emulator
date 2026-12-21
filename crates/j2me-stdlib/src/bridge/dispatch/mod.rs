@@ -1,3 +1,7 @@
+mod inline_lcdui;
+mod inline_media;
+mod inline_io;
+mod inline_lang;
 mod cldc_core;
 mod io;
 mod cldc_lang;

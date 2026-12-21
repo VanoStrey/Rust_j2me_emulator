@@ -137,9 +137,27 @@ impl NativeBridge {
                     let prev_dispable = context.current_displayable;
                     let was_paused = context.is_app_paused;
                     context.is_app_paused = false;
+                    let is_active_game_canvas = dispable
+                        .and_then(|id| heap.get(id))
+                        .and_then(|o| o.as_instance())
+                        .map(|inst| {
+                            class_loader.is_instance_of(
+                                &inst.class_name,
+                                "javax/microedition/lcdui/game/GameCanvas",
+                            ) && class_loader
+                                .find_method(
+                                    &inst.class_name,
+                                    "paint",
+                                    "(Ljavax/microedition/lcdui/Graphics;)V",
+                                )
+                                .is_none()
+                        })
+                        .unwrap_or(false);
                     context.current_displayable = dispable;
                     context.screen_dirty = true;
-                    context.repaint_requested = true;
+                    if !is_active_game_canvas {
+                        context.repaint_requested = true;
+                    }
 
                     if prev_dispable != dispable || was_paused {
                         if prev_dispable != dispable {
@@ -223,7 +241,9 @@ impl NativeBridge {
                         }
                     }
                     if let Some(disp_id) = dispable {
-                        context.request_repaint(disp_id);
+                        if !is_active_game_canvas {
+                            context.request_repaint(disp_id);
+                        }
                     }
                     return Some(Ok(None));
                 }

@@ -21,12 +21,23 @@
 use super::class_loader::ClassLoader;
 use super::compact_code::{CompactMethod, CompactOp};
 use super::frame::Frame;
+use super::symbol::FieldSlot;
 use crate::heap::object::{ArrayData, ObjectData};
 use crate::heap::value::JavaValue;
 use crate::heap::Heap;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Fast lock-free guard so CLI/test/native runs skip TLS borrow on every method entry.
+static JIT_CALLER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Maximum number of distinct `i32` instance fields accessed via `this` in a single JIT method.
+pub const MAX_JIT_FIELDS: usize = 8;
+
+/// Sentinel handle stored in `local[0]` for `this` inside instance JIT methods.
+const THIS_REF_ID: i32 = -1;
 
 /// Alias for `CompactMethod` used by the JIT compiler API.
 pub type CompactCode = CompactMethod;
@@ -84,41 +95,66 @@ impl JitParamKind {
     }
 }
 
-/// Parsed JVM method signature eligible for Phase 2 WASM JIT compilation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed JVM method signature eligible for Phase 2+ WASM JIT compilation.
+///
+/// Stored inline as `Copy` (zero heap allocations on hot JIT calls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitSignature {
-    pub params: Vec<JitParamKind>,
+    pub params: [JitParamKind; MAX_WASM_ARGS],
+    pub param_len: u8,
     pub returns_int: bool,
+    pub is_static: bool,
+    pub field_slots: [u16; MAX_JIT_FIELDS],
+    pub field_count: u8,
+    pub writes_fields: bool,
 }
 
 impl JitSignature {
-    /// Convenience constructor for pure-integer signatures `(I..I)I` or `(I..I)V`.
+    /// Convenience constructor for static pure-integer signatures `(I..I)I` or `(I..I)V`.
     pub fn pure_int(arg_count: usize, returns_int: bool) -> Self {
         Self {
-            params: vec![JitParamKind::Int; arg_count],
+            params: [JitParamKind::Int; MAX_WASM_ARGS],
+            param_len: arg_count.min(MAX_WASM_ARGS) as u8,
             returns_int,
+            is_static: true,
+            field_slots: [0; MAX_JIT_FIELDS],
+            field_count: 0,
+            writes_fields: false,
         }
     }
 
     #[inline]
+    pub fn param_slice(&self) -> &[JitParamKind] {
+        &self.params[..self.param_len as usize]
+    }
+
+    #[inline]
     pub fn wasm_arg_count(&self) -> usize {
-        self.params.iter().map(|p| p.wasm_slots()).sum()
+        let this_slot = if self.is_static { 0 } else { 1 };
+        this_slot + self.param_slice().iter().map(|p| p.wasm_slots()).sum::<usize>()
     }
 }
 
-/// Parses a JVM method descriptor for Phase 2 JIT eligibility.
+/// Parses a static JVM method descriptor for Phase 2 JIT eligibility.
+pub fn parse_jit_signature(descriptor: &str) -> Option<JitSignature> {
+    parse_jit_signature_with_static(descriptor, true)
+}
+
+/// Parses a JVM method descriptor for Phase 2+ JIT eligibility (static or instance).
 ///
 /// Accepts integer-compatible parameters (`I`, `Z`, `B`, `C`, `S`) and 1D primitive
-/// arrays (`[I`, `[B`, `[S`) whose total flattened WASM argument count does not
-/// exceed `MAX_WASM_ARGS` (6), returning `I`/`Z`/`B`/`C`/`S` or `V`.
-pub fn parse_jit_signature(descriptor: &str) -> Option<JitSignature> {
+/// arrays (`[I`, `[B`, `[S`) whose total flattened WASM argument count (including
+/// 1 slot for `this` field-scratch pointer on instance methods) does not exceed
+/// `MAX_WASM_ARGS` (6), returning `I`/`Z`/`B`/`C`/`S` or `V`.
+pub fn parse_jit_signature_with_static(descriptor: &str, is_static: bool) -> Option<JitSignature> {
     let bytes = descriptor.as_bytes();
     if bytes.first() != Some(&b'(') {
         return None;
     }
     let mut i = 1;
-    let mut params = Vec::new();
-    let mut wasm_slots = 0usize;
+    let mut params = [JitParamKind::Int; MAX_WASM_ARGS];
+    let mut param_len = 0usize;
+    let mut wasm_slots = if is_static { 0usize } else { 1usize };
     while i < bytes.len() && bytes[i] != b')' {
         let kind = match bytes[i] {
             b'I' | b'Z' | b'B' | b'C' | b'S' => {
@@ -142,10 +178,11 @@ pub fn parse_jit_signature(descriptor: &str) -> Option<JitSignature> {
             _ => return None,
         };
         wasm_slots += kind.wasm_slots();
-        if wasm_slots > MAX_WASM_ARGS {
+        if wasm_slots > MAX_WASM_ARGS || param_len >= MAX_WASM_ARGS {
             return None;
         }
-        params.push(kind);
+        params[param_len] = kind;
+        param_len += 1;
     }
     if i >= bytes.len() || bytes[i] != b')' {
         return None;
@@ -161,7 +198,12 @@ pub fn parse_jit_signature(descriptor: &str) -> Option<JitSignature> {
     };
     Some(JitSignature {
         params,
+        param_len: param_len as u8,
         returns_int,
+        is_static,
+        field_slots: [0; MAX_JIT_FIELDS],
+        field_count: 0,
+        writes_fields: false,
     })
 }
 
@@ -202,7 +244,13 @@ fn branch_target(op: CompactOp) -> Option<usize> {
 }
 
 #[inline]
-fn is_supported_op(op: CompactOp, ops_len: usize, returns_int: bool) -> bool {
+fn is_supported_op(
+    op: CompactOp,
+    ops_len: usize,
+    returns_int: bool,
+    allow_fields: bool,
+    fidx_map: &[Option<u8>],
+) -> bool {
     match op {
         CompactOp::Nop
         | CompactOp::IConst(_)
@@ -240,6 +288,10 @@ fn is_supported_op(op: CompactOp, ops_len: usize, returns_int: bool) -> bool {
         | CompactOp::BAStore
         | CompactOp::SALoad
         | CompactOp::SAStore => true,
+
+        CompactOp::GetField(fidx) | CompactOp::PutField(fidx) => {
+            allow_fields && fidx_map.get(fidx as usize).copied().flatten().is_some()
+        }
 
         CompactOp::ILoad(idx)
         | CompactOp::IStore(idx)
@@ -301,6 +353,7 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::I2S
         | CompactOp::MathAbsI
         | CompactOp::ArrayLength
+        | CompactOp::GetField(_)
         | CompactOp::ILoadAdd(_)
         | CompactOp::ILoadSub(_)
         | CompactOp::IAddConst(_)
@@ -326,7 +379,8 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::BALoadU8
         | CompactOp::SALoad => (2, 1),
         CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => (3, 0),
-        CompactOp::IfICmpEq(_)
+        CompactOp::PutField(_)
+        | CompactOp::IfICmpEq(_)
         | CompactOp::IfICmpNe(_)
         | CompactOp::IfICmpLt(_)
         | CompactOp::IfICmpGe(_)
@@ -344,20 +398,103 @@ struct AnalyzedMethod {
     pc_to_block: HashMap<usize, u32>,
 }
 
+/// Resolves `GetField`/`PutField` ops in an instance method to a compact scratch mapping
+/// (`fidx -> 0..MAX_JIT_FIELDS`) and populates `sig.field_slots` / `sig.field_count` / `sig.writes_fields`.
+/// Returns `None` if any referenced field is non-integer, unresolved, or exceeds `MAX_JIT_FIELDS`.
+fn collect_instance_fields(
+    code: &CompactCode,
+    sig: &mut JitSignature,
+    class_loader: Option<&ClassLoader>,
+) -> Option<Vec<Option<u8>>> {
+    let mut fidx_map = vec![None; code.field_refs.len()];
+    let mut field_slots = [0u16; MAX_JIT_FIELDS];
+    let mut field_count = 0usize;
+    let mut writes_fields = false;
+    let mut has_array_store = false;
+
+    for &op in code.ops.as_ref() {
+        match op {
+            CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => {
+                has_array_store = true;
+            }
+            CompactOp::GetField(fidx) | CompactOp::PutField(fidx) => {
+                if sig.is_static {
+                    return None;
+                }
+                if matches!(op, CompactOp::PutField(_)) {
+                    writes_fields = true;
+                }
+                let fi = fidx as usize;
+                let fref = code.field_refs.get(fi)?;
+                if !matches!(fref.descriptor.as_str(), "I" | "Z" | "B" | "C" | "S") {
+                    return None;
+                }
+                if fidx_map[fi].is_none() {
+                    let slot = match fref.cached_slot() {
+                        Some(Some(s)) => s,
+                        Some(None) => return None,
+                        None => {
+                            let cl = class_loader?;
+                            let s = cl.resolve_field_slot(
+                                &fref.class_name,
+                                &fref.field_name,
+                                &fref.descriptor,
+                            );
+                            fref.store_slot(s);
+                            s?
+                        }
+                    };
+                    // Deduplicate if two field_refs point to the same FieldSlot.
+                    if let Some(pos) = field_slots[..field_count]
+                        .iter()
+                        .position(|&existing| existing == slot.0)
+                    {
+                        fidx_map[fi] = Some(pos as u8);
+                    } else {
+                        if field_count >= MAX_JIT_FIELDS {
+                            return None;
+                        }
+                        field_slots[field_count] = slot.0;
+                        fidx_map[fi] = Some(field_count as u8);
+                        field_count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Guarantee atomic deoptimization: never mix buffered field writes with in-place array stores.
+    if writes_fields && has_array_store {
+        return None;
+    }
+
+    sig.field_slots = field_slots;
+    sig.field_count = field_count as u8;
+    sig.writes_fields = writes_fields;
+    Some(fidx_map)
+}
+
 /// Performs static CFG & stack-depth analysis. Returns `None` if the method is
 /// not eligible or has any stack underflow / inconsistent merge depth.
-fn analyze_method(code: &CompactCode, sig: &JitSignature) -> Option<AnalyzedMethod> {
+fn analyze_method(
+    code: &CompactCode,
+    sig: &JitSignature,
+    fidx_map: &[Option<u8>],
+) -> Option<AnalyzedMethod> {
     if sig.wasm_arg_count() > MAX_WASM_ARGS || code.ops.is_empty() || code.ops.len() > MAX_JIT_OPS {
         return None;
     }
     let ops = code.ops.as_ref();
     let len = ops.len();
     let returns_int = sig.returns_int;
+    let allow_fields = !sig.is_static;
 
     let mut has_return = false;
-    let mut max_locals = sig.params.len().max(1);
+    let param_local_base = if sig.is_static { 0 } else { 1 };
+    let mut max_locals = (param_local_base + sig.param_len as usize).max(1);
     for &op in ops {
-        if !is_supported_op(op, len, returns_int) {
+        if !is_supported_op(op, len, returns_int, allow_fields, fidx_map) {
             return None;
         }
         match op {
@@ -491,7 +628,11 @@ fn analyze_method(code: &CompactCode, sig: &JitSignature) -> Option<AnalyzedMeth
 
 /// Checks whether a `CompactCode` method is eligible for Phase 2 WASM JIT compilation.
 pub fn is_jit_eligible(code: &CompactCode, sig: &JitSignature) -> bool {
-    analyze_method(code, sig).is_some()
+    let mut sig_copy = *sig;
+    let Some(fidx_map) = collect_instance_fields(code, &mut sig_copy, None) else {
+        return false;
+    };
+    analyze_method(code, &sig_copy, &fidx_map).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +730,7 @@ fn emit_br(body: &mut Vec<u8>, depth: u32) {
 ///
 /// On match: sets `out_ptr_local` (if `Some`) and `out_len_local`.
 /// On mismatch or null (`arr_id == 0`): returns `JIT_DEOPT_SENTINEL` immediately.
+#[allow(clippy::too_many_arguments)]
 fn emit_resolve_array(
     expr: &mut Vec<u8>,
     id_local: u32,
@@ -639,7 +781,19 @@ fn emit_resolve_array(
 /// Emits a 100% valid WebAssembly MVP binary module importing `("env", "memory")` and
 /// exporting `"run"` with signature `(param i32 i32 i32 i32 i32 i32) (result i64)`.
 pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8>> {
-    let analyzed = analyze_method(code, sig)?;
+    let mut sig_copy = *sig;
+    emit_wasm_module_with_loader(code, &mut sig_copy, None)
+}
+
+/// Emits a WebAssembly MVP binary module while resolving any instance `GetField`/`PutField`
+/// integer slots against `class_loader` and populating `sig.field_slots`.
+pub fn emit_wasm_module_with_loader(
+    code: &CompactCode,
+    sig: &mut JitSignature,
+    class_loader: Option<&ClassLoader>,
+) -> Option<Vec<u8>> {
+    let fidx_map = collect_instance_fields(code, sig, class_loader)?;
+    let analyzed = analyze_method(code, sig, &fidx_map)?;
     let ops = code.ops.as_ref();
     let len = ops.len();
 
@@ -652,7 +806,8 @@ pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8
     let tmp2_local = pc_local + 2;
     let arr_ptr_base = pc_local + 3; // 3 slots for up to 3 array args
     let arr_len_base = arr_ptr_base + 3; // 3 slots for up to 3 array args
-    let total_locals = arr_len_base + 3;
+    let fields_ptr_local = arr_len_base + 3; // scratch [i32; 8] ptr for `this` fields
+    let total_locals = fields_ptr_local + 1;
     let extra_locals = total_locals - wasm_param_count;
 
     let num_blocks = analyzed.blocks.len();
@@ -660,12 +815,23 @@ pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8
     // Build function body instructions.
     let mut expr = Vec::with_capacity(ops.len() * 10 + num_blocks * 12);
 
-    // Prologue: unpack 6 WASM i32 params into JVM locals and array (ptr, len) registers.
+    // Prologue: unpack 6 WASM i32 params into JVM locals, `this` fields ptr, and array (ptr, len) registers.
     let mut arr_kinds: [Option<JitParamKind>; 3] = [None; 3];
     let mut wasm_p = 0u32;
+    let mut jvm_param_base = 0usize;
+    if !sig.is_static {
+        // param[0] = pointer to #[repr(C)] [i32; MAX_JIT_FIELDS] scratch buffer in env.memory.
+        emit_local_get(&mut expr, 0);
+        emit_local_set(&mut expr, fields_ptr_local);
+        // JVM local[0] = sentinel THIS_REF_ID (-1) representing `this`.
+        emit_i32_const(&mut expr, THIS_REF_ID);
+        emit_local_set(&mut expr, jvm_local_base);
+        wasm_p = 1;
+        jvm_param_base = 1;
+    }
     let mut next_arr_idx = 0usize;
-    for (jvm_idx, &kind) in sig.params.iter().enumerate() {
-        let dst_local = jvm_local_base + jvm_idx as u32;
+    for (p_idx, &kind) in sig.param_slice().iter().enumerate() {
+        let dst_local = jvm_local_base + (jvm_param_base + p_idx) as u32;
         if kind.is_array() {
             let arr_idx = next_arr_idx;
             next_arr_idx += 1;
@@ -1056,6 +1222,39 @@ pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8
                     expr.push(align);
                     expr.push(0x00); // offset 0
                 }
+                CompactOp::GetField(fidx) => {
+                    let scratch_idx = fidx_map.get(fidx as usize).copied().flatten()? as u32;
+                    // Guard: objref must be `this` (THIS_REF_ID); null or other object -> safe deopt.
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    emit_i32_const(&mut expr, THIS_REF_ID);
+                    expr.push(0x47); // i32.ne
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end
+                    // Load i32 from fields_ptr_local + scratch_idx * 4
+                    emit_local_get(&mut expr, fields_ptr_local);
+                    expr.push(0x28); // i32.load
+                    write_uleb128(&mut expr, 2); // align = 4
+                    write_uleb128(&mut expr, scratch_idx * 4);
+                    emit_local_set(&mut expr, s_slot(d - 1));
+                }
+                CompactOp::PutField(fidx) => {
+                    let scratch_idx = fidx_map.get(fidx as usize).copied().flatten()? as u32;
+                    // Stack: [..., objref (d-2), val (d-1)]
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_i32_const(&mut expr, THIS_REF_ID);
+                    expr.push(0x47); // i32.ne
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end
+                    emit_local_get(&mut expr, fields_ptr_local);
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0x36); // i32.store
+                    write_uleb128(&mut expr, 2); // align = 4
+                    write_uleb128(&mut expr, scratch_idx * 4);
+                }
                 CompactOp::IReturn => {
                     emit_local_get(&mut expr, s_slot(d - 1));
                     expr.push(0xAD); // i64.extend_i32_u (upper 32 bits = 0 => OK)
@@ -1232,7 +1431,7 @@ pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8
 // Lightweight Tiered JIT Profiler & Runtime Registry
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum JitEntryState {
     Profiling {
         hits: u32,
@@ -1262,6 +1461,7 @@ thread_local! {
 
 /// Registers the host/browser JIT execution callback (called once from `j2me-wasm`).
 pub fn set_jit_caller(caller: Option<JitCallFn>) {
+    JIT_CALLER_REGISTERED.store(caller.is_some(), Ordering::Relaxed);
     JIT_RUNTIME.with(|rt| {
         rt.borrow_mut().caller = caller;
     });
@@ -1295,25 +1495,56 @@ pub fn register_jit_slot(method_id: i32, slot: i32) {
             r.entries.insert(key, JitEntryState::Ineligible);
             return;
         }
-        if let Some(JitEntryState::Pending { sig }) = r.entries.get(&key).cloned() {
+        if let Some(JitEntryState::Pending { sig }) = r.entries.get(&key).copied() {
             r.entries.insert(key, JitEntryState::Compiled { slot, sig });
         }
     });
 }
 
 /// Packs JVM `frame.locals` into 6 WASM `i32` arguments according to `sig`.
-/// Returns `None` if any argument is null or has an incompatible runtime type
+/// For instance methods, also validates `this` and populates `field_scratch` from `Heap`.
+/// Returns `None` if any argument/field is null or has an incompatible runtime type
 /// (safe fallback to interpreter).
 #[inline]
-fn pack_jit_args(frame: &Frame, sig: &JitSignature, heap: &Heap) -> Option<[i32; MAX_WASM_ARGS]> {
-    if frame.locals.len() < sig.params.len() {
+fn pack_jit_args(
+    frame: &Frame,
+    sig: &JitSignature,
+    heap: &Heap,
+    field_scratch: &mut [i32; MAX_JIT_FIELDS],
+) -> Option<([i32; MAX_WASM_ARGS], Option<crate::heap::object::ObjectId>)> {
+    let param_local_base = if sig.is_static { 0 } else { 1 };
+    let needed_locals = param_local_base + sig.param_len as usize;
+    if frame.locals.len() < needed_locals {
         return None;
     }
     let mut args = [0i32; MAX_WASM_ARGS];
     let mut wp = 0usize;
-    for (i, &kind) in sig.params.iter().enumerate() {
+    let mut this_id_out = None;
+
+    if !sig.is_static {
+        let this_id = match frame.locals[0] {
+            JavaValue::Object(Some(id)) => id,
+            _ => return None,
+        };
+        this_id_out = Some(this_id);
+        let fc = sig.field_count as usize;
+        if fc > 0 {
+            for (k, dst) in field_scratch.iter_mut().enumerate().take(fc) {
+                let val = heap.get_field_slot(this_id, FieldSlot(sig.field_slots[k]))?;
+                match val {
+                    JavaValue::Int(v) => *dst = v,
+                    _ => return None,
+                }
+            }
+            args[0] = field_scratch.as_mut_ptr() as usize as i32;
+        }
+        wp = 1;
+    }
+
+    for (i, &kind) in sig.param_slice().iter().enumerate() {
+        let local_val = frame.locals[param_local_base + i];
         match kind {
-            JitParamKind::Int => match frame.locals[i] {
+            JitParamKind::Int => match local_val {
                 JavaValue::Int(v) => {
                     args[wp] = v;
                     wp += 1;
@@ -1321,7 +1552,7 @@ fn pack_jit_args(frame: &Frame, sig: &JitSignature, heap: &Heap) -> Option<[i32;
                 _ => return None,
             },
             JitParamKind::IntArray | JitParamKind::ByteArray | JitParamKind::ShortArray => {
-                let obj_id = match frame.locals[i] {
+                let obj_id = match local_val {
                     JavaValue::Object(Some(id)) => id,
                     _ => return None,
                 };
@@ -1346,7 +1577,7 @@ fn pack_jit_args(frame: &Frame, sig: &JitSignature, heap: &Heap) -> Option<[i32;
             }
         }
     }
-    Some(args)
+    Some((args, this_id_out))
 }
 
 /// Hot-method entry hook called by the interpreter at `pc == 0`.
@@ -1360,27 +1591,45 @@ pub fn try_execute_jit(
     class_loader: &ClassLoader,
     heap: &mut Heap,
 ) -> Option<Option<i32>> {
+    // Lock-free fast bail-out when no host JIT caller is registered (CLI / native tests).
+    if !JIT_CALLER_REGISTERED.load(Ordering::Relaxed) {
+        return None;
+    }
     let code_key = Arc::as_ptr(&frame.instructions) as usize;
 
     JIT_RUNTIME.with(|rt| {
         let mut r = rt.borrow_mut();
-        // Fast bail-out if no host JIT caller is registered.
         let caller = r.caller?;
 
-        match r.entries.get(&code_key).cloned() {
+        match r.entries.get(&code_key).copied() {
             Some(JitEntryState::Compiled { slot, sig }) => {
-                let args = pack_jit_args(frame, &sig, heap)?;
-                let returns_int = sig.returns_int;
+                let mut field_scratch = [0i32; MAX_JIT_FIELDS];
+                let (args, this_id_opt) = pack_jit_args(frame, &sig, heap, &mut field_scratch)?;
                 // Drop borrow before invoking external host function (re-entrancy safety).
                 drop(r);
                 let packed = caller(slot, args[0], args[1], args[2], args[3], args[4], args[5]);
                 let status = (packed >> 32) as i32;
                 if status != 0 {
-                    // Safe deoptimization: let the interpreter execute and throw if needed.
+                    // Safe atomic deoptimization: skip field writeback and let interpreter run.
                     return None;
                 }
+                if sig.writes_fields {
+                    if let Some(this_id) = this_id_opt {
+                        for (k, &val) in field_scratch
+                            .iter()
+                            .enumerate()
+                            .take(sig.field_count as usize)
+                        {
+                            heap.set_field_slot(
+                                this_id,
+                                FieldSlot(sig.field_slots[k]),
+                                JavaValue::Int(val),
+                            );
+                        }
+                    }
+                }
                 let result = packed as i32;
-                Some(if returns_int { Some(result) } else { None })
+                Some(if sig.returns_int { Some(result) } else { None })
             }
             Some(JitEntryState::Ineligible) | Some(JitEntryState::Pending { .. }) => None,
             Some(JitEntryState::Profiling { hits }) => {
@@ -1390,17 +1639,30 @@ pub fn try_execute_jit(
                         .insert(code_key, JitEntryState::Profiling { hits: next_hits });
                     return None;
                 }
-                // Reached hot threshold: evaluate & compile once.
-                let Some(sig) = parse_jit_signature(&frame.descriptor) else {
+                // Reached hot threshold: verify static vs instance and compile once.
+                let Some(method) = class_loader.find_method(
+                    &frame.class_name,
+                    &frame.method_name,
+                    &frame.descriptor,
+                ) else {
                     r.entries.insert(code_key, JitEntryState::Ineligible);
                     return None;
                 };
-                if frame.locals.len() < sig.params.len() {
+                let is_static = method.is_static();
+                let Some(mut sig) = parse_jit_signature_with_static(&frame.descriptor, is_static)
+                else {
+                    r.entries.insert(code_key, JitEntryState::Ineligible);
+                    return None;
+                };
+                let needed_locals = (if is_static { 0 } else { 1 }) + sig.param_len as usize;
+                if frame.locals.len() < needed_locals {
                     r.entries.insert(code_key, JitEntryState::Ineligible);
                     return None;
                 }
                 let compact = class_loader.get_or_compile_compact(&frame.instructions);
-                if let Some(wasm_bytes) = emit_wasm_module(&compact, &sig) {
+                if let Some(wasm_bytes) =
+                    emit_wasm_module_with_loader(&compact, &mut sig, Some(class_loader))
+                {
                     r.next_method_id = r.next_method_id.saturating_add(1);
                     let method_id = r.next_method_id;
                     r.entries.insert(code_key, JitEntryState::Pending { sig });
@@ -1465,24 +1727,22 @@ mod tests {
         assert_eq!(parse_jit_signature("(II)I"), Some(JitSignature::pure_int(2, true)));
         assert_eq!(parse_jit_signature("(IIIIII)V"), Some(JitSignature::pure_int(6, false)));
         assert_eq!(parse_jit_signature("(IIIIIII)I"), None);
+        let s1 = parse_jit_signature("([II)I").expect("([II)I");
+        assert_eq!(s1.param_slice(), &[JitParamKind::IntArray, JitParamKind::Int]);
+        assert!(s1.returns_int && s1.is_static);
+
+        let s2 = parse_jit_signature("([B[S[I)V").expect("([B[S[I)V");
         assert_eq!(
-            parse_jit_signature("([II)I"),
-            Some(JitSignature {
-                params: vec![JitParamKind::IntArray, JitParamKind::Int],
-                returns_int: true,
-            })
+            s2.param_slice(),
+            &[JitParamKind::ByteArray, JitParamKind::ShortArray, JitParamKind::IntArray]
         );
-        assert_eq!(
-            parse_jit_signature("([B[S[I)V"),
-            Some(JitSignature {
-                params: vec![
-                    JitParamKind::ByteArray,
-                    JitParamKind::ShortArray,
-                    JitParamKind::IntArray,
-                ],
-                returns_int: false,
-            })
-        );
+        assert!(!s2.returns_int);
+
+        // Instance method uses 1 WASM slot for `this` field-scratch pointer -> max 5 int args
+        let inst_ok = parse_jit_signature_with_static("(IIIII)I", false).expect("5 ints + this");
+        assert!(!inst_ok.is_static && inst_ok.wasm_arg_count() == 6);
+        assert_eq!(parse_jit_signature_with_static("(IIIIII)I", false), None);
+
         // 3 arrays (6 slots) + 1 int = 7 slots -> rejected
         assert_eq!(parse_jit_signature("([I[I[II)V"), None);
         assert_eq!(parse_jit_signature("(Ljava/lang/String;)I"), None);
@@ -1693,6 +1953,92 @@ mod tests {
             assert!(
                 status.success(),
                 "Node int[] array loop & bounds deopt test failed with {:?}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_instance_getfield_putfield_and_atomic_deopt() {
+        // Instance method:
+        // int step(int dt) {
+        //   this.x = this.x + this.vx * dt;
+        //   return this.x / dt; // deopts cleanly if dt == 0
+        // }
+        let instrs = vec![
+            Instruction::ALoad(0), // 0: this (for PutField)
+            Instruction::ALoad(0), // 1: this
+            Instruction::GetField {
+                class_name: "Player".to_string(),
+                field_name: "x".to_string(),
+                descriptor: "I".to_string(),
+            }, // 2
+            Instruction::ALoad(0), // 3: this
+            Instruction::GetField {
+                class_name: "Player".to_string(),
+                field_name: "vx".to_string(),
+                descriptor: "I".to_string(),
+            }, // 4
+            Instruction::ILoad(1), // 5: dt
+            Instruction::IMul,     // 6
+            Instruction::IAdd,     // 7
+            Instruction::PutField {
+                class_name: "Player".to_string(),
+                field_name: "x".to_string(),
+                descriptor: "I".to_string(),
+            }, // 8
+            Instruction::ALoad(0), // 9: this
+            Instruction::GetField {
+                class_name: "Player".to_string(),
+                field_name: "x".to_string(),
+                descriptor: "I".to_string(),
+            }, // 10
+            Instruction::ILoad(1), // 11: dt
+            Instruction::IDiv,     // 12
+            Instruction::IReturn,  // 13
+        ];
+        let compact = compile_compact(&instrs);
+        // Pre-populate cached FieldSlots on compact.field_refs (x -> slot 3, vx -> slot 7)
+        for fref in compact.field_refs.iter() {
+            let slot = if fref.field_name == "x" { FieldSlot(3) } else { FieldSlot(7) };
+            fref.store_slot(Some(slot));
+        }
+
+        let mut sig =
+            parse_jit_signature_with_static("(I)I", false).expect("instance (I)I should parse");
+        let wasm = emit_wasm_module_with_loader(&compact, &mut sig, None)
+            .expect("instance GetField/PutField method should compile");
+        assert_eq!(sig.field_count, 2);
+        assert_eq!(sig.field_slots[0], 3);
+        assert_eq!(sig.field_slots[1], 7);
+        assert!(sig.writes_fields);
+
+        let csv: String = wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+        let script = format!(
+            "const b = new Uint8Array([{}]); \
+             if (!WebAssembly.validate(b)) process.exit(2); \
+             const mem = new WebAssembly.Memory({{ initial: 1 }}); \
+             const view = new Int32Array(mem.buffer); \
+             // Scratch fields at byte offset 32 (index 8): x=100, vx=25 \
+             view[8] = 100; view[9] = 25; \
+             const run = new WebAssembly.Instance(new WebAssembly.Module(b), {{ env: {{ memory: mem }} }}).exports.run; \
+             const unpack = (p) => [Number(p >> 32n), Number(BigInt.asIntN(32, p))]; \
+             // dt = 4 => x = 100 + 25*4 = 200, return 200/4 = 50 \
+             let [s, v] = unpack(run(32, 4, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 50 || view[8] !== 200) {{ console.error('bad field step', s, v, view[8]); process.exit(3); }} \
+             // dt = 0 => IDiv by 0 -> safe deopt (status=1) \
+             [s, v] = unpack(run(32, 0, 0, 0, 0, 0)); \
+             if (s !== 1) {{ console.error('expected deopt on dt=0', s, v); process.exit(4); }}",
+            csv
+        );
+        if let Ok(status) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .status()
+        {
+            assert!(
+                status.success(),
+                "Node instance GetField/PutField test failed with {:?}",
                 status
             );
         }

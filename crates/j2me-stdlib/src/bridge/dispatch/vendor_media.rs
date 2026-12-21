@@ -959,9 +959,11 @@ impl NativeBridge {
                         }
                         let content_type = if bytes.starts_with(b"MMMD") {
                             "audio/x-smaf"
-                        } else if bytes.starts_with(b"MThd") {
-                            "audio/midi"
-                        } else if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"RMID" {
+                        } else if bytes.starts_with(b"MThd")
+                            || (bytes.starts_with(b"RIFF")
+                                && bytes.len() >= 12
+                                && &bytes[8..12] == b"RMID")
+                        {
                             "audio/midi"
                         } else if bytes.starts_with(b"RIFF") {
                             "audio/wav"

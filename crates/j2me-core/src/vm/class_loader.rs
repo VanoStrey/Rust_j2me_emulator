@@ -83,6 +83,11 @@ pub enum ClassInitState {
     Erroneous,
 }
 
+pub type CompactCodeCacheEntry = (
+    std::sync::Weak<Vec<crate::vm::instruction::Instruction>>,
+    Arc<crate::vm::compact_code::CompactMethod>,
+);
+
 #[derive(Debug, Clone, Default)]
 pub struct ClassLoader {
     pub classes: HashMap<String, Arc<ClassFile>>,
@@ -98,16 +103,8 @@ pub struct ClassLoader {
     pub method_cache: std::cell::RefCell<HashMap<u64, MethodCacheEntry, IdentityBuildHasher>>,
     pub field_owner_cache: FieldOwnerCache,
     pub field_slot_cache: std::cell::RefCell<HashMap<u64, FieldSlotCacheEntry, IdentityBuildHasher>>,
-    pub compact_code_cache: std::cell::RefCell<
-        HashMap<
-            u64,
-            (
-                std::sync::Weak<Vec<crate::vm::instruction::Instruction>>,
-                Arc<crate::vm::compact_code::CompactMethod>,
-            ),
-            IdentityBuildHasher,
-        >,
-    >,
+    pub compact_code_cache:
+        std::cell::RefCell<HashMap<u64, CompactCodeCacheEntry, IdentityBuildHasher>>,
     pub instance_layouts: std::cell::RefCell<HashMap<String, Arc<InstanceLayout>>>,
     pub instance_of_cache:
         std::cell::RefCell<HashMap<u64, (String, String, bool), IdentityBuildHasher>>,
@@ -650,6 +647,7 @@ impl ClassLoader {
                 return Arc::clone(compact);
             }
         }
+        #[allow(clippy::arc_with_non_send_sync)]
         let compiled = Arc::new(crate::vm::compact_code::compile_compact(instrs.as_slice()));
         self.compact_code_cache
             .borrow_mut()

@@ -4,6 +4,7 @@ pub mod compact_code;
 pub mod frame;
 pub mod instruction;
 pub mod interpreter;
+mod interpreter_slow;
 pub mod symbol;
 pub mod wasm_jit;
 

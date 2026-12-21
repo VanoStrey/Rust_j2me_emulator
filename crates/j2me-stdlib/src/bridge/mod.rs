@@ -1,6 +1,9 @@
 pub mod context;
 mod dispatch;
 pub mod native_bridge;
+mod stream_helpers;
+#[cfg(test)]
+mod native_bridge_tests;
 pub mod whitebox;
 
 pub use context::VmContext;

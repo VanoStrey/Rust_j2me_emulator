@@ -268,7 +268,11 @@ def parse_native_bridge_sections() -> tuple[list[DispatchSection], set[str], str
     files = [NATIVE_BRIDGE_RS]
     if NATIVE_BRIDGE_DISPATCH_DIR.is_dir():
         files.extend(
-            sorted(p for p in NATIVE_BRIDGE_DISPATCH_DIR.glob("*.rs") if p.name != "mod.rs")
+            sorted(
+                p
+                for p in NATIVE_BRIDGE_DISPATCH_DIR.rglob("*.rs")
+                if p.name != "mod.rs" or p.parent != NATIVE_BRIDGE_DISPATCH_DIR
+            )
         )
 
     for path in files:
@@ -603,7 +607,8 @@ def scan_vm_and_wasm_metrics() -> dict[str, object]:
 
 def generate_markdown() -> str:
     cl_src = CLASS_LOADER_RS.read_text(encoding="utf-8")
-    m3d_src = M3D_RS.read_text(encoding="utf-8")
+    m3d_dir = M3D_RS.parent
+    m3d_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(m3d_dir.glob("*.rs")))
 
     sections, global_methods, nb_src = parse_native_bridge_sections()
     supers = parse_class_hierarchy(cl_src)

@@ -495,6 +495,7 @@ impl J2meEmulator {
                     if let Some(target_obj) = java_th_obj {
                         self.scheduler.wake_threads_waiting_for(target_obj);
                     }
+                    self.drain_thread_exception_telemetry();
                     self.scheduler.clean_terminated();
                     if is_ui_dispatcher && !self.context.ui_queue.is_empty() {
                         self.dispatch_ui();
@@ -740,39 +741,7 @@ impl J2meEmulator {
             }
         }
 
-        for thread in &mut self.scheduler.threads {
-            if let Some(ref ev) = thread.last_exception_event {
-                if !ev.caught && self.context.exception_telemetry.last_uncaught.is_none() {
-                    self.context.exception_telemetry.last_uncaught = Some(crate::bridge::context::GuestExceptionRecord {
-                        exception_class: ev.exception_class.clone(),
-                        message: ev.message.clone(),
-                        thread_name: ev.thread_name.clone(),
-                        class_name: ev.class_name.clone(),
-                        method_name: ev.method_name.clone(),
-                        descriptor: ev.descriptor.clone(),
-                        pc: ev.pc,
-                        caught: false,
-                        stack_trace: ev.stack_trace.clone(),
-                    });
-                }
-            }
-            while let Some(ev) = thread.auto_healing_events.pop() {
-                let recent_natives: Vec<String> = self.context.recent_native_calls.iter().cloned().collect();
-                self.context.exception_telemetry.auto_healing_events.push(crate::bridge::context::AutoHealingEvent {
-                    exception_class: ev.exception_class,
-                    message: ev.message,
-                    thread_name: ev.thread_name,
-                    class_name: ev.class_name,
-                    method_name: ev.method_name,
-                    descriptor: ev.descriptor,
-                    pc: ev.pc,
-                    stack_trace: ev.stack_trace,
-                    recent_native_calls: recent_natives,
-                    timestamp_ms: self.scheduler.current_time_ms,
-                    can_continue: true,
-                });
-            }
-        }
+        self.drain_thread_exception_telemetry();
 
         self.scheduler.clean_terminated();
 
@@ -948,5 +917,48 @@ impl J2meEmulator {
         self.context.screen_dirty = false;
         self.maybe_capture_rewind_keyframe();
         was_dirty
+    }
+
+    /// Drains per-thread exception & auto-healing telemetry into `context.exception_telemetry`
+    /// before terminated threads are removed by `scheduler.clean_terminated()`.
+    fn drain_thread_exception_telemetry(&mut self) {
+        for thread in &mut self.scheduler.threads {
+            if let Some(ref ev) = thread.last_exception_event {
+                if !ev.caught && self.context.exception_telemetry.last_uncaught.is_none() {
+                    self.context.exception_telemetry.last_uncaught =
+                        Some(crate::bridge::context::GuestExceptionRecord {
+                            exception_class: ev.exception_class.clone(),
+                            message: ev.message.clone(),
+                            thread_name: ev.thread_name.clone(),
+                            class_name: ev.class_name.clone(),
+                            method_name: ev.method_name.clone(),
+                            descriptor: ev.descriptor.clone(),
+                            pc: ev.pc,
+                            caught: false,
+                            stack_trace: ev.stack_trace.clone(),
+                        });
+                }
+            }
+            while let Some(ev) = thread.auto_healing_events.pop() {
+                let recent_natives: Vec<String> =
+                    self.context.recent_native_calls.iter().cloned().collect();
+                self.context
+                    .exception_telemetry
+                    .auto_healing_events
+                    .push(crate::bridge::context::AutoHealingEvent {
+                        exception_class: ev.exception_class,
+                        message: ev.message,
+                        thread_name: ev.thread_name,
+                        class_name: ev.class_name,
+                        method_name: ev.method_name,
+                        descriptor: ev.descriptor,
+                        pc: ev.pc,
+                        stack_trace: ev.stack_trace,
+                        recent_native_calls: recent_natives,
+                        timestamp_ms: self.scheduler.current_time_ms,
+                        can_continue: true,
+                    });
+            }
+        }
     }
 }
