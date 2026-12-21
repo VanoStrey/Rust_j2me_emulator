@@ -19,47 +19,106 @@ pub fn try_execute_aot_void(
     class_loader: &mut ClassLoader,
     heap: &mut Heap,
 ) -> bool {
-    if frame.class_name != "e" || frame.method_name != "I" || frame.descriptor != "()V" {
+    let instrs = frame.instructions.as_slice();
+    if instrs.len() < 150
+        || instrs.len() > 260
+        || frame.descriptor != "()V"
+        || !matches!(instrs[0], Instruction::SiPush(240))
+    {
         return false;
     }
     try_gow_fire_shader(frame, class_loader, heap)
 }
 
-/// Strictly verifies that `instrs` is the exact `e.I()V` 240x140 fire shader
-/// from God of War: Betrayal (returns `false` on any variant).
+struct FireShaderFields<'a> {
+    class_name: &'a str,
+    width_field: &'a str,
+    ir_field: &'a str,
+    is_field: &'a str,
+    it_field: &'a str,
+    palette_field: &'a str,
+}
+
+/// Strictly verifies that `instrs` matches the God of War: Betrayal 240x140 fire shader
+/// (`e.I()V`, `e.H()V`, or equivalent obfuscated build) and extracts its exact field names.
+/// Returns `None` on any mismatch so the JVM interpreter handles the method unmodified.
 #[inline]
-fn is_gow_fire_shader(instrs: &[Instruction]) -> bool {
-    // Expected first instructions:
-    //   0: SiPush(240), 1: ALoad(0), 2: GetField(e.iu:I), 3: ALoad(0), 4: GetField(e.iu:I),
-    //   5: IConst(2), 6: IShr, 7: ISub, 8: ISub, 9: IStore(2)
-    // and static fields e.ir:[B, e.is:[I, e.it:Z, e.R:[I.
-    if instrs.len() < 150 || instrs.len() > 260 {
-        return false;
+fn match_gow_fire_shader(instrs: &[Instruction]) -> Option<FireShaderFields<'_>> {
+    if !matches!(instrs.last(), Some(Instruction::Return)) {
+        return None;
     }
-    if !matches!(instrs[0], Instruction::SiPush(240)) {
-        return false;
+    let Instruction::GetField {
+        class_name,
+        field_name: width_field,
+        descriptor: width_desc,
+    } = &instrs[2]
+    else {
+        return None;
+    };
+    if width_desc != "I" || !matches!(instrs[1], Instruction::ALoad(0)) {
+        return None;
     }
-    if !matches!(
-        &instrs[2],
-        Instruction::GetField {
-            class_name,
-            field_name,
-            descriptor,
-        } if class_name == "e" && field_name == "iu" && descriptor == "I"
-    ) {
-        return false;
+    let Instruction::GetStatic {
+        class_name: ir_cls,
+        field_name: ir_field,
+        descriptor: ir_desc,
+    } = &instrs[10]
+    else {
+        return None;
+    };
+    if ir_cls != class_name || ir_desc != "[B" {
+        return None;
     }
-    matches!(
-        &instrs[10],
+    // Find `is:[I` written by `PutStatic` in the init block right after `ir:[B`.
+    let mut is_field: Option<&str> = None;
+    let mut it_field: Option<&str> = None;
+    for ins in instrs.iter().skip(11).take(25) {
+        if let Instruction::PutStatic {
+            class_name: c,
+            field_name: f,
+            descriptor: d,
+        } = ins
+        {
+            if c == class_name && d == "[I" && is_field.is_none() {
+                is_field = Some(f.as_str());
+            }
+        } else if let Instruction::GetStatic {
+            class_name: c,
+            field_name: f,
+            descriptor: d,
+        } = ins
+        {
+            if c == class_name && d == "Z" && it_field.is_none() {
+                it_field = Some(f.as_str());
+            }
+        }
+    }
+    // Palette `[I` is the last `GetStatic` of type `[I` whose field differs from `is_field`.
+    let is_field = is_field?;
+    let it_field = it_field?;
+    let palette_field = instrs.iter().rev().find_map(|ins| match ins {
         Instruction::GetStatic {
-            class_name,
-            field_name,
-            descriptor,
-        } if class_name == "e" && field_name == "ir" && descriptor == "[B"
-    ) && matches!(
-        instrs.last(),
-        Some(Instruction::Return)
-    )
+            class_name: c,
+            field_name: f,
+            descriptor: d,
+        } if c == class_name && d == "[I" && f.as_str() != is_field => Some(f.as_str()),
+        _ => None,
+    })?;
+    // Verify the exact 140-row loop bound appears in the method.
+    if !instrs.iter().any(|ins| matches!(ins, Instruction::SiPush(140))) {
+        return None;
+    }
+    if !instrs.iter().any(|ins| matches!(ins, Instruction::SiPush(139))) {
+        return None;
+    }
+    Some(FireShaderFields {
+        class_name: class_name.as_str(),
+        width_field: width_field.as_str(),
+        ir_field,
+        is_field,
+        it_field,
+        palette_field,
+    })
 }
 
 fn try_gow_fire_shader(
@@ -67,30 +126,49 @@ fn try_gow_fire_shader(
     class_loader: &mut ClassLoader,
     heap: &mut Heap,
 ) -> bool {
-    if !is_gow_fire_shader(frame.instructions.as_slice()) {
+    let Some(fields) = match_gow_fire_shader(frame.instructions.as_slice()) else {
+        return false;
+    };
+    if frame.class_name != fields.class_name {
         return false;
     }
-    // Only handle steady-state frames where `e.it == false` and all arrays are already allocated.
-    // On the init frame (`e.ir == null` or `e.it == true`), fall back to JVM so Random.nextInt()
+    // Only handle steady-state frames where `it == false` and all arrays are already allocated.
+    // On the init frame (`ir == null` or `it == true`), fall back to JVM so Random.nextInt()
     // executes identically.
-    if !class_loader.initialized_classes.contains("e") {
+    if !class_loader.initialized_classes.contains(fields.class_name) {
         return false;
     }
-    let Some(JavaValue::Int(it_val)) = class_loader
-        .static_fields
-        .get("e")
-        .and_then(|f| f.get("it:Z"))
-        .copied()
-    else {
+    let Some(statics) = class_loader.static_fields.get(fields.class_name) else {
+        return false;
+    };
+    let it_key = format!("{}:Z", fields.it_field);
+    let Some(JavaValue::Int(it_val)) = statics.get(&it_key).copied() else {
         return false;
     };
     if it_val != 0 {
         return false;
     }
+    let ir_key = format!("{}:[B", fields.ir_field);
+    let is_key = format!("{}:[I", fields.is_field);
+    let pal_key = format!("{}:[I", fields.palette_field);
+    let (
+        Some(JavaValue::Object(Some(ir_ref))),
+        Some(JavaValue::Object(Some(is_ref))),
+        Some(JavaValue::Object(Some(r_ref))),
+    ) = (
+        statics.get(&ir_key).copied(),
+        statics.get(&is_key).copied(),
+        statics.get(&pal_key).copied(),
+    )
+    else {
+        return false;
+    };
     let Some(JavaValue::Object(Some(this_ref))) = frame.locals.first().copied() else {
         return false;
     };
-    let iu = if let Some(slot) = class_loader.resolve_field_slot("e", "iu", "I") {
+    let iu = if let Some(slot) =
+        class_loader.resolve_field_slot(fields.class_name, fields.width_field, "I")
+    {
         match heap.get_field_slot(this_ref, slot) {
             Some(JavaValue::Int(v)) => v,
             _ => return false,
@@ -105,15 +183,7 @@ fn try_gow_fire_shader(
     let w = w_i32 as usize;
     let total = 140 * w;
 
-    let (Some(JavaValue::Object(Some(ir_ref))), Some(JavaValue::Object(Some(is_ref))), Some(JavaValue::Object(Some(r_ref)))) = (
-        class_loader.static_fields.get("e").and_then(|f| f.get("ir:[B")).copied(),
-        class_loader.static_fields.get("e").and_then(|f| f.get("is:[I")).copied(),
-        class_loader.static_fields.get("e").and_then(|f| f.get("R:[I")).copied(),
-    ) else {
-        return false;
-    };
-
-    // Snapshot R palette (256 ints) onto the stack so we only hold mutable borrows to ir/is once.
+    // Snapshot palette (256 ints = 1 KB) onto stack.
     let mut palette = [0i32; 256];
     {
         let Some(ObjectData::Array(ArrayData::Int(r_arr))) = heap.get(r_ref) else {
@@ -125,7 +195,7 @@ fn try_gow_fire_shader(
         palette.copy_from_slice(&r_arr[..256]);
     }
 
-    // Verify ir and is sizes BEFORE mutating `e.it` or any pixels.
+    // Verify ir and is sizes BEFORE mutating `it` or any pixels.
     {
         let Some(ObjectData::Array(ArrayData::Byte(ir))) = heap.get(ir_ref) else {
             return false;
@@ -143,10 +213,10 @@ fn try_gow_fire_shader(
         }
     }
 
-    // Exact match for bytecode lines 147-148: `e.it = true;`
-    class_loader.set_static("e", "it", "Z", JavaValue::Int(1));
+    // Exact match for bytecode: `it = true;`
+    class_loader.set_static(fields.class_name, fields.it_field, "Z", JavaValue::Int(1));
 
-    // Loop 1 (bytecode 151-286): fire propagation in-place on `e.ir`.
+    // Loop 1 (bytecode 151-286): fire propagation in-place on `ir`.
     {
         let Some(ObjectData::Array(ArrayData::Byte(ir))) = heap.get_mut(ir_ref) else {
             return false;
@@ -178,28 +248,16 @@ fn try_gow_fire_shader(
         }
     }
 
-    // Loop 2 (bytecode 289-352): map fire intensity bytes through palette `e.R` into `e.is`.
-    // Zero-allocation stack buffer for standard 240x140 (33.6 KB) to eliminate per-frame heap churn.
-    let mut stack_buf = [0i8; 240 * 140];
-    let mut heap_buf: Vec<i8>;
-    let fire_copy: &mut [i8] = if total <= stack_buf.len() {
-        &mut stack_buf[..total]
-    } else {
-        heap_buf = vec![0i8; total];
-        &mut heap_buf[..total]
-    };
-    if let Some(ObjectData::Array(ArrayData::Byte(ir))) = heap.get(ir_ref) {
-        fire_copy.copy_from_slice(&ir[..total]);
-    } else {
+    // Loop 2 (bytecode 289-352): zero-alloc, zero-copy palette map directly from `ir` to `is`.
+    let Some((
+        ObjectData::Array(ArrayData::Byte(ir)),
+        ObjectData::Array(ArrayData::Int(is_arr)),
+    )) = heap.get_pair_ref_and_mut(ir_ref, is_ref)
+    else {
         return false;
+    };
+    for (dst, &src) in is_arr[..total].iter_mut().zip(ir[..total].iter()) {
+        *dst = palette[(src as u8) as usize];
     }
-    if let Some(ObjectData::Array(ArrayData::Int(is_arr))) = heap.get_mut(is_ref) {
-        let out = &mut is_arr[..total];
-        for (dst, &src) in out.iter_mut().zip(fire_copy.iter()) {
-            *dst = palette[(src as u8) as usize];
-        }
-        true
-    } else {
-        false
-    }
+    true
 }

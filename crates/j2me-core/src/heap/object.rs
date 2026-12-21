@@ -283,6 +283,28 @@ impl Heap {
             .and_then(|slot| slot.as_mut())
     }
 
+    /// Safely borrows two distinct heap objects simultaneously (`ro_id` shared, `rw_id` mutable)
+    /// without allocating or copying buffers. Returns `None` if either is missing or `ro_id == rw_id`.
+    #[inline]
+    pub fn get_pair_ref_and_mut(
+        &mut self,
+        ro_id: ObjectId,
+        rw_id: ObjectId,
+    ) -> Option<(&ObjectData, &mut ObjectData)> {
+        let a = ro_id.0 as usize;
+        let b = rw_id.0 as usize;
+        if a == b || a >= self.slots.len() || b >= self.slots.len() {
+            return None;
+        }
+        if a < b {
+            let (left, right) = self.slots.split_at_mut(b);
+            Some((left[a].as_ref()?, right[0].as_mut()?))
+        } else {
+            let (left, right) = self.slots.split_at_mut(a);
+            Some((right[0].as_ref()?, left[b].as_mut()?))
+        }
+    }
+
     pub fn free(&mut self, id: ObjectId) {
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
             if slot.is_some() {
