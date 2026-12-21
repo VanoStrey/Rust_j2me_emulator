@@ -560,13 +560,13 @@ impl NativeBridge {
             }
         }
         if method_name == "repaint" && (descriptor == "()V" || descriptor == "(IIII)V") {
-            if let Some(disp_id) = receiver {
+            if let Some(disp_id) = receiver.or(context.current_displayable) {
                 if context.current_displayable == Some(disp_id) {
                     context.repaint_requested = true;
                     context.request_repaint(disp_id);
-                    return Some(Ok(None));
                 }
             }
+            return Some(Ok(None));
         }
         if class_name == "com/nokia/mid/ui/DirectUtils" && method_name == "getDirectGraphics" {
             let g_id = args
