@@ -1,3 +1,4 @@
+pub mod aot;
 pub mod class_loader;
 pub mod compact_code;
 pub mod frame;

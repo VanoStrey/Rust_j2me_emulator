@@ -255,6 +255,24 @@ impl Interpreter {
 
             let pc = frame.pc;
             let top_len = frame.instructions.len();
+            if pc == 0 && !O::ENABLED && super::aot::try_execute_aot_void(frame, class_loader, heap)
+            {
+                let top_sync_m = frame.sync_monitor;
+                if let Some(popped) = thread.call_stack.pop() {
+                    thread.recycle_frame(popped);
+                }
+                if thread.call_stack.is_empty() {
+                    if let Some(m) = top_sync_m {
+                        thread.pending_monitor_releases.push(m);
+                    }
+                    thread.state = ThreadState::Terminated;
+                    return StepResult::ThreadFinished;
+                }
+                if let Some(m) = top_sync_m {
+                    return StepResult::MonitorExit(m);
+                }
+                continue;
+            }
             if pc >= top_len {
                 let top_sync_m = frame.sync_monitor;
                 // Reached end of method without explicit return
