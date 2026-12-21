@@ -19,10 +19,13 @@ pub struct CompactFieldRef {
     pub class_name: String,
     pub field_name: String,
     pub descriptor: String,
+    pub typed_key: String,
     /// Monomorphic inline cache storing the resolved flat `FieldSlot` on first hit.
     /// `u32::MAX` sentinel = unresolved; `u32::MAX - 1` = known non-slot (fallback);
     /// otherwise `FieldSlot(v)`.
     cached_slot: Cell<u32>,
+    /// Set to `true` once the owning class has completed `<clinit>` (for `GetStatic`).
+    pub clinit_done: Cell<bool>,
 }
 
 const SLOT_UNRESOLVED: u32 = u32::MAX;
@@ -30,11 +33,14 @@ const SLOT_NO_FLAT: u32 = u32::MAX - 1;
 
 impl CompactFieldRef {
     pub fn new(class_name: String, field_name: String, descriptor: String) -> Self {
+        let typed_key = format!("{}:{}", field_name, descriptor);
         Self {
             class_name,
             field_name,
             descriptor,
+            typed_key,
             cached_slot: Cell::new(SLOT_UNRESOLVED),
+            clinit_done: Cell::new(false),
         }
     }
 
@@ -114,6 +120,7 @@ pub enum CompactOp {
 
     GetField(u32),
     PutField(u32),
+    GetStatic(u32),
 
     IfEq(u32),
     IfNe(u32),
@@ -204,6 +211,22 @@ pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
                 }
             }
 
+            Instruction::GetStatic {
+                class_name,
+                field_name,
+                descriptor,
+            } => {
+                if let Ok(idx) = u32::try_from(field_refs.len()) {
+                    field_refs.push(CompactFieldRef::new(
+                        class_name.clone(),
+                        field_name.clone(),
+                        descriptor.clone(),
+                    ));
+                    CompactOp::GetStatic(idx)
+                } else {
+                    CompactOp::Fallback
+                }
+            }
             Instruction::GetField {
                 class_name,
                 field_name,

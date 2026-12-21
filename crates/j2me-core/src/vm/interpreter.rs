@@ -329,6 +329,37 @@ impl Interpreter {
                                 pc += 1;
                                 exec_guard.val += 1;
                             }
+                            CompactOp::GetStatic(fidx) => {
+                                let Some(fref) = field_refs.get(fidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                if !fref.clinit_done.get() {
+                                    if !class_loader.initialized_classes.contains(&fref.class_name) {
+                                        hit_fallback = true;
+                                        break;
+                                    }
+                                    fref.clinit_done.set(true);
+                                }
+                                let val = if let Some(v) = class_loader
+                                    .static_fields
+                                    .get(&fref.class_name)
+                                    .and_then(|fields| fields.get(&fref.typed_key))
+                                    .copied()
+                                {
+                                    v
+                                } else {
+                                    class_loader.get_static_with_heap(
+                                        heap,
+                                        &fref.class_name,
+                                        &fref.field_name,
+                                        &fref.descriptor,
+                                    )
+                                };
+                                frame.push(val);
+                                pc += 1;
+                                exec_guard.val += 1;
+                            }
                             CompactOp::GetField(fidx) => {
                                 let Some(fref) = field_refs.get(fidx as usize) else {
                                     hit_fallback = true;
