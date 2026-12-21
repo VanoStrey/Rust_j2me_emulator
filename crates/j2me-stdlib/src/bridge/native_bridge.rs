@@ -385,6 +385,70 @@ impl NativeBridge {
             }
             return None;
         }
+        if class_name == "java/io/DataInputStream" {
+            match method_name {
+                "read" if args.is_empty() => {
+                    return match Self::data_stream_read_u8(heap, receiver) {
+                        Ok(val) => Some(Ok(Some(JavaValue::Int(val as i32)))),
+                        Err(e) if e.contains("java/io/EOFException") => {
+                            Some(Ok(Some(JavaValue::Int(-1))))
+                        }
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+                "readByte" if args.is_empty() => {
+                    return Some(
+                        Self::data_stream_read_u8(heap, receiver)
+                            .map(|b| Some(JavaValue::Int(b as i8 as i32))),
+                    );
+                }
+                "readUnsignedByte" if args.is_empty() => {
+                    return Some(
+                        Self::data_stream_read_u8(heap, receiver)
+                            .map(|b| Some(JavaValue::Int(b as i32))),
+                    );
+                }
+                "readBoolean" if args.is_empty() => {
+                    return Some(
+                        Self::data_stream_read_u8(heap, receiver)
+                            .map(|b| Some(JavaValue::Int(if b != 0 { 1 } else { 0 }))),
+                    );
+                }
+                "readShort" if args.is_empty() => {
+                    let b1 = match Self::data_stream_read_u8(heap, receiver) {
+                        Ok(v) => v as u16,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let b2 = match Self::data_stream_read_u8(heap, receiver) {
+                        Ok(v) => v as u16,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    return Some(Ok(Some(JavaValue::Int(((b1 << 8) | b2) as i16 as i32))));
+                }
+                "readUnsignedShort" | "readChar" if args.is_empty() => {
+                    let b1 = match Self::data_stream_read_u8(heap, receiver) {
+                        Ok(v) => v as u32,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let b2 = match Self::data_stream_read_u8(heap, receiver) {
+                        Ok(v) => v as u32,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    return Some(Ok(Some(JavaValue::Int(((b1 << 8) | b2) as i32))));
+                }
+                "readInt" if args.is_empty() => {
+                    let mut val = 0u32;
+                    for _ in 0..4 {
+                        match Self::data_stream_read_u8(heap, receiver) {
+                            Ok(v) => val = (val << 8) | (v as u32),
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    return Some(Ok(Some(JavaValue::Int(val as i32))));
+                }
+                _ => return None,
+            }
+        }
         if class_name == "java/lang/Integer" {
             match method_name {
                 "<init>" if descriptor == "(I)V" => {
