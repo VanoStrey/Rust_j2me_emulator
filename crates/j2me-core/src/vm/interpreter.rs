@@ -334,6 +334,13 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
+                                let sv = class_loader.static_version;
+                                if let Some(val) = fref.cached_static(sv) {
+                                    frame.push(val);
+                                    pc += 1;
+                                    exec_guard.val += 1;
+                                    continue;
+                                }
                                 if !fref.clinit_done.get() {
                                     if !class_loader.initialized_classes.contains(&fref.class_name) {
                                         hit_fallback = true;
@@ -356,6 +363,7 @@ impl Interpreter {
                                         &fref.descriptor,
                                     )
                                 };
+                                fref.store_static(class_loader.static_version, val);
                                 frame.push(val);
                                 pc += 1;
                                 exec_guard.val += 1;

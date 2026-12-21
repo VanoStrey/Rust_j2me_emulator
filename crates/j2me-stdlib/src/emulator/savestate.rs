@@ -432,6 +432,7 @@ impl J2meEmulator {
 
         self.heap = state.heap;
         self.class_loader.static_fields = state.static_fields;
+        self.class_loader.static_version = self.class_loader.static_version.wrapping_add(1).max(1);
         self.class_loader.initialized_classes = state.initialized_classes;
         for err_cls in &state.erroneous_classes {
             self.class_loader.initialized_classes.remove(err_cls);

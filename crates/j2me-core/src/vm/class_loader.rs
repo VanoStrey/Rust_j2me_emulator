@@ -88,6 +88,9 @@ pub struct ClassLoader {
     pub classes: HashMap<String, Arc<ClassFile>>,
     pub predecoded_methods: HashMap<(String, String, String), Arc<PredecodedMethod>>,
     pub static_fields: HashMap<String, HashMap<String, JavaValue>>,
+    /// Monotonic epoch bumped whenever `static_fields` is mutated so `CompactOp::GetStatic`
+    /// inline caches stay 100% coherent with a single integer compare.
+    pub static_version: u64,
     pub pending_string_constants: HashMap<(String, String), String>,
     pub initialized_classes: HashSet<String>,
     pub class_init_states: std::cell::RefCell<HashMap<String, ClassInitState>>,
@@ -523,6 +526,7 @@ impl ClassLoader {
             }
         }
         self.static_fields.insert(name.clone(), statics);
+        self.static_version = self.static_version.wrapping_add(1).max(1);
 
         let arc = Arc::new(class_file);
         self.classes.insert(name.clone(), Arc::clone(&arc));
@@ -991,6 +995,7 @@ impl ClassLoader {
                 let entry = self.static_fields.entry(owner).or_default();
                 entry.insert(typed_key, val);
                 entry.insert(field_name.to_string(), val);
+                self.static_version = self.static_version.wrapping_add(1).max(1);
                 return val;
             }
         }
@@ -1036,6 +1041,7 @@ impl ClassLoader {
                 let entry = self.static_fields.entry(LIST_CLS.to_string()).or_default();
                 entry.insert(CMD_KEY.to_string(), val);
                 entry.insert("SELECT_COMMAND".to_string(), val);
+                self.static_version = self.static_version.wrapping_add(1).max(1);
                 return val;
             }
         }
@@ -1089,6 +1095,7 @@ impl ClassLoader {
                 }
             };
             if updated_in_place {
+                self.static_version = self.static_version.wrapping_add(1).max(1);
                 return;
             }
         }
@@ -1116,6 +1123,7 @@ impl ClassLoader {
                 } else {
                     entry.insert(field_name.to_string(), val);
                 }
+                self.static_version = self.static_version.wrapping_add(1).max(1);
                 return;
             }
         }
@@ -1123,6 +1131,7 @@ impl ClassLoader {
         let entry = self.static_fields.entry(owner).or_default();
         entry.insert(typed_key, val);
         entry.insert(field_name.to_string(), val);
+        self.static_version = self.static_version.wrapping_add(1).max(1);
     }
 
     pub fn is_array_assignable_to(&self, src_desc: &str, tgt_desc: &str) -> bool {

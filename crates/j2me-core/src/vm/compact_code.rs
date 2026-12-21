@@ -26,6 +26,9 @@ pub struct CompactFieldRef {
     cached_slot: Cell<u32>,
     /// Set to `true` once the owning class has completed `<clinit>` (for `GetStatic`).
     pub clinit_done: Cell<bool>,
+    /// Epoch-validated inline cache for `GetStatic` (0 = empty/invalid).
+    cached_static_ver: Cell<u64>,
+    cached_static_val: Cell<crate::heap::value::JavaValue>,
 }
 
 const SLOT_UNRESOLVED: u32 = u32::MAX;
@@ -41,6 +44,25 @@ impl CompactFieldRef {
             typed_key,
             cached_slot: Cell::new(SLOT_UNRESOLVED),
             clinit_done: Cell::new(false),
+            cached_static_ver: Cell::new(0),
+            cached_static_val: Cell::new(crate::heap::value::JavaValue::Int(0)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn cached_static(&self, version: u64) -> Option<crate::heap::value::JavaValue> {
+        if version != 0 && self.cached_static_ver.get() == version {
+            Some(self.cached_static_val.get())
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_static(&self, version: u64, val: crate::heap::value::JavaValue) {
+        if version != 0 {
+            self.cached_static_val.set(val);
+            self.cached_static_ver.set(version);
         }
     }
 
