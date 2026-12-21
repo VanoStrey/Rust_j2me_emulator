@@ -24,12 +24,28 @@ struct WasmState {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "env")]
 extern "C" {
-    fn jit_call_i32(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> i32;
+    fn jit_call_i64(
+        slot: i32,
+        a0: i32,
+        a1: i32,
+        a2: i32,
+        a3: i32,
+        a4: i32,
+        a5: i32,
+    ) -> i64;
 }
 
 #[cfg(target_arch = "wasm32")]
-fn wasm_jit_trampoline(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> i32 {
-    unsafe { jit_call_i32(slot, a0, a1, a2, a3) }
+fn wasm_jit_trampoline(
+    slot: i32,
+    a0: i32,
+    a1: i32,
+    a2: i32,
+    a3: i32,
+    a4: i32,
+    a5: i32,
+) -> i64 {
+    unsafe { jit_call_i64(slot, a0, a1, a2, a3, a4, a5) }
 }
 
 #[inline]

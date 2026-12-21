@@ -274,7 +274,7 @@ impl Interpreter {
                 continue;
             }
             if pc == 0 && !O::ENABLED {
-                if let Some(jit_ret) = super::wasm_jit::try_execute_jit(frame, class_loader) {
+                if let Some(jit_ret) = super::wasm_jit::try_execute_jit(frame, class_loader, heap) {
                     let top_sync_m = frame.sync_monitor;
                     if let Some(popped) = thread.call_stack.pop() {
                         thread.recycle_frame(popped);

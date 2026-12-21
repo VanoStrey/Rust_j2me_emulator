@@ -1,7 +1,8 @@
-//! Phase 1 Client-Side Tiered JVM-to-WASM JIT Compiler.
+//! Phase 2 Client-Side Tiered JVM-to-WASM JIT Compiler.
 //!
-//! Compiles hot, pure-integer J2ME methods (`CompactMethod` / `CompactCode`) into
-//! standalone, 100% valid WebAssembly MVP binary modules (exporting `"run"`).
+//! Compiles hot integer & primitive-array J2ME methods (`CompactMethod` / `CompactCode`)
+//! into standalone, 100% valid WebAssembly MVP binary modules (exporting `"run"` and
+//! importing linear memory `("env", "memory")` for zero-copy array access).
 //!
 //! Architecture:
 //! - Static stack-depth dataflow analysis maps each JVM operand stack slot to a
@@ -9,6 +10,10 @@
 //!   all basic-block boundaries.
 //! - Arbitrary JVM control-flow graphs (`Goto`, `If*`, loops, diamonds) are emitted
 //!   via a structured `loop` + nested `block` + `br_table` basic-block dispatcher.
+//! - Zero-trap safety: `IDiv`/`IRem` check for divisor `0` (and `INT32_MIN / -1`),
+//!   and array loads/stores check bounds (`u32 >= len`) and null/type guards,
+//!   returning a deoptimization sentinel (`1i64 << 32`) instead of trapping so the
+//!   interpreter can execute the method and throw exact JVM exceptions.
 //! - A lightweight thread-local profiler tracks hot method entries (`JIT_HOT_THRESHOLD`)
 //!   and queues compiled `.wasm` modules for the host/browser to instantiate and bind
 //!   back via `register_jit_slot`.
@@ -16,7 +21,9 @@
 use super::class_loader::ClassLoader;
 use super::compact_code::{CompactMethod, CompactOp};
 use super::frame::Frame;
+use crate::heap::object::{ArrayData, ObjectData};
 use crate::heap::value::JavaValue;
+use crate::heap::Heap;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -30,38 +37,115 @@ pub const JIT_HOT_THRESHOLD: u32 = 64;
 /// Maximum number of `CompactOp` instructions in a single JIT-compiled method.
 const MAX_JIT_OPS: usize = 2048;
 
-/// Maximum JVM operand stack depth supported by the Phase 1 WASM emitter.
+/// Maximum JVM operand stack depth supported by the WASM emitter.
 const MAX_JIT_STACK: usize = 64;
 
-/// Maximum JVM local variable index supported by the Phase 1 WASM emitter.
+/// Maximum JVM local variable index supported by the WASM emitter.
 const MAX_JIT_LOCALS: usize = 128;
 
-/// Host/browser callback invoked to execute a compiled WASM JIT slot.
-pub type JitCallFn = fn(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> i32;
+/// Maximum number of WASM `i32` arguments passed to the exported `"run"` function.
+/// Each `Int` parameter uses 1 slot; each primitive array (`[I`, `[B`, `[S`) uses 2 slots (`ptr`, `len`).
+const MAX_WASM_ARGS: usize = 6;
 
-/// Parses a JVM method descriptor for Phase 1 JIT eligibility.
+/// Packed `i64` return sentinel indicating safe deoptimization back to the interpreter.
+/// Upper 32 bits = `1` (deopt), lower 32 bits = `0`.
+pub const JIT_DEOPT_SENTINEL: i64 = 1i64 << 32;
+
+/// Host/browser callback invoked to execute a compiled WASM JIT slot.
 ///
-/// Accepts up to 4 integer-compatible parameters (`I`, `Z`, `B`, `C`, `S`) and
-/// returns `Some((arg_count, returns_int))` where `returns_int` is `true` for
-/// integer-compatible return types and `false` for `V` (void).
-pub fn parse_jit_signature(descriptor: &str) -> Option<(usize, bool)> {
+/// Return encoding:
+/// - Upper 32 bits == `0`: success, lower 32 bits hold the `i32` return value.
+/// - Upper 32 bits != `0`: deoptimize (interpreter executes the method normally).
+pub type JitCallFn =
+    fn(slot: i32, a0: i32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32) -> i64;
+
+/// Parameter kind supported by the Phase 2 WASM JIT ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitParamKind {
+    Int,
+    IntArray,
+    ByteArray,
+    ShortArray,
+}
+
+impl JitParamKind {
+    #[inline]
+    pub fn is_array(self) -> bool {
+        !matches!(self, JitParamKind::Int)
+    }
+
+    #[inline]
+    pub fn wasm_slots(self) -> usize {
+        if self.is_array() {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Parsed JVM method signature eligible for Phase 2 WASM JIT compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitSignature {
+    pub params: Vec<JitParamKind>,
+    pub returns_int: bool,
+}
+
+impl JitSignature {
+    /// Convenience constructor for pure-integer signatures `(I..I)I` or `(I..I)V`.
+    pub fn pure_int(arg_count: usize, returns_int: bool) -> Self {
+        Self {
+            params: vec![JitParamKind::Int; arg_count],
+            returns_int,
+        }
+    }
+
+    #[inline]
+    pub fn wasm_arg_count(&self) -> usize {
+        self.params.iter().map(|p| p.wasm_slots()).sum()
+    }
+}
+
+/// Parses a JVM method descriptor for Phase 2 JIT eligibility.
+///
+/// Accepts integer-compatible parameters (`I`, `Z`, `B`, `C`, `S`) and 1D primitive
+/// arrays (`[I`, `[B`, `[S`) whose total flattened WASM argument count does not
+/// exceed `MAX_WASM_ARGS` (6), returning `I`/`Z`/`B`/`C`/`S` or `V`.
+pub fn parse_jit_signature(descriptor: &str) -> Option<JitSignature> {
     let bytes = descriptor.as_bytes();
     if bytes.first() != Some(&b'(') {
         return None;
     }
     let mut i = 1;
-    let mut arg_count = 0usize;
+    let mut params = Vec::new();
+    let mut wasm_slots = 0usize;
     while i < bytes.len() && bytes[i] != b')' {
-        match bytes[i] {
+        let kind = match bytes[i] {
             b'I' | b'Z' | b'B' | b'C' | b'S' => {
-                arg_count += 1;
-                if arg_count > 4 {
+                i += 1;
+                JitParamKind::Int
+            }
+            b'[' => {
+                i += 1;
+                if i >= bytes.len() {
                     return None;
                 }
+                let arr_kind = match bytes[i] {
+                    b'I' => JitParamKind::IntArray,
+                    b'B' => JitParamKind::ByteArray,
+                    b'S' => JitParamKind::ShortArray,
+                    _ => return None,
+                };
                 i += 1;
+                arr_kind
             }
             _ => return None,
+        };
+        wasm_slots += kind.wasm_slots();
+        if wasm_slots > MAX_WASM_ARGS {
+            return None;
         }
+        params.push(kind);
     }
     if i >= bytes.len() || bytes[i] != b')' {
         return None;
@@ -75,12 +159,16 @@ pub fn parse_jit_signature(descriptor: &str) -> Option<(usize, bool)> {
         b'V' => false,
         _ => return None,
     };
-    Some((arg_count, returns_int))
+    Some(JitSignature {
+        params,
+        returns_int,
+    })
 }
 
 #[inline]
 fn op_step(op: CompactOp) -> usize {
     match op {
+        CompactOp::BALoadU8 => 3,
         CompactOp::ILoadAdd(_)
         | CompactOp::ILoadSub(_)
         | CompactOp::IAddConst(_)
@@ -124,6 +212,8 @@ fn is_supported_op(op: CompactOp, ops_len: usize, returns_int: bool) -> bool {
         | CompactOp::IAdd
         | CompactOp::ISub
         | CompactOp::IMul
+        | CompactOp::IDiv
+        | CompactOp::IRem
         | CompactOp::INeg
         | CompactOp::IShl
         | CompactOp::IShr
@@ -141,10 +231,20 @@ fn is_supported_op(op: CompactOp, ops_len: usize, returns_int: bool) -> bool {
         | CompactOp::ISubConst(_)
         | CompactOp::IAndConst(_)
         | CompactOp::IShrConst(_)
-        | CompactOp::IShlConst(_) => true,
+        | CompactOp::IShlConst(_)
+        | CompactOp::ArrayLength
+        | CompactOp::IALoad
+        | CompactOp::IAStore
+        | CompactOp::BALoad
+        | CompactOp::BALoadU8
+        | CompactOp::BAStore
+        | CompactOp::SALoad
+        | CompactOp::SAStore => true,
 
         CompactOp::ILoad(idx)
         | CompactOp::IStore(idx)
+        | CompactOp::ALoad(idx)
+        | CompactOp::AStore(idx)
         | CompactOp::IInc(idx, _)
         | CompactOp::ILoadAdd(idx)
         | CompactOp::ILoadSub(idx) => (idx as usize) < MAX_JIT_LOCALS,
@@ -170,8 +270,6 @@ fn is_supported_op(op: CompactOp, ops_len: usize, returns_int: bool) -> bool {
         CompactOp::IReturn => returns_int,
         CompactOp::Return => !returns_int,
 
-        // IDiv/IRem are intentionally excluded in Phase 1 to avoid WASM traps on
-        // division by zero or INT32_MIN / -1 (preserving exact JVM semantics).
         _ => false,
     }
 }
@@ -183,8 +281,9 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         CompactOp::Nop | CompactOp::IInc(_, _) | CompactOp::IMove(_, _) | CompactOp::Goto(_) => {
             (0, 0)
         }
-        CompactOp::IConst(_) | CompactOp::ILoad(_) => (0, 1),
+        CompactOp::IConst(_) | CompactOp::ILoad(_) | CompactOp::ALoad(_) => (0, 1),
         CompactOp::IStore(_)
+        | CompactOp::AStore(_)
         | CompactOp::Pop
         | CompactOp::IfEq(_)
         | CompactOp::IfNe(_)
@@ -201,6 +300,7 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::I2C
         | CompactOp::I2S
         | CompactOp::MathAbsI
+        | CompactOp::ArrayLength
         | CompactOp::ILoadAdd(_)
         | CompactOp::ILoadSub(_)
         | CompactOp::IAddConst(_)
@@ -211,6 +311,8 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         CompactOp::IAdd
         | CompactOp::ISub
         | CompactOp::IMul
+        | CompactOp::IDiv
+        | CompactOp::IRem
         | CompactOp::IShl
         | CompactOp::IShr
         | CompactOp::IUShr
@@ -218,7 +320,12 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::IOr
         | CompactOp::IXor
         | CompactOp::MathMaxI
-        | CompactOp::MathMinI => (2, 1),
+        | CompactOp::MathMinI
+        | CompactOp::IALoad
+        | CompactOp::BALoad
+        | CompactOp::BALoadU8
+        | CompactOp::SALoad => (2, 1),
+        CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => (3, 0),
         CompactOp::IfICmpEq(_)
         | CompactOp::IfICmpNe(_)
         | CompactOp::IfICmpLt(_)
@@ -239,15 +346,16 @@ struct AnalyzedMethod {
 
 /// Performs static CFG & stack-depth analysis. Returns `None` if the method is
 /// not eligible or has any stack underflow / inconsistent merge depth.
-fn analyze_method(code: &CompactCode, arg_count: usize, returns_int: bool) -> Option<AnalyzedMethod> {
-    if arg_count > 4 || code.ops.is_empty() || code.ops.len() > MAX_JIT_OPS {
+fn analyze_method(code: &CompactCode, sig: &JitSignature) -> Option<AnalyzedMethod> {
+    if sig.wasm_arg_count() > MAX_WASM_ARGS || code.ops.is_empty() || code.ops.len() > MAX_JIT_OPS {
         return None;
     }
     let ops = code.ops.as_ref();
     let len = ops.len();
+    let returns_int = sig.returns_int;
 
     let mut has_return = false;
-    let mut max_locals = arg_count.max(4);
+    let mut max_locals = sig.params.len().max(1);
     for &op in ops {
         if !is_supported_op(op, len, returns_int) {
             return None;
@@ -256,6 +364,8 @@ fn analyze_method(code: &CompactCode, arg_count: usize, returns_int: bool) -> Op
             CompactOp::IReturn | CompactOp::Return => has_return = true,
             CompactOp::ILoad(i)
             | CompactOp::IStore(i)
+            | CompactOp::ALoad(i)
+            | CompactOp::AStore(i)
             | CompactOp::IInc(i, _)
             | CompactOp::ILoadAdd(i)
             | CompactOp::ILoadSub(i) => {
@@ -379,9 +489,9 @@ fn analyze_method(code: &CompactCode, arg_count: usize, returns_int: bool) -> Op
     })
 }
 
-/// Checks whether a `CompactCode` method is eligible for Phase 1 WASM JIT compilation.
-pub fn is_jit_eligible(code: &CompactCode, arg_count: usize, returns_int: bool) -> bool {
-    analyze_method(code, arg_count, returns_int).is_some()
+/// Checks whether a `CompactCode` method is eligible for Phase 2 WASM JIT compilation.
+pub fn is_jit_eligible(code: &CompactCode, sig: &JitSignature) -> bool {
+    analyze_method(code, sig).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +513,21 @@ fn write_uleb128(out: &mut Vec<u8>, mut val: u32) {
 }
 
 fn write_sleb128(out: &mut Vec<u8>, mut val: i32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+        if !done {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if done {
+            break;
+        }
+    }
+}
+
+fn write_sleb128_i64(out: &mut Vec<u8>, mut val: i64) {
     loop {
         let mut byte = (val & 0x7F) as u8;
         val >>= 7;
@@ -442,33 +567,124 @@ fn emit_i32_const(body: &mut Vec<u8>, val: i32) {
 }
 
 #[inline]
+fn emit_i64_const(body: &mut Vec<u8>, val: i64) {
+    body.push(0x42);
+    write_sleb128_i64(body, val);
+}
+
+#[inline]
+fn emit_return_deopt(body: &mut Vec<u8>) {
+    emit_i64_const(body, JIT_DEOPT_SENTINEL);
+    body.push(0x0F); // return
+}
+
+#[inline]
 fn emit_br(body: &mut Vec<u8>, depth: u32) {
     body.push(0x0C);
     write_uleb128(body, depth);
 }
 
-/// Emits a 100% valid WebAssembly MVP binary module exporting `"run"` with signature
-/// `(param i32 i32 i32 i32) (result i32)`.
-pub fn emit_wasm_module(
-    code: &CompactCode,
-    arg_count: usize,
-    returns_int: bool,
-) -> Option<Vec<u8>> {
-    let analyzed = analyze_method(code, arg_count, returns_int)?;
+/// Emits code that resolves `arr_id` (in `id_local`) against the active array parameters
+/// matching `expected_kind` (or any array if `None`).
+///
+/// On match: sets `out_ptr_local` (if `Some`) and `out_len_local`.
+/// On mismatch or null (`arr_id == 0`): returns `JIT_DEOPT_SENTINEL` immediately.
+fn emit_resolve_array(
+    expr: &mut Vec<u8>,
+    id_local: u32,
+    arr_kinds: &[Option<JitParamKind>; 3],
+    expected_kind: Option<JitParamKind>,
+    arr_ptr_base: u32,
+    arr_len_base: u32,
+    out_ptr_local: Option<u32>,
+    out_len_local: u32,
+) {
+    let mut matched_ids: [usize; 3] = [0; 3];
+    let mut matched_count = 0usize;
+    for (idx, kind_opt) in arr_kinds.iter().enumerate() {
+        if let Some(k) = kind_opt {
+            if expected_kind.is_none() || expected_kind == Some(*k) {
+                matched_ids[matched_count] = idx;
+                matched_count += 1;
+            }
+        }
+    }
+    if matched_count == 0 {
+        emit_return_deopt(expr);
+        return;
+    }
+
+    // Nested if/else chain checking arr_id == (idx + 1).
+    for &arr_idx in &matched_ids[..matched_count] {
+        emit_local_get(expr, id_local);
+        emit_i32_const(expr, (arr_idx + 1) as i32);
+        expr.push(0x46); // i32.eq
+        expr.push(0x04); // if (void)
+        expr.push(0x40);
+        if let Some(ptr_dst) = out_ptr_local {
+            emit_local_get(expr, arr_ptr_base + arr_idx as u32);
+            emit_local_set(expr, ptr_dst);
+        }
+        emit_local_get(expr, arr_len_base + arr_idx as u32);
+        emit_local_set(expr, out_len_local);
+        expr.push(0x05); // else
+    }
+    // None of the valid array IDs matched (null or wrong type) -> deopt.
+    emit_return_deopt(expr);
+    for _ in 0..matched_count {
+        expr.push(0x0B); // end if
+    }
+}
+
+/// Emits a 100% valid WebAssembly MVP binary module importing `("env", "memory")` and
+/// exporting `"run"` with signature `(param i32 i32 i32 i32 i32 i32) (result i64)`.
+pub fn emit_wasm_module(code: &CompactCode, sig: &JitSignature) -> Option<Vec<u8>> {
+    let analyzed = analyze_method(code, sig)?;
     let ops = code.ops.as_ref();
     let len = ops.len();
 
-    let num_jvm_locals = analyzed.max_locals as u32; // >= 4
-    let stack_base = num_jvm_locals;
+    let wasm_param_count = MAX_WASM_ARGS as u32; // 6
+    let jvm_local_base = wasm_param_count;
+    let num_jvm_locals = analyzed.max_locals as u32;
+    let stack_base = jvm_local_base + num_jvm_locals;
     let pc_local = stack_base + analyzed.max_stack as u32;
     let tmp_local = pc_local + 1;
-    let total_locals = tmp_local + 1;
-    let extra_locals = total_locals - 4; // params 0..4 are the first 4 locals
+    let tmp2_local = pc_local + 2;
+    let arr_ptr_base = pc_local + 3; // 3 slots for up to 3 array args
+    let arr_len_base = arr_ptr_base + 3; // 3 slots for up to 3 array args
+    let total_locals = arr_len_base + 3;
+    let extra_locals = total_locals - wasm_param_count;
 
     let num_blocks = analyzed.blocks.len();
 
     // Build function body instructions.
-    let mut expr = Vec::with_capacity(ops.len() * 8 + num_blocks * 12);
+    let mut expr = Vec::with_capacity(ops.len() * 10 + num_blocks * 12);
+
+    // Prologue: unpack 6 WASM i32 params into JVM locals and array (ptr, len) registers.
+    let mut arr_kinds: [Option<JitParamKind>; 3] = [None; 3];
+    let mut wasm_p = 0u32;
+    let mut next_arr_idx = 0usize;
+    for (jvm_idx, &kind) in sig.params.iter().enumerate() {
+        let dst_local = jvm_local_base + jvm_idx as u32;
+        if kind.is_array() {
+            let arr_idx = next_arr_idx;
+            next_arr_idx += 1;
+            arr_kinds[arr_idx] = Some(kind);
+            // ptr = param[wasm_p], len = param[wasm_p + 1]
+            emit_local_get(&mut expr, wasm_p);
+            emit_local_set(&mut expr, arr_ptr_base + arr_idx as u32);
+            emit_local_get(&mut expr, wasm_p + 1);
+            emit_local_set(&mut expr, arr_len_base + arr_idx as u32);
+            // Store 1-based array handle ID in the JVM local slot.
+            emit_i32_const(&mut expr, (arr_idx + 1) as i32);
+            emit_local_set(&mut expr, dst_local);
+            wasm_p += 2;
+        } else {
+            emit_local_get(&mut expr, wasm_p);
+            emit_local_set(&mut expr, dst_local);
+            wasm_p += 1;
+        }
+    }
 
     // (loop $dispatch
     expr.push(0x03);
@@ -503,6 +719,7 @@ pub fn emit_wasm_module(
             let op = ops[pc];
             let step = op_step(op);
             let s_slot = |offset: usize| stack_base + offset as u32;
+            let j_loc = |idx: u16| jvm_local_base + idx as u32;
 
             match op {
                 CompactOp::Nop => {}
@@ -510,13 +727,13 @@ pub fn emit_wasm_module(
                     emit_i32_const(&mut expr, v);
                     emit_local_set(&mut expr, s_slot(d));
                 }
-                CompactOp::ILoad(idx) => {
-                    emit_local_get(&mut expr, idx as u32);
+                CompactOp::ILoad(idx) | CompactOp::ALoad(idx) => {
+                    emit_local_get(&mut expr, j_loc(idx));
                     emit_local_set(&mut expr, s_slot(d));
                 }
-                CompactOp::IStore(idx) => {
+                CompactOp::IStore(idx) | CompactOp::AStore(idx) => {
                     emit_local_get(&mut expr, s_slot(d - 1));
-                    emit_local_set(&mut expr, idx as u32);
+                    emit_local_set(&mut expr, j_loc(idx));
                 }
                 CompactOp::Pop => {}
                 CompactOp::Dup => {
@@ -547,6 +764,48 @@ pub fn emit_wasm_module(
                     emit_local_get(&mut expr, s_slot(d - 2));
                     emit_local_get(&mut expr, s_slot(d - 1));
                     expr.push(0x6C); // i32.mul
+                    emit_local_set(&mut expr, s_slot(d - 2));
+                }
+                CompactOp::IDiv => {
+                    // Check divisor == 0 -> safe deopt (interpreter throws ArithmeticException).
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0x45); // i32.eqz
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end if
+
+                    // Check INT32_MIN / -1 -> JVM returns INT32_MIN without trapping.
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_i32_const(&mut expr, i32::MIN);
+                    expr.push(0x46); // i32.eq
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    emit_i32_const(&mut expr, -1);
+                    expr.push(0x46); // i32.eq
+                    expr.push(0x71); // i32.and
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_i32_const(&mut expr, i32::MIN);
+                    emit_local_set(&mut expr, s_slot(d - 2));
+                    expr.push(0x05); // else
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0x6D); // i32.div_s
+                    emit_local_set(&mut expr, s_slot(d - 2));
+                    expr.push(0x0B); // end if
+                }
+                CompactOp::IRem => {
+                    // Check divisor == 0 -> safe deopt. (WASM i32.rem_s(INT32_MIN, -1) == 0, no trap.)
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0x45); // i32.eqz
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end if
+
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0x6F); // i32.rem_s
                     emit_local_set(&mut expr, s_slot(d - 2));
                 }
                 CompactOp::INeg => {
@@ -592,10 +851,10 @@ pub fn emit_wasm_module(
                     emit_local_set(&mut expr, s_slot(d - 2));
                 }
                 CompactOp::IInc(idx, delta) => {
-                    emit_local_get(&mut expr, idx as u32);
+                    emit_local_get(&mut expr, j_loc(idx));
                     emit_i32_const(&mut expr, delta as i32);
                     expr.push(0x6A); // i32.add
-                    emit_local_set(&mut expr, idx as u32);
+                    emit_local_set(&mut expr, j_loc(idx));
                 }
                 CompactOp::I2B => {
                     emit_local_get(&mut expr, s_slot(d - 1));
@@ -650,13 +909,13 @@ pub fn emit_wasm_module(
                 }
                 CompactOp::ILoadAdd(idx) => {
                     emit_local_get(&mut expr, s_slot(d - 1));
-                    emit_local_get(&mut expr, idx as u32);
+                    emit_local_get(&mut expr, j_loc(idx));
                     expr.push(0x6A);
                     emit_local_set(&mut expr, s_slot(d - 1));
                 }
                 CompactOp::ILoadSub(idx) => {
                     emit_local_get(&mut expr, s_slot(d - 1));
-                    emit_local_get(&mut expr, idx as u32);
+                    emit_local_get(&mut expr, j_loc(idx));
                     expr.push(0x6B);
                     emit_local_set(&mut expr, s_slot(d - 1));
                 }
@@ -691,16 +950,120 @@ pub fn emit_wasm_module(
                     emit_local_set(&mut expr, s_slot(d - 1));
                 }
                 CompactOp::IMove(src, dst) => {
-                    emit_local_get(&mut expr, src as u32);
-                    emit_local_set(&mut expr, dst as u32);
+                    emit_local_get(&mut expr, j_loc(src));
+                    emit_local_set(&mut expr, j_loc(dst));
+                }
+                CompactOp::ArrayLength => {
+                    // Stack: [..., arr_id] -> [..., len]
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    emit_local_set(&mut expr, tmp_local);
+                    emit_resolve_array(
+                        &mut expr,
+                        tmp_local,
+                        &arr_kinds,
+                        None,
+                        arr_ptr_base,
+                        arr_len_base,
+                        None,
+                        s_slot(d - 1),
+                    );
+                }
+                CompactOp::IALoad
+                | CompactOp::BALoad
+                | CompactOp::BALoadU8
+                | CompactOp::SALoad => {
+                    // Stack: [..., arr_id, index] -> [..., val]
+                    let (expected_kind, shift, load_op, align) = match op {
+                        CompactOp::IALoad => (JitParamKind::IntArray, 2u8, 0x28u8, 2u8),
+                        CompactOp::BALoad => (JitParamKind::ByteArray, 0u8, 0x2Cu8, 0u8),
+                        CompactOp::BALoadU8 => (JitParamKind::ByteArray, 0u8, 0x2Du8, 0u8),
+                        CompactOp::SALoad => (JitParamKind::ShortArray, 1u8, 0x2Eu8, 1u8),
+                        _ => unreachable!(),
+                    };
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_local_set(&mut expr, tmp_local);
+                    emit_resolve_array(
+                        &mut expr,
+                        tmp_local,
+                        &arr_kinds,
+                        Some(expected_kind),
+                        arr_ptr_base,
+                        arr_len_base,
+                        Some(tmp_local),
+                        tmp2_local,
+                    );
+                    // Unsigned bounds check: (index as u32) >= (len as u32) -> deopt
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    emit_local_get(&mut expr, tmp2_local);
+                    expr.push(0x4F); // i32.ge_u
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end if
+
+                    // addr = ptr + (index << shift)
+                    emit_local_get(&mut expr, tmp_local);
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    if shift > 0 {
+                        emit_i32_const(&mut expr, shift as i32);
+                        expr.push(0x74); // i32.shl
+                    }
+                    expr.push(0x6A); // i32.add
+                    expr.push(load_op);
+                    expr.push(align);
+                    expr.push(0x00); // offset 0
+                    emit_local_set(&mut expr, s_slot(d - 2));
+                }
+                CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => {
+                    // Stack: [..., arr_id, index, val] -> [...]
+                    let (expected_kind, shift, store_op, align) = match op {
+                        CompactOp::IAStore => (JitParamKind::IntArray, 2u8, 0x36u8, 2u8),
+                        CompactOp::BAStore => (JitParamKind::ByteArray, 0u8, 0x3Au8, 0u8),
+                        CompactOp::SAStore => (JitParamKind::ShortArray, 1u8, 0x3Bu8, 1u8),
+                        _ => unreachable!(),
+                    };
+                    emit_local_get(&mut expr, s_slot(d - 3));
+                    emit_local_set(&mut expr, tmp_local);
+                    emit_resolve_array(
+                        &mut expr,
+                        tmp_local,
+                        &arr_kinds,
+                        Some(expected_kind),
+                        arr_ptr_base,
+                        arr_len_base,
+                        Some(tmp_local),
+                        tmp2_local,
+                    );
+                    // Unsigned bounds check: (index as u32) >= (len as u32) -> deopt
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    emit_local_get(&mut expr, tmp2_local);
+                    expr.push(0x4F); // i32.ge_u
+                    expr.push(0x04); // if (void)
+                    expr.push(0x40);
+                    emit_return_deopt(&mut expr);
+                    expr.push(0x0B); // end if
+
+                    // addr = ptr + (index << shift)
+                    emit_local_get(&mut expr, tmp_local);
+                    emit_local_get(&mut expr, s_slot(d - 2));
+                    if shift > 0 {
+                        emit_i32_const(&mut expr, shift as i32);
+                        expr.push(0x74); // i32.shl
+                    }
+                    expr.push(0x6A); // i32.add
+                    emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(store_op);
+                    expr.push(align);
+                    expr.push(0x00); // offset 0
                 }
                 CompactOp::IReturn => {
                     emit_local_get(&mut expr, s_slot(d - 1));
+                    expr.push(0xAD); // i64.extend_i32_u (upper 32 bits = 0 => OK)
                     expr.push(0x0F); // return
                     break;
                 }
                 CompactOp::Return => {
-                    emit_i32_const(&mut expr, 0);
+                    emit_i64_const(&mut expr, 0);
                     expr.push(0x0F); // return
                     break;
                 }
@@ -788,7 +1151,7 @@ pub fn emit_wasm_module(
 
             let next_pc = pc + step;
             if next_pc >= len {
-                emit_i32_const(&mut expr, 0);
+                emit_i64_const(&mut expr, 0);
                 expr.push(0x0F); // return
                 break;
             }
@@ -805,23 +1168,33 @@ pub fn emit_wasm_module(
     // Close $dispatch loop
     expr.push(0x0B);
     // Fallback return value (unreachable in practice, required by WASM validator)
-    emit_i32_const(&mut expr, 0);
+    emit_i64_const(&mut expr, 0);
     // Close function body
     expr.push(0x0B);
 
     // Assemble complete WASM binary module.
-    let mut wasm = Vec::with_capacity(64 + expr.len());
+    let mut wasm = Vec::with_capacity(96 + expr.len());
     // Magic + Version 1
     wasm.extend_from_slice(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
-    // Section 1: Type section -> 1 func type: (i32, i32, i32, i32) -> i32
+    // Section 1: Type section -> 1 func type: (i32, i32, i32, i32, i32, i32) -> i64
     let type_sec = [
         0x01, // 1 type
         0x60, // func
-        0x04, 0x7F, 0x7F, 0x7F, 0x7F, // 4 x i32 params
-        0x01, 0x7F, // 1 x i32 result
+        0x06, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, // 6 x i32 params
+        0x01, 0x7E, // 1 x i64 result
     ];
     write_section(&mut wasm, 1, &type_sec);
+
+    // Section 2: Import section -> ("env", "memory") memory min=0
+    let import_sec = [
+        0x01, // 1 import
+        0x03, b'e', b'n', b'v', // module "env"
+        0x06, b'm', b'e', b'm', b'o', b'r', b'y', // field "memory"
+        0x02, // kind: memory
+        0x00, 0x00, // limits: flags=0 (min only), min=0 pages
+    ];
+    write_section(&mut wasm, 2, &import_sec);
 
     // Section 3: Function section -> 1 function of type 0
     write_section(&mut wasm, 3, &[0x01, 0x00]);
@@ -859,19 +1232,17 @@ pub fn emit_wasm_module(
 // Lightweight Tiered JIT Profiler & Runtime Registry
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum JitEntryState {
     Profiling {
         hits: u32,
     },
     Pending {
-        arg_count: usize,
-        returns_int: bool,
+        sig: JitSignature,
     },
     Compiled {
         slot: i32,
-        arg_count: usize,
-        returns_int: bool,
+        sig: JitSignature,
     },
     Ineligible,
 }
@@ -924,31 +1295,71 @@ pub fn register_jit_slot(method_id: i32, slot: i32) {
             r.entries.insert(key, JitEntryState::Ineligible);
             return;
         }
-        if let Some(JitEntryState::Pending {
-            arg_count,
-            returns_int,
-            ..
-        }) = r.entries.get(&key).copied()
-        {
-            r.entries.insert(
-                key,
-                JitEntryState::Compiled {
-                    slot,
-                    arg_count,
-                    returns_int,
-                },
-            );
+        if let Some(JitEntryState::Pending { sig }) = r.entries.get(&key).cloned() {
+            r.entries.insert(key, JitEntryState::Compiled { slot, sig });
         }
     });
+}
+
+/// Packs JVM `frame.locals` into 6 WASM `i32` arguments according to `sig`.
+/// Returns `None` if any argument is null or has an incompatible runtime type
+/// (safe fallback to interpreter).
+#[inline]
+fn pack_jit_args(frame: &Frame, sig: &JitSignature, heap: &Heap) -> Option<[i32; MAX_WASM_ARGS]> {
+    if frame.locals.len() < sig.params.len() {
+        return None;
+    }
+    let mut args = [0i32; MAX_WASM_ARGS];
+    let mut wp = 0usize;
+    for (i, &kind) in sig.params.iter().enumerate() {
+        match kind {
+            JitParamKind::Int => match frame.locals[i] {
+                JavaValue::Int(v) => {
+                    args[wp] = v;
+                    wp += 1;
+                }
+                _ => return None,
+            },
+            JitParamKind::IntArray | JitParamKind::ByteArray | JitParamKind::ShortArray => {
+                let obj_id = match frame.locals[i] {
+                    JavaValue::Object(Some(id)) => id,
+                    _ => return None,
+                };
+                let (ptr, len) = match (kind, heap.get(obj_id)?) {
+                    (JitParamKind::IntArray, ObjectData::Array(ArrayData::Int(v))) => {
+                        (v.as_ptr() as usize, v.len())
+                    }
+                    (JitParamKind::ByteArray, ObjectData::Array(ArrayData::Byte(v))) => {
+                        (v.as_ptr() as usize, v.len())
+                    }
+                    (JitParamKind::ShortArray, ObjectData::Array(ArrayData::Short(v))) => {
+                        (v.as_ptr() as usize, v.len())
+                    }
+                    _ => return None,
+                };
+                if len > i32::MAX as usize {
+                    return None;
+                }
+                args[wp] = ptr as i32;
+                args[wp + 1] = len as i32;
+                wp += 2;
+            }
+        }
+    }
+    Some(args)
 }
 
 /// Hot-method entry hook called by the interpreter at `pc == 0`.
 ///
 /// Returns `Some(Some(val))` if a compiled `i32`-returning JIT slot executed,
 /// `Some(None)` if a compiled `void` JIT slot executed, or `None` to continue
-/// interpreting normally.
+/// interpreting normally (including on safe deoptimization).
 #[inline]
-pub fn try_execute_jit(frame: &Frame, class_loader: &ClassLoader) -> Option<Option<i32>> {
+pub fn try_execute_jit(
+    frame: &Frame,
+    class_loader: &ClassLoader,
+    heap: &mut Heap,
+) -> Option<Option<i32>> {
     let code_key = Arc::as_ptr(&frame.instructions) as usize;
 
     JIT_RUNTIME.with(|rt| {
@@ -956,25 +1367,19 @@ pub fn try_execute_jit(frame: &Frame, class_loader: &ClassLoader) -> Option<Opti
         // Fast bail-out if no host JIT caller is registered.
         let caller = r.caller?;
 
-        match r.entries.get(&code_key).copied() {
-            Some(JitEntryState::Compiled {
-                slot,
-                arg_count,
-                returns_int,
-            }) => {
-                if frame.locals.len() < arg_count {
-                    return None;
-                }
-                let mut args = [0i32; 4];
-                for (i, dst) in args.iter_mut().enumerate().take(arg_count) {
-                    match frame.locals[i] {
-                        JavaValue::Int(v) => *dst = v,
-                        _ => return None,
-                    }
-                }
+        match r.entries.get(&code_key).cloned() {
+            Some(JitEntryState::Compiled { slot, sig }) => {
+                let args = pack_jit_args(frame, &sig, heap)?;
+                let returns_int = sig.returns_int;
                 // Drop borrow before invoking external host function (re-entrancy safety).
                 drop(r);
-                let result = caller(slot, args[0], args[1], args[2], args[3]);
+                let packed = caller(slot, args[0], args[1], args[2], args[3], args[4], args[5]);
+                let status = (packed >> 32) as i32;
+                if status != 0 {
+                    // Safe deoptimization: let the interpreter execute and throw if needed.
+                    return None;
+                }
+                let result = packed as i32;
                 Some(if returns_int { Some(result) } else { None })
             }
             Some(JitEntryState::Ineligible) | Some(JitEntryState::Pending { .. }) => None,
@@ -986,29 +1391,19 @@ pub fn try_execute_jit(frame: &Frame, class_loader: &ClassLoader) -> Option<Opti
                     return None;
                 }
                 // Reached hot threshold: evaluate & compile once.
-                let Some((arg_count, returns_int)) = parse_jit_signature(&frame.descriptor) else {
+                let Some(sig) = parse_jit_signature(&frame.descriptor) else {
                     r.entries.insert(code_key, JitEntryState::Ineligible);
                     return None;
                 };
-                if frame.locals.len() < arg_count
-                    || !frame.locals[..arg_count]
-                        .iter()
-                        .all(|v| matches!(v, JavaValue::Int(_)))
-                {
+                if frame.locals.len() < sig.params.len() {
                     r.entries.insert(code_key, JitEntryState::Ineligible);
                     return None;
                 }
                 let compact = class_loader.get_or_compile_compact(&frame.instructions);
-                if let Some(wasm_bytes) = emit_wasm_module(&compact, arg_count, returns_int) {
+                if let Some(wasm_bytes) = emit_wasm_module(&compact, &sig) {
                     r.next_method_id = r.next_method_id.saturating_add(1);
                     let method_id = r.next_method_id;
-                    r.entries.insert(
-                        code_key,
-                        JitEntryState::Pending {
-                            arg_count,
-                            returns_int,
-                        },
-                    );
+                    r.entries.insert(code_key, JitEntryState::Pending { sig });
                     r.method_id_to_key.insert(method_id, code_key);
                     r.pending_jobs.push_back((method_id, wasm_bytes));
                 } else {
@@ -1066,10 +1461,30 @@ mod tests {
 
     #[test]
     fn test_parse_jit_signature() {
-        assert_eq!(parse_jit_signature("()I"), Some((0, true)));
-        assert_eq!(parse_jit_signature("(II)I"), Some((2, true)));
-        assert_eq!(parse_jit_signature("(IIII)V"), Some((4, false)));
-        assert_eq!(parse_jit_signature("(IIIII)I"), None);
+        assert_eq!(parse_jit_signature("()I"), Some(JitSignature::pure_int(0, true)));
+        assert_eq!(parse_jit_signature("(II)I"), Some(JitSignature::pure_int(2, true)));
+        assert_eq!(parse_jit_signature("(IIIIII)V"), Some(JitSignature::pure_int(6, false)));
+        assert_eq!(parse_jit_signature("(IIIIIII)I"), None);
+        assert_eq!(
+            parse_jit_signature("([II)I"),
+            Some(JitSignature {
+                params: vec![JitParamKind::IntArray, JitParamKind::Int],
+                returns_int: true,
+            })
+        );
+        assert_eq!(
+            parse_jit_signature("([B[S[I)V"),
+            Some(JitSignature {
+                params: vec![
+                    JitParamKind::ByteArray,
+                    JitParamKind::ShortArray,
+                    JitParamKind::IntArray,
+                ],
+                returns_int: false,
+            })
+        );
+        // 3 arrays (6 slots) + 1 int = 7 slots -> rejected
+        assert_eq!(parse_jit_signature("([I[I[II)V"), None);
         assert_eq!(parse_jit_signature("(Ljava/lang/String;)I"), None);
         assert_eq!(parse_jit_signature("(I)J"), None);
     }
@@ -1085,40 +1500,31 @@ mod tests {
             Instruction::IReturn,
         ];
         let compact = compile_compact(&instrs);
-        assert!(is_jit_eligible(&compact, 2, true));
+        let sig = JitSignature::pure_int(2, true);
+        assert!(is_jit_eligible(&compact, &sig));
 
-        let wasm = emit_wasm_module(&compact, 2, true).expect("should emit valid wasm");
+        let wasm = emit_wasm_module(&compact, &sig).expect("should emit valid wasm");
         assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
-        // Export "run" must be present in binary
+        // Export "run" and import "memory" must be present in binary
         assert!(wasm.windows(3).any(|w| w == b"run"));
+        assert!(wasm.windows(6).any(|w| w == b"memory"));
     }
 
     #[test]
     fn test_emit_loop_sum_1_to_n() {
         let compact = make_sum_to_n();
-        assert!(is_jit_eligible(&compact, 1, true));
-        let wasm = emit_wasm_module(&compact, 1, true).expect("should emit loop wasm");
+        let sig = JitSignature::pure_int(1, true);
+        assert!(is_jit_eligible(&compact, &sig));
+        let wasm = emit_wasm_module(&compact, &sig).expect("should emit loop wasm");
         assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
         assert!(wasm.len() > 40);
     }
 
     #[test]
-    fn test_idiv_excluded_in_phase1() {
-        let instrs = vec![
-            Instruction::ILoad(0),
-            Instruction::ILoad(1),
-            Instruction::IDiv,
-            Instruction::IReturn,
-        ];
-        let compact = compile_compact(&instrs);
-        assert!(!is_jit_eligible(&compact, 2, true));
-        assert!(emit_wasm_module(&compact, 2, true).is_none());
-    }
-
-    #[test]
     fn test_node_webassembly_validate_and_execute_if_available() {
         let compact = make_sum_to_n();
-        let wasm = emit_wasm_module(&compact, 1, true).expect("should emit loop wasm");
+        let sig = JitSignature::pure_int(1, true);
+        let wasm = emit_wasm_module(&compact, &sig).expect("should emit loop wasm");
         let bytes_csv: String = wasm
             .iter()
             .map(|b| b.to_string())
@@ -1127,10 +1533,13 @@ mod tests {
         let script = format!(
             "const b = new Uint8Array([{}]); \
              if (!WebAssembly.validate(b)) process.exit(2); \
+             const mem = new WebAssembly.Memory({{ initial: 1 }}); \
              const m = new WebAssembly.Module(b); \
-             const i = new WebAssembly.Instance(m); \
-             const r = i.exports.run(100, 0, 0, 0); \
-             if (r !== 5050) {{ console.error('got', r); process.exit(3); }}",
+             const i = new WebAssembly.Instance(m, {{ env: {{ memory: mem }} }}); \
+             const packed = i.exports.run(100, 0, 0, 0, 0, 0); \
+             const status = Number(packed >> 32n); \
+             const val = Number(BigInt.asIntN(32, packed)); \
+             if (status !== 0 || val !== 5050) {{ console.error('got', status, val); process.exit(3); }}",
             bytes_csv
         );
         if let Ok(status) = std::process::Command::new("node")
@@ -1141,6 +1550,149 @@ mod tests {
             assert!(
                 status.success(),
                 "Node WebAssembly.validate/execute failed with {:?}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_safe_idiv_and_irem_with_deopt() {
+        // int div(int a, int b) { return a / b; }
+        let div_compact = compile_compact(&[
+            Instruction::ILoad(0),
+            Instruction::ILoad(1),
+            Instruction::IDiv,
+            Instruction::IReturn,
+        ]);
+        // int rem(int a, int b) { return a % b; }
+        let rem_compact = compile_compact(&[
+            Instruction::ILoad(0),
+            Instruction::ILoad(1),
+            Instruction::IRem,
+            Instruction::IReturn,
+        ]);
+        let sig = JitSignature::pure_int(2, true);
+        let div_wasm = emit_wasm_module(&div_compact, &sig).expect("IDiv should compile");
+        let rem_wasm = emit_wasm_module(&rem_compact, &sig).expect("IRem should compile");
+
+        let div_csv: String = div_wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+        let rem_csv: String = rem_wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+
+        let script = format!(
+            "const mem = new WebAssembly.Memory({{ initial: 1 }}); \
+             const bDiv = new Uint8Array([{}]); \
+             const bRem = new Uint8Array([{}]); \
+             if (!WebAssembly.validate(bDiv) || !WebAssembly.validate(bRem)) process.exit(2); \
+             const fDiv = new WebAssembly.Instance(new WebAssembly.Module(bDiv), {{ env: {{ memory: mem }} }}).exports.run; \
+             const fRem = new WebAssembly.Instance(new WebAssembly.Module(bRem), {{ env: {{ memory: mem }} }}).exports.run; \
+             const unpack = (p) => [Number(p >> 32n), Number(BigInt.asIntN(32, p))]; \
+             // Normal division & remainder \
+             let [s, v] = unpack(fDiv(42, 5, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 8) process.exit(3); \
+             [s, v] = unpack(fRem(42, 5, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 2) process.exit(4); \
+             // Division by zero -> deopt (status=1), NO trap \
+             [s, v] = unpack(fDiv(42, 0, 0, 0, 0, 0)); \
+             if (s !== 1) process.exit(5); \
+             [s, v] = unpack(fRem(42, 0, 0, 0, 0, 0)); \
+             if (s !== 1) process.exit(6); \
+             // INT32_MIN / -1 -> INT32_MIN (status=0), NO trap \
+             [s, v] = unpack(fDiv(-2147483648, -1, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== -2147483648) process.exit(7); \
+             [s, v] = unpack(fRem(-2147483648, -1, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 0) process.exit(8);",
+            div_csv, rem_csv
+        );
+        if let Ok(status) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .status()
+        {
+            assert!(
+                status.success(),
+                "Node safe IDiv/IRem test failed with {:?}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_int_array_loop_and_bounds_deopt() {
+        // int sumAndDouble(int[] arr, int count) {
+        //   int sum = 0; // local 2
+        //   int i = 0;   // local 3
+        //   while (i < count) {
+        //     int v = arr[i];
+        //     sum += v;
+        //     arr[i] = v * 2;
+        //     i++;
+        //   }
+        //   return sum + arr.length;
+        // }
+        let loop_instrs = vec![
+            Instruction::IConst(0),                  // 0
+            Instruction::IStore(2),                  // 1: sum = 0
+            Instruction::IConst(0),                  // 2
+            Instruction::IStore(3),                  // 3: i = 0
+            Instruction::ILoad(3),                   // 4: loop: i
+            Instruction::ILoad(1),                   // 5: count
+            Instruction::IfICmpGe(23),               // 6: if i >= count goto 23
+            Instruction::ALoad(0),                   // 7: arr
+            Instruction::ILoad(3),                   // 8: i
+            Instruction::IALoad,                     // 9: v = arr[i]
+            Instruction::IStore(4),                  // 10: local4 = v
+            Instruction::ILoad(2),                   // 11: sum
+            Instruction::ILoad(4),                   // 12: v
+            Instruction::IAdd,                       // 13: sum + v
+            Instruction::IStore(2),                  // 14: sum = sum + v
+            Instruction::ALoad(0),                   // 15: arr
+            Instruction::ILoad(3),                   // 16: i
+            Instruction::ILoad(4),                   // 17: v
+            Instruction::IConst(2),                  // 18: 2
+            Instruction::IMul,                       // 19: v * 2
+            Instruction::IAStore,                    // 20: arr[i] = v * 2
+            Instruction::IInc {
+                index: 3,
+                const_val: 1,
+            }, // 21: i++
+            Instruction::Goto(4),                    // 22: goto loop
+            Instruction::ILoad(2),                   // 23: sum
+            Instruction::ALoad(0),                   // 24: arr
+            Instruction::ArrayLength,                // 25: arr.length
+            Instruction::IAdd,                       // 26: sum + arr.length
+            Instruction::IReturn,                    // 27: return
+        ];
+        let compact = compile_compact(&loop_instrs);
+        let sig = parse_jit_signature("([II)I").expect("([II)I should parse");
+        assert!(is_jit_eligible(&compact, &sig));
+        let wasm = emit_wasm_module(&compact, &sig).expect("int[] loop should compile");
+        let csv: String = wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+
+        let script = format!(
+            "const b = new Uint8Array([{}]); \
+             if (!WebAssembly.validate(b)) process.exit(2); \
+             const mem = new WebAssembly.Memory({{ initial: 1 }}); \
+             const view = new Int32Array(mem.buffer); \
+             // Place int[4] = [10, 20, 30, 40] at byte offset 64 (index 16) \
+             view[16] = 10; view[17] = 20; view[18] = 30; view[19] = 40; \
+             const run = new WebAssembly.Instance(new WebAssembly.Module(b), {{ env: {{ memory: mem }} }}).exports.run; \
+             const unpack = (p) => [Number(p >> 32n), Number(BigInt.asIntN(32, p))]; \
+             let [s, v] = unpack(run(64, 4, 4, 0, 0, 0)); \
+             if (s !== 0 || v !== 104) {{ console.error('bad sum', s, v); process.exit(3); }} \
+             if (view[16] !== 20 || view[17] !== 40 || view[18] !== 60 || view[19] !== 80) process.exit(4); \
+             // Out-of-bounds count=5 -> safe deopt (status=1), NO trap \
+             [s, v] = unpack(run(64, 4, 5, 0, 0, 0)); \
+             if (s !== 1) {{ console.error('expected deopt', s, v); process.exit(5); }}",
+            csv
+        );
+        if let Ok(status) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .status()
+        {
+            assert!(
+                status.success(),
+                "Node int[] array loop & bounds deopt test failed with {:?}",
                 status
             );
         }
