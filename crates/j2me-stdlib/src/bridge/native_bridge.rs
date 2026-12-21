@@ -740,7 +740,9 @@ impl NativeBridge {
         }
 
         // Targeted fallbacks for remaining JSR-179 & M3G Image.getReferences callers
-        if cls == "javax/microedition/location/LocationProvider" && method_name == "getInstance" {
+        if cls == "javax/microedition/location/LocationProvider"
+            && matches!(method_name, "getInstance" | "getLastKnownLocation")
+        {
             return Ok(Some(JavaValue::NULL));
         }
         if cls == "javax/microedition/lcdui/Image"

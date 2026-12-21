@@ -1069,9 +1069,11 @@ impl NativeBridge {
                 }
                 "<init>" | "setupCamera" | "setTexture" | "render" | "bindTarget"
                 | "releaseTarget" | "clear" | "loadIdentity" | "pushMatrix" | "popMatrix"
-                | "scale" | "translate" | "rotate" | "frustum" | "ortho" | "viewport"
-                | "vertexPointer" | "vertexPointerub" | "colorPointer" | "texCoordPointer" | "drawElements"
-                | "drawArrays" | "bindTexture" | "color4ub" | "clearColor" | "blit" => {
+                | "scale" | "scalexi" | "translate" | "translatexi" | "rotate" | "rotatexi"
+                | "frustum" | "frustumxi" | "ortho" | "viewport" | "cullFace" | "setupBuffers"
+                | "vertexPointer" | "vertexPointerub" | "colorPointer" | "texCoordPointer"
+                | "texCoordPointerub" | "drawElements" | "drawElementsub" | "drawArrays"
+                | "bindTexture" | "color4ub" | "clearColor" | "clearColor4ub" | "blit" => {
                     return Some(Ok(None));
                 }
                 _ => {}
