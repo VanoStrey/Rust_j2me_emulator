@@ -346,7 +346,11 @@ impl Heap {
 
     pub fn set_field(&mut self, id: ObjectId, field_name: &str, val: JavaValue) {
         if let Some(ObjectData::Instance(inst)) = self.get_mut(id) {
-            inst.fields.insert(field_name.to_string(), val);
+            if let Some(existing) = inst.fields.get_mut(field_name) {
+                *existing = val;
+            } else {
+                inst.fields.insert(field_name.to_string(), val);
+            }
         }
     }
 

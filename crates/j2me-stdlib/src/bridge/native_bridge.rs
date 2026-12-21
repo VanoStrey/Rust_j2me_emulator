@@ -367,20 +367,67 @@ impl NativeBridge {
         }
         if class_name == "java/lang/String" {
             if let Some(obj_id) = receiver {
-                if let Some(ObjectData::String(s)) = heap.get(obj_id) {
-                    match method_name {
-                        "length" if args.is_empty() => {
+                match method_name {
+                    "length" if args.is_empty() => {
+                        if let Some(ObjectData::String(s)) = heap.get(obj_id) {
                             return Some(Ok(Some(JavaValue::Int(s.encode_utf16().count() as i32))));
                         }
-                        "hashCode" if args.is_empty() => {
+                    }
+                    "isEmpty" if args.is_empty() => {
+                        if let Some(ObjectData::String(s)) = heap.get(obj_id) {
+                            return Some(Ok(Some(JavaValue::Int(if s.is_empty() { 1 } else { 0 }))));
+                        }
+                    }
+                    "hashCode" if args.is_empty() => {
+                        if let Some(ObjectData::String(s)) = heap.get(obj_id) {
                             let mut h: i32 = 0;
                             for u in s.encode_utf16() {
                                 h = h.wrapping_mul(31).wrapping_add(u as i32);
                             }
                             return Some(Ok(Some(JavaValue::Int(h))));
                         }
-                        _ => {}
                     }
+                    "charAt" if args.len() == 1 && descriptor == "(I)C" => {
+                        if let (Some(ObjectData::String(s)), Ok(idx)) =
+                            (heap.get(obj_id), args[0].as_int())
+                        {
+                            if idx >= 0 {
+                                if let Some(u) = s.encode_utf16().nth(idx as usize) {
+                                    return Some(Ok(Some(JavaValue::Int(u as i32))));
+                                }
+                            }
+                        }
+                    }
+                    "equals" if args.len() == 1 && descriptor == "(Ljava/lang/Object;)Z" => {
+                        if let Some(ObjectData::String(s1)) = heap.get(obj_id) {
+                            let eq = match args[0] {
+                                JavaValue::Object(Some(other_id)) if other_id == obj_id => true,
+                                JavaValue::Object(Some(other_id)) => matches!(
+                                    heap.get(other_id),
+                                    Some(ObjectData::String(s2)) if s1 == s2
+                                ),
+                                _ => false,
+                            };
+                            return Some(Ok(Some(JavaValue::Int(if eq { 1 } else { 0 }))));
+                        }
+                    }
+                    "indexOf" if args.len() == 1 && descriptor == "(I)I" => {
+                        if let (Some(ObjectData::String(s)), Ok(ch)) =
+                            (heap.get(obj_id), args[0].as_int())
+                        {
+                            if (0..=0xFFFF).contains(&ch) {
+                                let target = ch as u16;
+                                let pos = s
+                                    .encode_utf16()
+                                    .position(|u| u == target)
+                                    .map(|i| i as i32)
+                                    .unwrap_or(-1);
+                                return Some(Ok(Some(JavaValue::Int(pos))));
+                            }
+                            return Some(Ok(Some(JavaValue::Int(-1))));
+                        }
+                    }
+                    _ => {}
                 }
             }
             return None;
@@ -388,8 +435,8 @@ impl NativeBridge {
         if class_name == "java/io/DataInputStream" {
             match method_name {
                 "read" if args.is_empty() => {
-                    return match Self::data_stream_read_u8(heap, receiver) {
-                        Ok(val) => Some(Ok(Some(JavaValue::Int(val as i32)))),
+                    return match Self::data_stream_read_bytes::<1>(heap, receiver) {
+                        Ok([val]) => Some(Ok(Some(JavaValue::Int(val as i32)))),
                         Err(e) if e.contains("java/io/EOFException") => {
                             Some(Ok(Some(JavaValue::Int(-1))))
                         }
@@ -398,53 +445,45 @@ impl NativeBridge {
                 }
                 "readByte" if args.is_empty() => {
                     return Some(
-                        Self::data_stream_read_u8(heap, receiver)
-                            .map(|b| Some(JavaValue::Int(b as i8 as i32))),
+                        Self::data_stream_read_bytes::<1>(heap, receiver)
+                            .map(|[b]| Some(JavaValue::Int(b as i8 as i32))),
                     );
                 }
                 "readUnsignedByte" if args.is_empty() => {
                     return Some(
-                        Self::data_stream_read_u8(heap, receiver)
-                            .map(|b| Some(JavaValue::Int(b as i32))),
+                        Self::data_stream_read_bytes::<1>(heap, receiver)
+                            .map(|[b]| Some(JavaValue::Int(b as i32))),
                     );
                 }
                 "readBoolean" if args.is_empty() => {
                     return Some(
-                        Self::data_stream_read_u8(heap, receiver)
-                            .map(|b| Some(JavaValue::Int(if b != 0 { 1 } else { 0 }))),
+                        Self::data_stream_read_bytes::<1>(heap, receiver)
+                            .map(|[b]| Some(JavaValue::Int(if b != 0 { 1 } else { 0 }))),
                     );
                 }
                 "readShort" if args.is_empty() => {
-                    let b1 = match Self::data_stream_read_u8(heap, receiver) {
-                        Ok(v) => v as u16,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    let b2 = match Self::data_stream_read_u8(heap, receiver) {
-                        Ok(v) => v as u16,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    return Some(Ok(Some(JavaValue::Int(((b1 << 8) | b2) as i16 as i32))));
+                    return Some(
+                        Self::data_stream_read_bytes::<2>(heap, receiver)
+                            .map(|bs| Some(JavaValue::Int(i16::from_be_bytes(bs) as i32))),
+                    );
                 }
                 "readUnsignedShort" | "readChar" if args.is_empty() => {
-                    let b1 = match Self::data_stream_read_u8(heap, receiver) {
-                        Ok(v) => v as u32,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    let b2 = match Self::data_stream_read_u8(heap, receiver) {
-                        Ok(v) => v as u32,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    return Some(Ok(Some(JavaValue::Int(((b1 << 8) | b2) as i32))));
+                    return Some(
+                        Self::data_stream_read_bytes::<2>(heap, receiver)
+                            .map(|bs| Some(JavaValue::Int(u16::from_be_bytes(bs) as i32))),
+                    );
                 }
                 "readInt" if args.is_empty() => {
-                    let mut val = 0u32;
-                    for _ in 0..4 {
-                        match Self::data_stream_read_u8(heap, receiver) {
-                            Ok(v) => val = (val << 8) | (v as u32),
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-                    return Some(Ok(Some(JavaValue::Int(val as i32))));
+                    return Some(
+                        Self::data_stream_read_bytes::<4>(heap, receiver)
+                            .map(|bs| Some(JavaValue::Int(i32::from_be_bytes(bs)))),
+                    );
+                }
+                "readLong" if args.is_empty() => {
+                    return Some(
+                        Self::data_stream_read_bytes::<8>(heap, receiver)
+                            .map(|bs| Some(JavaValue::Long(i64::from_be_bytes(bs)))),
+                    );
                 }
                 _ => return None,
             }
@@ -1361,7 +1400,13 @@ impl NativeBridge {
         Some(out_bytes)
     }
 
-    pub(in crate::bridge) fn data_stream_read_u8(heap: &mut Heap, dis_id: Option<ObjectId>) -> Result<u8, String> {
+    /// Reads `N` big-endian bytes from a `DataInputStream` with a single stream/field resolution
+    /// (avoids 2×/4×/8× redundant heap & HashMap lookups for `readShort`/`readInt`/`readLong`).
+    #[inline]
+    pub(in crate::bridge) fn data_stream_read_bytes<const N: usize>(
+        heap: &mut Heap,
+        dis_id: Option<ObjectId>,
+    ) -> Result<[u8; N], String> {
         let r = match dis_id {
             Some(id) => id,
             None => {
@@ -1387,19 +1432,95 @@ impl NativeBridge {
         let pos = heap.get_field(in_stream, "pos").as_int().unwrap_or(0);
         let count = heap.get_field(in_stream, "count").as_int().unwrap_or(0);
 
-        if pos >= count {
+        if pos < 0 || pos.saturating_add(N as i32) > count {
             let exc_id = heap.alloc_instance("java/io/EOFException");
             return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
         }
 
+        let start = pos as usize;
+        let end = start + N;
+        let mut out = [0u8; N];
         if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(buf_id) {
-            let val = b[pos as usize] as u8;
-            heap.set_field(in_stream, "pos", JavaValue::Int(pos + 1));
-            return Ok(val);
+            if end > b.len() {
+                let exc_id = heap.alloc_instance("java/io/EOFException");
+                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+            }
+            for (dst, &src) in out.iter_mut().zip(&b[start..end]) {
+                *dst = src as u8;
+            }
+            heap.set_field(in_stream, "pos", JavaValue::Int(pos + N as i32));
+            return Ok(out);
         }
 
         let exc_id = heap.alloc_instance("java/io/IOException");
         Err(format!("EXC:java/io/IOException:{}", exc_id.0))
+    }
+
+    /// Reads `len` bytes from a `DataInputStream` in a single stream/field lookup.
+    pub(in crate::bridge) fn data_stream_read_vec(
+        heap: &mut Heap,
+        dis_id: Option<ObjectId>,
+        len: usize,
+    ) -> Result<Vec<u8>, String> {
+        let r = match dis_id {
+            Some(id) => id,
+            None => {
+                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
+                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
+            }
+        };
+        let inner_id = match heap.get_field(r, "in").as_object().ok().flatten() {
+            Some(id) => id,
+            None => {
+                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
+                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
+            }
+        };
+        let in_stream = Self::resolve_stream_source(heap, inner_id);
+        let buf_id = match heap.get_field(in_stream, "buf").as_object().ok().flatten() {
+            Some(id) => id,
+            None => {
+                let exc_id = heap.alloc_instance("java/io/IOException");
+                return Err(format!("EXC:java/io/IOException:{}", exc_id.0));
+            }
+        };
+        let pos = heap.get_field(in_stream, "pos").as_int().unwrap_or(0);
+        let count = heap.get_field(in_stream, "count").as_int().unwrap_or(0);
+
+        let len_i32 = match i32::try_from(len) {
+            Ok(v) => v,
+            Err(_) => {
+                let exc_id = heap.alloc_instance("java/io/EOFException");
+                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+            }
+        };
+        if pos < 0 || pos.saturating_add(len_i32) > count {
+            let exc_id = heap.alloc_instance("java/io/EOFException");
+            return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+        }
+
+        let start = pos as usize;
+        let end = start + len;
+        if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(buf_id) {
+            if end > b.len() {
+                let exc_id = heap.alloc_instance("java/io/EOFException");
+                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+            }
+            let out: Vec<u8> = b[start..end].iter().map(|&v| v as u8).collect();
+            heap.set_field(in_stream, "pos", JavaValue::Int(pos + len_i32));
+            return Ok(out);
+        }
+
+        let exc_id = heap.alloc_instance("java/io/IOException");
+        Err(format!("EXC:java/io/IOException:{}", exc_id.0))
+    }
+
+    #[inline]
+    pub(in crate::bridge) fn data_stream_read_u8(
+        heap: &mut Heap,
+        dis_id: Option<ObjectId>,
+    ) -> Result<u8, String> {
+        Self::data_stream_read_bytes::<1>(heap, dis_id).map(|[b]| b)
     }
 
     pub(in crate::bridge) fn stream_read_bytes(

@@ -317,69 +317,44 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::Int(b as i32))));
                 }
                 "readShort" => {
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u16;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u16;
-                    let val = ((b1 << 8) | b2) as i16 as i32;
-                    return Some(Ok(Some(JavaValue::Int(val))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<2>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Int(i16::from_be_bytes(bs) as i32))));
                 }
                 "readUnsignedShort" => {
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let val = (b1 << 8) | b2;
-                    return Some(Ok(Some(JavaValue::Int(val as i32))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<2>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Int(u16::from_be_bytes(bs) as i32))));
                 }
                 "readInt" => {
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b3 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b4 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let val = ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4) as i32;
-                    return Some(Ok(Some(JavaValue::Int(val))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<4>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Int(i32::from_be_bytes(bs)))));
                 }
                 "readLong" => {
-                    let mut bytes = [0u8; 8];
-                    for b in &mut bytes {
-                        *b = try_io!(Self::data_stream_read_u8(heap, receiver));
-                    }
-                    let val = i64::from_be_bytes(bytes);
-                    return Some(Ok(Some(JavaValue::Long(val))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<8>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Long(i64::from_be_bytes(bs)))));
                 }
                 "readFloat" => {
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b3 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b4 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let bits = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
-                    return Some(Ok(Some(JavaValue::Float(f32::from_bits(bits)))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<4>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Float(f32::from_bits(u32::from_be_bytes(bs))))));
                 }
                 "readDouble" => {
-                    let mut bytes = [0u8; 8];
-                    for b in &mut bytes {
-                        *b = try_io!(Self::data_stream_read_u8(heap, receiver));
-                    }
-                    let bits = u64::from_be_bytes(bytes);
-                    return Some(Ok(Some(JavaValue::Double(f64::from_bits(bits)))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<8>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Double(f64::from_bits(u64::from_be_bytes(bs))))));
                 }
                 "readBoolean" => {
-                    let b = try_io!(Self::data_stream_read_u8(heap, receiver));
+                    let [b] = try_io!(Self::data_stream_read_bytes::<1>(heap, receiver));
                     return Some(Ok(Some(JavaValue::Int(if b != 0 { 1 } else { 0 }))));
                 }
                 "readChar" => {
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, receiver)) as u32;
-                    return Some(Ok(Some(JavaValue::Int(((b1 << 8) | b2) as i32))));
+                    let bs = try_io!(Self::data_stream_read_bytes::<2>(heap, receiver));
+                    return Some(Ok(Some(JavaValue::Int(u16::from_be_bytes(bs) as i32))));
                 }
                 "readUTF" => {
                     // Handles both instance `dis.readUTF()` and static `DataInputStream.readUTF(DataInput in)`
                     let target = receiver
                         .or_else(|| args.first().and_then(|v| v.as_object().ok()).flatten());
-                    let b1 = try_io!(Self::data_stream_read_u8(heap, target)) as usize;
-                    let b2 = try_io!(Self::data_stream_read_u8(heap, target)) as usize;
-                    let utflen = (b1 << 8) | b2;
-                    let mut buf = Vec::with_capacity(utflen);
-                    for _ in 0..utflen {
-                        buf.push(try_io!(Self::data_stream_read_u8(heap, target)));
-                    }
+                    let len_bs = try_io!(Self::data_stream_read_bytes::<2>(heap, target));
+                    let utflen = u16::from_be_bytes(len_bs) as usize;
+                    let buf = try_io!(Self::data_stream_read_vec(heap, target, utflen));
                     match Self::decode_modified_utf8(&buf) {
                         Ok(s) => {
                             let sid = heap.alloc_string(&s);
