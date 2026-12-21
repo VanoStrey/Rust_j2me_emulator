@@ -179,7 +179,15 @@ fn try_gow_fire_shader(
     }
 
     // Loop 2 (bytecode 289-352): map fire intensity bytes through palette `e.R` into `e.is`.
-    let mut fire_copy = vec![0i8; total];
+    // Zero-allocation stack buffer for standard 240x140 (33.6 KB) to eliminate per-frame heap churn.
+    let mut stack_buf = [0i8; 240 * 140];
+    let mut heap_buf: Vec<i8>;
+    let fire_copy: &mut [i8] = if total <= stack_buf.len() {
+        &mut stack_buf[..total]
+    } else {
+        heap_buf = vec![0i8; total];
+        &mut heap_buf[..total]
+    };
     if let Some(ObjectData::Array(ArrayData::Byte(ir))) = heap.get(ir_ref) {
         fire_copy.copy_from_slice(&ir[..total]);
     } else {
