@@ -218,7 +218,7 @@ impl Interpreter {
             usize,
             usize,
             Arc<Vec<Instruction>>,
-            Arc<[super::compact_code::CompactOp]>,
+            Option<Arc<super::compact_code::CompactMethod>>,
         )> = None;
 
         macro_rules! ensure_clinit {
@@ -281,32 +281,127 @@ impl Interpreter {
             let cache_hit = matches!(&cached_code, Some((len, p, _, _)) if *len == stack_len && *p == ptr);
             if !cache_hit {
                 let compact = if !O::ENABLED {
-                    class_loader.get_or_compile_compact(&frame.instructions)
+                    Some(class_loader.get_or_compile_compact(&frame.instructions))
                 } else {
-                    Arc::from([])
+                    None
                 };
                 cached_code = Some((stack_len, ptr, Arc::clone(&frame.instructions), compact));
             }
-            let Some((_, _, arc_instrs, compact_arc)) = cached_code.as_ref() else {
+            let Some((_, _, arc_instrs, compact_opt)) = cached_code.as_ref() else {
                 return StepResult::Error("Missing cached code".to_string());
             };
 
             // Fast 8-byte CompactOp inner loop (10× smaller L1 cache footprint than 80-byte Instruction).
             // Runs directly with `pc`, `frame`, and `exec_guard.val` in CPU registers.
             let mut pc = pc;
-            if !O::ENABLED && !compact_arc.is_empty() {
-                use super::compact_code::CompactOp;
-                let ops = compact_arc.as_ref();
-                let mut hit_fallback = false;
-                while exec_guard.val < max_instructions {
-                    let Some(&op) = ops.get(pc) else {
-                        break;
-                    };
-                    match op {
-                        CompactOp::Fallback => {
-                            hit_fallback = true;
+            if !O::ENABLED {
+                if let Some(compact_method) = compact_opt.as_ref() {
+                    use super::compact_code::CompactOp;
+                    let ops = compact_method.ops.as_ref();
+                    let field_refs = compact_method.field_refs.as_ref();
+                    let mut hit_fallback = false;
+                    while exec_guard.val < max_instructions {
+                        let Some(&op) = ops.get(pc) else {
                             break;
-                        }
+                        };
+                        match op {
+                            CompactOp::Fallback => {
+                                hit_fallback = true;
+                                break;
+                            }
+                            CompactOp::MathMaxI => {
+                                let b = pop_val!(frame.pop_int());
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.max(b)));
+                                pc += 1;
+                                exec_guard.val += 1;
+                            }
+                            CompactOp::MathMinI => {
+                                let b = pop_val!(frame.pop_int());
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.min(b)));
+                                pc += 1;
+                                exec_guard.val += 1;
+                            }
+                            CompactOp::MathAbsI => {
+                                let a = pop_val!(frame.pop_int());
+                                frame.push(JavaValue::Int(a.wrapping_abs()));
+                                pc += 1;
+                                exec_guard.val += 1;
+                            }
+                            CompactOp::GetField(fidx) => {
+                                let Some(fref) = field_refs.get(fidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let Some(JavaValue::Object(Some(obj_ref))) =
+                                    frame.stack.last().copied()
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let slot_opt = match fref.cached_slot() {
+                                    Some(s) => s,
+                                    None => {
+                                        let s = class_loader.resolve_field_slot(
+                                            &fref.class_name,
+                                            &fref.field_name,
+                                            &fref.descriptor,
+                                        );
+                                        fref.store_slot(s);
+                                        s
+                                    }
+                                };
+                                if let Some(slot) = slot_opt {
+                                    if let Some(v) = heap.get_field_slot(obj_ref, slot) {
+                                        *frame.stack.last_mut().unwrap() = v;
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
+                                hit_fallback = true;
+                                break;
+                            }
+                            CompactOp::PutField(fidx) => {
+                                let s_len = frame.stack.len();
+                                if s_len < 2 {
+                                    hit_fallback = true;
+                                    break;
+                                }
+                                let Some(fref) = field_refs.get(fidx as usize) else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let (JavaValue::Object(Some(obj_ref)), val) =
+                                    (frame.stack[s_len - 2], frame.stack[s_len - 1])
+                                else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let slot_opt = match fref.cached_slot() {
+                                    Some(s) => s,
+                                    None => {
+                                        let s = class_loader.resolve_field_slot(
+                                            &fref.class_name,
+                                            &fref.field_name,
+                                            &fref.descriptor,
+                                        );
+                                        fref.store_slot(s);
+                                        s
+                                    }
+                                };
+                                if let Some(slot) = slot_opt {
+                                    if heap.set_field_slot(obj_ref, slot, val) {
+                                        frame.stack.truncate(s_len - 2);
+                                        pc += 1;
+                                        exec_guard.val += 1;
+                                        continue;
+                                    }
+                                }
+                                hit_fallback = true;
+                                break;
+                            }
                         CompactOp::Nop => {
                             pc += 1;
                             exec_guard.val += 1;
@@ -681,11 +776,14 @@ impl Interpreter {
                         }
                     }
                 }
-                if !hit_fallback {
-                    frame.pc = pc;
-                    continue;
+                    if !hit_fallback {
+                        frame.pc = pc;
+                        continue;
+                    }
+                    frame.pc = pc + 1;
+                } else {
+                    frame.pc = pc + 1;
                 }
-                frame.pc = pc + 1;
             } else {
                 frame.pc = pc + 1;
             }

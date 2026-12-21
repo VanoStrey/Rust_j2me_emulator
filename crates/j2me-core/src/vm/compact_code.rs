@@ -1,15 +1,67 @@
-//! Compact 8-byte `Copy` bytecode fast-path representation.
+//! Compact 8-byte `Copy` bytecode fast-path representation with inline field caching.
 //!
 //! `Instruction` is 80 bytes (non-`Copy`) because it embeds `String`/`Vec` payloads
 //! for field/method/switch metadata. On budget ARM Cortex-A55 CPUs (32 KiB L1 D-cache),
 //! scanning 80-byte instructions thrashes the cache.
 //!
-//! `CompactOp` packs the hottest register/stack/ALU/branch/array opcodes into exactly
-//! **8 bytes** (`Copy`), giving **10× better L1 cache density**. Any opcode that can
-//! change the call stack, trigger `<clinit>`, allocate objects, or invoke native methods
-//! compiles to `CompactOp::Fallback` and executes the exact original `Instruction` arm.
+//! `CompactOp` packs the hottest register/stack/ALU/branch/array/field/math opcodes
+//! into exactly **8 bytes** (`Copy`), giving **10× better L1 cache density**.
+//! `GetField`/`PutField` use a monomorphic inline cache (`Cell<Option<FieldSlot>>`)
+//! so repeated field accesses hit a flat O(1) `Vec` slot without hashing or leaving
+//! the inner loop.
 
 use super::instruction::Instruction;
+use super::symbol::FieldSlot;
+use std::cell::Cell;
+
+#[derive(Debug, Clone)]
+pub struct CompactFieldRef {
+    pub class_name: String,
+    pub field_name: String,
+    pub descriptor: String,
+    /// Monomorphic inline cache storing the resolved flat `FieldSlot` on first hit.
+    /// `u32::MAX` sentinel = unresolved; `u32::MAX - 1` = known non-slot (fallback);
+    /// otherwise `FieldSlot(v)`.
+    cached_slot: Cell<u32>,
+}
+
+const SLOT_UNRESOLVED: u32 = u32::MAX;
+const SLOT_NO_FLAT: u32 = u32::MAX - 1;
+
+impl CompactFieldRef {
+    pub fn new(class_name: String, field_name: String, descriptor: String) -> Self {
+        Self {
+            class_name,
+            field_name,
+            descriptor,
+            cached_slot: Cell::new(SLOT_UNRESOLVED),
+        }
+    }
+
+    #[inline(always)]
+    pub fn cached_slot(&self) -> Option<Option<FieldSlot>> {
+        match self.cached_slot.get() {
+            SLOT_UNRESOLVED => None,
+            SLOT_NO_FLAT => Some(None),
+            v => Some(Some(FieldSlot(v as u16))),
+        }
+    }
+
+    #[inline]
+    pub fn store_slot(&self, slot: Option<FieldSlot>) {
+        let encoded = match slot {
+            Some(FieldSlot(i)) => i as u32,
+            None => SLOT_NO_FLAT,
+        };
+        self.cached_slot.set(encoded);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactMethod {
+    pub ops: Box<[CompactOp]>,
+    pub field_refs: Box<[CompactFieldRef]>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -56,6 +108,13 @@ pub enum CompactOp {
     I2C,
     I2S,
 
+    MathMaxI,
+    MathMinI,
+    MathAbsI,
+
+    GetField(u32),
+    PutField(u32),
+
     IfEq(u32),
     IfNe(u32),
     IfLt(u32),
@@ -81,20 +140,21 @@ fn to_u32_target(t: usize) -> Option<u32> {
     u32::try_from(t).ok()
 }
 
-pub fn compile_compact(instrs: &[Instruction]) -> Box<[CompactOp]> {
-    let mut out = Vec::with_capacity(instrs.len());
+pub fn compile_compact(instrs: &[Instruction]) -> CompactMethod {
+    let mut ops = Vec::with_capacity(instrs.len());
+    let mut field_refs: Vec<CompactFieldRef> = Vec::new();
     for ins in instrs {
-        let op = match *ins {
+        let op = match ins {
             Instruction::Nop => CompactOp::Nop,
             Instruction::AConstNull => CompactOp::AConstNull,
-            Instruction::IConst(v) | Instruction::LdcInt(v) => CompactOp::IConst(v),
-            Instruction::BiPush(v) => CompactOp::IConst(v as i32),
-            Instruction::SiPush(v) => CompactOp::IConst(v as i32),
+            Instruction::IConst(v) | Instruction::LdcInt(v) => CompactOp::IConst(*v),
+            Instruction::BiPush(v) => CompactOp::IConst(*v as i32),
+            Instruction::SiPush(v) => CompactOp::IConst(*v as i32),
 
-            Instruction::ILoad(i) => CompactOp::ILoad(i),
-            Instruction::ALoad(i) => CompactOp::ALoad(i),
-            Instruction::IStore(i) => CompactOp::IStore(i),
-            Instruction::AStore(i) => CompactOp::AStore(i),
+            Instruction::ILoad(i) => CompactOp::ILoad(*i),
+            Instruction::ALoad(i) => CompactOp::ALoad(*i),
+            Instruction::IStore(i) => CompactOp::IStore(*i),
+            Instruction::AStore(i) => CompactOp::AStore(*i),
 
             Instruction::IALoad => CompactOp::IALoad,
             Instruction::BALoad => CompactOp::BALoad,
@@ -123,49 +183,98 @@ pub fn compile_compact(instrs: &[Instruction]) -> Box<[CompactOp]> {
             Instruction::IAnd => CompactOp::IAnd,
             Instruction::IOr => CompactOp::IOr,
             Instruction::IXor => CompactOp::IXor,
-            Instruction::IInc { index, const_val } => match i16::try_from(const_val) {
-                Ok(d) => CompactOp::IInc(index, d),
+            Instruction::IInc { index, const_val } => match i16::try_from(*const_val) {
+                Ok(d) => CompactOp::IInc(*index, d),
                 Err(_) => CompactOp::Fallback,
             },
             Instruction::I2B => CompactOp::I2B,
             Instruction::I2C => CompactOp::I2C,
             Instruction::I2S => CompactOp::I2S,
 
-            Instruction::IfEq(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfEq),
-            Instruction::IfNe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNe),
-            Instruction::IfLt(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfLt),
-            Instruction::IfGe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfGe),
-            Instruction::IfGt(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfGt),
-            Instruction::IfLe(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfLe),
+            Instruction::InvokeStatic {
+                class_name,
+                method_name,
+                descriptor,
+            } if class_name == "java/lang/Math" => {
+                match (method_name.as_str(), descriptor.as_str()) {
+                    ("max", "(II)I") => CompactOp::MathMaxI,
+                    ("min", "(II)I") => CompactOp::MathMinI,
+                    ("abs", "(I)I") => CompactOp::MathAbsI,
+                    _ => CompactOp::Fallback,
+                }
+            }
+
+            Instruction::GetField {
+                class_name,
+                field_name,
+                descriptor,
+            } => {
+                if let Ok(idx) = u32::try_from(field_refs.len()) {
+                    field_refs.push(CompactFieldRef::new(
+                        class_name.clone(),
+                        field_name.clone(),
+                        descriptor.clone(),
+                    ));
+                    CompactOp::GetField(idx)
+                } else {
+                    CompactOp::Fallback
+                }
+            }
+            Instruction::PutField {
+                class_name,
+                field_name,
+                descriptor,
+            } => {
+                if let Ok(idx) = u32::try_from(field_refs.len()) {
+                    field_refs.push(CompactFieldRef::new(
+                        class_name.clone(),
+                        field_name.clone(),
+                        descriptor.clone(),
+                    ));
+                    CompactOp::PutField(idx)
+                } else {
+                    CompactOp::Fallback
+                }
+            }
+
+            Instruction::IfEq(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfEq),
+            Instruction::IfNe(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfNe),
+            Instruction::IfLt(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfLt),
+            Instruction::IfGe(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfGe),
+            Instruction::IfGt(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfGt),
+            Instruction::IfLe(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfLe),
             Instruction::IfICmpEq(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpEq)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpEq)
             }
             Instruction::IfICmpNe(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpNe)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpNe)
             }
             Instruction::IfICmpLt(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpLt)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpLt)
             }
             Instruction::IfICmpGe(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpGe)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpGe)
             }
             Instruction::IfICmpGt(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpGt)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpGt)
             }
             Instruction::IfICmpLe(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfICmpLe)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfICmpLe)
             }
             Instruction::IfNull(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNull)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfNull)
             }
             Instruction::IfNonNull(t) => {
-                to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::IfNonNull)
+                to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::IfNonNull)
             }
-            Instruction::Goto(t) => to_u32_target(t).map_or(CompactOp::Fallback, CompactOp::Goto),
+            Instruction::Goto(t) => to_u32_target(*t).map_or(CompactOp::Fallback, CompactOp::Goto),
 
             _ => CompactOp::Fallback,
         };
-        out.push(op);
+        ops.push(op);
     }
-    out.into_boxed_slice()
+    CompactMethod {
+        ops: ops.into_boxed_slice(),
+        field_refs: field_refs.into_boxed_slice(),
+    }
 }

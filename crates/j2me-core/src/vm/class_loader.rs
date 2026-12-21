@@ -100,7 +100,7 @@ pub struct ClassLoader {
             u64,
             (
                 std::sync::Weak<Vec<crate::vm::instruction::Instruction>>,
-                Arc<[crate::vm::compact_code::CompactOp]>,
+                Arc<crate::vm::compact_code::CompactMethod>,
             ),
             IdentityBuildHasher,
         >,
@@ -638,7 +638,7 @@ impl ClassLoader {
     pub fn get_or_compile_compact(
         &self,
         instrs: &Arc<Vec<crate::vm::instruction::Instruction>>,
-    ) -> Arc<[crate::vm::compact_code::CompactOp]> {
+    ) -> Arc<crate::vm::compact_code::CompactMethod> {
         let ptr = Arc::as_ptr(instrs);
         let key = ptr as usize as u64;
         if let Some((weak, compact)) = self.compact_code_cache.borrow().get(&key) {
@@ -646,8 +646,7 @@ impl ClassLoader {
                 return Arc::clone(compact);
             }
         }
-        let compiled: Arc<[crate::vm::compact_code::CompactOp]> =
-            crate::vm::compact_code::compile_compact(instrs.as_slice()).into();
+        let compiled = Arc::new(crate::vm::compact_code::compile_compact(instrs.as_slice()));
         self.compact_code_cache
             .borrow_mut()
             .insert(key, (Arc::downgrade(instrs), Arc::clone(&compiled)));

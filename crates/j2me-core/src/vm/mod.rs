@@ -6,7 +6,7 @@ pub mod interpreter;
 pub mod symbol;
 
 pub use class_loader::{parse_param_count, ClassLoader, PredecodedMethod};
-pub use compact_code::CompactOp;
+pub use compact_code::{CompactMethod, CompactOp};
 pub use frame::Frame;
 pub use instruction::{Instruction, Predecoder};
 pub use interpreter::{ClinitPrep, ExecutionObserver, Interpreter, NoopObserver, StepResult};
