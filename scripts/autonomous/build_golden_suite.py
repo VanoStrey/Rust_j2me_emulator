@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -31,9 +32,46 @@ FLAGSHIP_WEB_ROMS = [
 ]
 
 
+def resolve_roms_root(repo_root: Path) -> Path:
+    env_dir = os.environ.get("J2ME_ROMS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    market_dir = os.environ.get("J2ME_MARKET_DIR", "").strip()
+    if market_dir:
+        return Path(market_dir) / "roms"
+    for candidate in (repo_root.parent / "j2me_market" / "roms", repo_root / "roms"):
+        if candidate.is_dir():
+            return candidate
+    return repo_root.parent / "j2me_market" / "roms"
+
+
+def resolve_jar_path(repo_root: Path, roms_root: Path, raw_path: str) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    direct = repo_root / p
+    if direct.exists():
+        return direct
+    return roms_root / p
+
+
+def normalize_portable_jar_path(repo_root: Path, roms_root: Path, raw_path: str) -> str:
+    p = Path(raw_path)
+    if not p.is_absolute():
+        return p.as_posix()
+    resolved = p.resolve()
+    for base in (repo_root.resolve(), roms_root.resolve()):
+        try:
+            return resolved.relative_to(base).as_posix()
+        except ValueError:
+            pass
+    return raw_path
+
+
 def select_golden_suite(repo_root: Path, target_total: int = 36) -> list[dict[str, str]]:
     suite: list[dict[str, str]] = []
     seen_paths: set[str] = set()
+    roms_root = resolve_roms_root(repo_root)
 
     for game_id, rel_path, category in FLAGSHIP_WEB_ROMS:
         abs_path = (repo_root / rel_path).resolve()
@@ -41,11 +79,11 @@ def select_golden_suite(repo_root: Path, target_total: int = 36) -> list[dict[st
             suite.append(
                 {
                     "game_id": game_id,
-                    "jar_path": str(abs_path),
+                    "jar_path": rel_path,
                     "category": category,
                 }
             )
-            seen_paths.add(str(abs_path))
+            seen_paths.add(rel_path)
 
     g100_path = repo_root / "testing" / "golden_100_manifest.json"
     if g100_path.exists():
@@ -58,14 +96,14 @@ def select_golden_suite(repo_root: Path, target_total: int = 36) -> list[dict[st
             for r in roms
             if float(r.get("audio_energy", 0.0)) > 0.05
             and int(r.get("swallowed_critical_exceptions", 0)) == 0
-            and Path(r["jar_path"]).exists()
+            and resolve_jar_path(repo_root, roms_root, r["jar_path"]).exists()
         ]
         # Bucket 2: high-scene-count zero-exception ROMs
         diverse_roms = [
             r
             for r in roms
             if int(r.get("swallowed_critical_exceptions", 0)) == 0
-            and Path(r["jar_path"]).exists()
+            and resolve_jar_path(repo_root, roms_root, r["jar_path"]).exists()
         ]
         diverse_roms.sort(
             key=lambda r: (-int(r.get("unique_scenes", 0)), -int(r.get("causal_reactions", 0)), r["game_id"])
@@ -74,7 +112,7 @@ def select_golden_suite(repo_root: Path, target_total: int = 36) -> list[dict[st
         for r in audio_roms[:10]:
             if len(suite) >= target_total:
                 break
-            p = str(Path(r["jar_path"]).resolve())
+            p = normalize_portable_jar_path(repo_root, roms_root, r["jar_path"])
             if p not in seen_paths:
                 seen_paths.add(p)
                 suite.append(
@@ -88,7 +126,7 @@ def select_golden_suite(repo_root: Path, target_total: int = 36) -> list[dict[st
         for r in diverse_roms:
             if len(suite) >= target_total:
                 break
-            p = str(Path(r["jar_path"]).resolve())
+            p = normalize_portable_jar_path(repo_root, roms_root, r["jar_path"])
             if p not in seen_paths:
                 seen_paths.add(p)
                 suite.append(
@@ -158,17 +196,22 @@ def main() -> int:
         print(f"[GOLDEN ERROR] j2me-cli bench exited with {res.returncode}", file=sys.stderr)
         return res.returncode
 
+    roms_root = resolve_roms_root(repo_root)
     by_path: dict[str, dict[str, Any]] = {}
     for line in tmp_jsonl.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         rec = json.loads(line)
-        by_path[rec["jar_path"]] = rec
+        raw = rec["jar_path"]
+        by_path[raw] = rec
+        by_path[normalize_portable_jar_path(repo_root, roms_root, raw)] = rec
+        by_path[str(Path(raw).resolve())] = rec
 
     baseline_entries: dict[str, dict[str, Any]] = {}
     for entry in suite_entries:
-        rec = by_path.get(entry["jar_path"])
+        resolved_entry = str(resolve_jar_path(repo_root, roms_root, entry["jar_path"]).resolve())
+        rec = by_path.get(entry["jar_path"]) or by_path.get(resolved_entry)
         if not rec:
             continue
         baseline_entries[entry["game_id"]] = {

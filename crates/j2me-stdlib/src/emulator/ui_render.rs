@@ -8,6 +8,21 @@ use j2me_core::threads::green_thread::ThreadState;
 use j2me_core::vm::frame::Frame;
 use std::sync::Arc;
 
+const LIST_TITLE_H: i32 = 24;
+const LIST_ITEM_H: i32 = 24;
+const LIST_START_Y: i32 = LIST_TITLE_H + 4;
+
+#[inline]
+fn list_scroll_top(selected_index: i32, screen_height: i32, softkey_bar_height: i32) -> i32 {
+    let visible_items =
+        ((screen_height - LIST_TITLE_H - softkey_bar_height) / LIST_ITEM_H).max(1);
+    if selected_index >= visible_items {
+        selected_index - visible_items + 1
+    } else {
+        0
+    }
+}
+
 impl J2meEmulator {
     /// Renders standard LCDUI softkey bar for non-FullCanvas displayables.
     pub fn render_softkey_bar(&mut self) {
@@ -275,7 +290,7 @@ impl J2meEmulator {
             *px = 0xFF1E293B;
         }
 
-        let title_h = 24i32;
+        let title_h = LIST_TITLE_H;
         let orig_color = self.context.graphics.current_color;
         self.context.graphics.current_color = 0xFF0F172A;
         self.context
@@ -301,16 +316,11 @@ impl J2meEmulator {
             title_h - 1,
         );
 
-        let item_h = 24i32;
-        let start_y = title_h + 4;
+        let item_h = LIST_ITEM_H;
+        let start_y = LIST_START_Y;
         let sb_h = self.context.softkey_bar_height() as i32;
         let visible_items = ((h - title_h - sb_h) / item_h).max(1);
-
-        let scroll_top = if list.selected_index >= visible_items {
-            list.selected_index - visible_items + 1
-        } else {
-            0
-        };
+        let scroll_top = list_scroll_top(list.selected_index, h, sb_h);
 
         for i in 0..visible_items {
             let item_idx = (scroll_top + i) as usize;
@@ -473,6 +483,7 @@ impl J2meEmulator {
         }
 
         let title_h = 24i32;
+        let orig_color = self.context.graphics.current_color;
         self.context.graphics.current_color = 0xFF0F172A;
         self.context
             .graphics
@@ -682,6 +693,7 @@ impl J2meEmulator {
             }
         }
 
+        self.context.graphics.current_color = orig_color;
         self.context.screen_dirty = true;
     }
 
@@ -796,6 +808,7 @@ impl J2meEmulator {
         }
 
         // Pop next event from FIFO queue
+        let mut deferred_keys = 0usize;
         while let Some(event) = self.context.ui_queue.pop_next() {
             match event {
                 UiEvent::CallSerially(r_id) => {
@@ -902,6 +915,16 @@ impl J2meEmulator {
                     displayable,
                 } => {
                     if self.context.ui_queue.has_pending_show_notify(displayable) {
+                        self.context.ui_queue.delivered =
+                            self.context.ui_queue.delivered.saturating_sub(1);
+                        if self.context.ui_queue.post_key(key, action, displayable) {
+                            self.context.ui_queue.posted =
+                                self.context.ui_queue.posted.saturating_sub(1);
+                        }
+                        if deferred_keys < crate::ui::MAX_KEY_QUEUE {
+                            deferred_keys += 1;
+                            continue;
+                        }
                         return;
                     }
                     self.context
@@ -1229,8 +1252,11 @@ impl J2meEmulator {
                         }
                         // 2. Touch item selection on LCDUI List
                         if let Some(list) = self.context.lists.get_mut(&displayable) {
-                            if y >= 26 && !list.elements.is_empty() {
-                                let row = ((y - 26) / 18).clamp(0, list.elements.len() as i32 - 1);
+                            let list_bottom = sh.saturating_sub(bar_h);
+                            if y >= LIST_START_Y && y < list_bottom && !list.elements.is_empty() {
+                                let scroll_top = list_scroll_top(list.selected_index, sh, bar_h);
+                                let row = (scroll_top + (y - LIST_START_Y) / LIST_ITEM_H)
+                                    .clamp(0, list.elements.len() as i32 - 1);
                                 list.selected_index = row;
                                 self.context.screen_dirty = true;
                                 self.context.input_affected_game_state = true;
@@ -1325,5 +1351,98 @@ impl J2meEmulator {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::context::{FormState, ListElement, ListState, StringItemState};
+    use crate::input::KeyAction;
+    use crate::ui::PointerAction;
+
+    #[test]
+    fn key_event_is_not_dropped_when_show_notify_is_pending() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let canvas = emu.heap.alloc_instance("javax/microedition/lcdui/Canvas");
+        emu.context.current_displayable = Some(canvas);
+
+        // Queue a key event BEFORE ShowNotify for the same displayable
+        emu.context.ui_queue.post_key(-5, KeyAction::Pressed, canvas);
+        emu.context.ui_queue.post_show_notify(canvas);
+
+        // dispatch_ui rotates Key behind ShowNotify and consumes ShowNotify (Canvas has no showNotify override),
+        // then delivers Key without dropping it!
+        emu.dispatch_ui();
+        assert_eq!(emu.context.ui_queue.len(), 0);
+        assert_eq!(emu.context.ui_queue.dropped, 0);
+        assert_ne!(emu.context.key_states & (1 << 8), 0, "FIRE key must have been processed");
+    }
+
+    #[test]
+    fn list_touch_hit_test_matches_render_list_geometry_and_scroll() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let list_id = emu.heap.alloc_instance("javax/microedition/lcdui/List");
+        emu.context.current_displayable = Some(list_id);
+        let elements: Vec<ListElement> = (0..20)
+            .map(|i| ListElement {
+                string_part: format!("Item {}", i),
+                image_part: None,
+                selected: false,
+            })
+            .collect();
+        emu.context.lists.insert(
+            list_id,
+            ListState {
+                title: "Long".into(),
+                list_type: 3,
+                elements,
+                selected_index: 15, // scrolled!
+                fit_policy: 0,
+                select_command: None,
+            },
+        );
+
+        let sb_h = emu.context.softkey_bar_height() as i32;
+        let expected_scroll = list_scroll_top(15, 320, sb_h);
+        assert!(expected_scroll > 0);
+
+        // Tap row 2 on screen -> y = LIST_START_Y (28) + 2 * LIST_ITEM_H (24) + 5 = 81
+        emu.context
+            .ui_queue
+            .post_pointer(PointerAction::Pressed, 50, LIST_START_Y + 2 * LIST_ITEM_H + 5, list_id);
+        emu.dispatch_ui();
+
+        assert_eq!(
+            emu.context.lists.get(&list_id).map(|l| l.selected_index),
+            Some(expected_scroll + 2)
+        );
+    }
+
+    #[test]
+    fn render_form_restores_graphics_current_color() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let form_id = emu.heap.alloc_instance("javax/microedition/lcdui/Form");
+        let si_id = emu.heap.alloc_instance("javax/microedition/lcdui/StringItem");
+        emu.context.string_items.insert(
+            si_id,
+            StringItemState {
+                label: Some("Title".into()),
+                text: Some("Body".into()),
+                appearance_mode: 0,
+                font: None,
+            },
+        );
+        emu.context.forms.insert(
+            form_id,
+            FormState {
+                title: "MyForm".into(),
+                items: vec![si_id],
+            },
+        );
+
+        emu.context.graphics.current_color = 0xFF12_3456;
+        emu.render_form(form_id);
+        assert_eq!(emu.context.graphics.current_color, 0xFF12_3456);
     }
 }

@@ -26,6 +26,48 @@ pub struct GraphicsContext {
     pub target: GraphicsTarget,
 }
 
+/// Hard cap (16 MiB) for session-level deduplicated audio media blobs referenced by `SavedMediaSource::SessionBlob`.
+pub const MEDIA_BLOB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct M3gTransformComponents {
+    pub translation: [f32; 3],
+    pub orientation: [f32; 4], // quaternion (x, y, z, w), default [0.0, 0.0, 0.0, 1.0]
+    pub scale: [f32; 3],       // default [1.0, 1.0, 1.0]
+    pub generic: crate::m3d::Mat4,
+}
+
+impl Default for M3gTransformComponents {
+    fn default() -> Self {
+        Self {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            generic: crate::m3d::Mat4::identity(),
+        }
+    }
+}
+
+impl M3gTransformComponents {
+    /// Computes the JSR-184 M3G composite transform matrix `T * R * S * generic`.
+    pub fn composite_mat4(&self) -> crate::m3d::Mat4 {
+        let mut m = crate::m3d::Mat4::identity();
+        m.post_translate(
+            self.translation[0],
+            self.translation[1],
+            self.translation[2],
+        );
+        m.post_rotate_quat(
+            self.orientation[0],
+            self.orientation[1],
+            self.orientation[2],
+            self.orientation[3],
+        );
+        m.post_scale(self.scale[0], self.scale[1], self.scale[2]);
+        m.mul(&self.generic)
+    }
+}
+
 pub struct VmContext {
     pub screen_width: u32,
     pub screen_height: u32,
@@ -51,6 +93,7 @@ pub struct VmContext {
     pub renderer_3d: crate::m3d::SoftwareRenderer3D,
     pub m3g_bound_target: Option<GraphicsTarget>,
     pub m3g_transforms: HashMap<ObjectId, crate::m3d::Mat4>,
+    pub m3g_transform_components: HashMap<ObjectId, M3gTransformComponents>,
     pub m3g_camera_projections: HashMap<ObjectId, crate::m3d::Mat4>,
     pub message_digests: HashMap<ObjectId, MessageDigestState>,
     pub layer_managers: HashMap<ObjectId, LayerManagerState>,
@@ -59,6 +102,8 @@ pub struct VmContext {
     pub audio: AudioRingBuffer,
     pub audio_api_invoked: bool,
     pub players: std::collections::BTreeMap<ObjectId, Player>,
+    pub media_blob_cache: HashMap<u64, std::sync::Arc<Vec<u8>>>,
+    media_blob_cache_order: std::collections::VecDeque<u64>,
     pub current_displayable: Option<ObjectId>,
     pub is_app_paused: bool,
     pub is_destroyed: bool,
@@ -70,6 +115,7 @@ pub struct VmContext {
     pub paint_calls_count: u64,
     pub tick_count: u64,
     pub fb_publishes_count: u64,
+    pub fb_published_this_tick: bool,
     pub last_framebuffer_hash: u64,
     pub framebuffer_changes_count: u64,
     pub viewport_autofit_pending: bool,
@@ -124,7 +170,7 @@ pub struct VmContext {
     pub fill_rect_count: u32,
     pub draw_string_count: u32,
     pub draw_pixels_count: u32,
-    next_player_id: i32,
+    pub next_player_id: i32,
     pub sound_enabled: bool,
     pub track_native_telemetry: bool,
     pub whitebox: Option<Box<crate::bridge::whitebox::WhiteBoxState>>,
@@ -426,6 +472,7 @@ impl VmContext {
             renderer_3d: crate::m3d::SoftwareRenderer3D::new(width as i32, height as i32),
             m3g_bound_target: None,
             m3g_transforms: HashMap::new(),
+            m3g_transform_components: HashMap::new(),
             m3g_camera_projections: HashMap::new(),
             message_digests: HashMap::new(),
             layer_managers: HashMap::new(),
@@ -438,6 +485,8 @@ impl VmContext {
             audio: AudioRingBuffer::new(sample_rate),
             audio_api_invoked: false,
             players: std::collections::BTreeMap::new(),
+            media_blob_cache: HashMap::new(),
+            media_blob_cache_order: std::collections::VecDeque::new(),
             current_displayable: None,
             is_app_paused: false,
             is_destroyed: false,
@@ -449,6 +498,7 @@ impl VmContext {
             paint_calls_count: 0,
             tick_count: 0,
             fb_publishes_count: 0,
+            fb_published_this_tick: false,
             last_framebuffer_hash: 0,
             framebuffer_changes_count: 0,
             viewport_autofit_pending: false,
@@ -802,10 +852,65 @@ impl VmContext {
         res
     }
 
+    /// Caches a deduplicated audio media blob in the session cache, enforcing a strict 16 MiB cap via FIFO eviction.
+    pub fn cache_media_blob(&mut self, hash: u64, data: std::sync::Arc<Vec<u8>>) {
+        let len = data.len();
+        if len == 0 || len > MEDIA_BLOB_CACHE_MAX_BYTES {
+            return;
+        }
+        if self.media_blob_cache.contains_key(&hash) {
+            return;
+        }
+        let mut total_bytes: usize = self.media_blob_cache.values().map(|b| b.len()).sum();
+        while total_bytes.saturating_add(len) > MEDIA_BLOB_CACHE_MAX_BYTES {
+            let evict_hash = loop {
+                if let Some(oldest) = self.media_blob_cache_order.pop_front() {
+                    if self.media_blob_cache.contains_key(&oldest) {
+                        break Some(oldest);
+                    }
+                } else {
+                    break self.media_blob_cache.keys().next().copied();
+                }
+            };
+            match evict_hash {
+                Some(h) => {
+                    if let Some(removed) = self.media_blob_cache.remove(&h) {
+                        total_bytes = total_bytes.saturating_sub(removed.len());
+                    }
+                }
+                None => break,
+            }
+        }
+        self.media_blob_cache.insert(hash, data);
+        self.media_blob_cache_order.push_back(hash);
+    }
+
+    pub fn clear_media_blob_cache(&mut self) {
+        self.media_blob_cache.clear();
+        self.media_blob_cache_order.clear();
+    }
+
+    /// Ensures all non-JAR active player blobs are stored in `media_blob_cache` prior to rewind capture.
+    pub fn cache_active_player_blobs(&mut self) {
+        let pending: Vec<(u64, std::sync::Arc<Vec<u8>>)> = self
+            .players
+            .values()
+            .filter(|p| p.media_source_jar_path.is_none() && !p.media_data.is_empty())
+            .filter(|p| !self.media_blob_cache.contains_key(&p.media_hash))
+            .map(|p| (p.media_hash, std::sync::Arc::clone(&p.media_data)))
+            .collect();
+        for (hash, data) in pending {
+            self.cache_media_blob(hash, data);
+        }
+    }
+
     pub fn alloc_player(&mut self, content_type: &str, media_data: Vec<u8>) -> (i32, Player) {
         let id = self.next_player_id;
-        self.next_player_id += 1;
+        self.next_player_id = self.next_player_id.saturating_add(1);
         let player = Player::new(id, content_type, media_data, self.audio.sample_rate);
+        if !player.media_data.is_empty() {
+            self.cache_media_blob(player.media_hash, std::sync::Arc::clone(&player.media_data));
+        }
         (id, player)
     }
 }
@@ -891,5 +996,51 @@ mod tests {
         assert!(!ctx.suppress_key_events);
         ctx.suppress_key_events = true;
         assert!(ctx.suppress_key_events);
+    }
+
+    #[test]
+    fn m3g_transform_components_composite_matches_trs_generic() {
+        let mut comp = M3gTransformComponents::default();
+        assert_eq!(comp.composite_mat4(), crate::m3d::Mat4::identity());
+
+        comp.translation = [10.0, 20.0, 30.0];
+        comp.scale = [2.0, 3.0, 4.0];
+        // 90 deg rotation around Z: q = (0, 0, sin(45), cos(45))
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        comp.orientation = [0.0, 0.0, s45, s45];
+        let mut generic = crate::m3d::Mat4::identity();
+        generic.post_translate(1.0, 0.0, 0.0);
+        comp.generic = generic;
+
+        let mat = comp.composite_mat4();
+        // v = (0, 0, 0, 1) -> generic -> (1, 0, 0) -> S -> (2, 0, 0) -> Rz(90) -> (0, 2, 0) -> T -> (10, 22, 30)
+        let p = mat.transform_vec4([0.0, 0.0, 0.0, 1.0]);
+        assert!((p[0] - 10.0).abs() < 1e-4, "x={}", p[0]);
+        assert!((p[1] - 22.0).abs() < 1e-4, "y={}", p[1]);
+        assert!((p[2] - 30.0).abs() < 1e-4, "z={}", p[2]);
+    }
+
+    #[test]
+    fn media_blob_cache_enforces_16_mib_fifo_cap() {
+        let mut ctx = VmContext::new(240, 320, 44100);
+        let chunk_5mb = std::sync::Arc::new(vec![0xAAu8; 5 * 1024 * 1024]);
+        ctx.cache_media_blob(1, std::sync::Arc::clone(&chunk_5mb));
+        ctx.cache_media_blob(2, std::sync::Arc::clone(&chunk_5mb));
+        ctx.cache_media_blob(3, std::sync::Arc::clone(&chunk_5mb));
+        assert_eq!(ctx.media_blob_cache.len(), 3); // 15 MiB
+
+        // Adding a 4th 5 MiB blob must evict oldest (1) to stay <= 16 MiB
+        ctx.cache_media_blob(4, std::sync::Arc::clone(&chunk_5mb));
+        assert!(!ctx.media_blob_cache.contains_key(&1));
+        assert!(ctx.media_blob_cache.contains_key(&2));
+        assert!(ctx.media_blob_cache.contains_key(&3));
+        assert!(ctx.media_blob_cache.contains_key(&4));
+        let total: usize = ctx.media_blob_cache.values().map(|v| v.len()).sum();
+        assert!(total <= MEDIA_BLOB_CACHE_MAX_BYTES);
+
+        // Oversized blob (> 16 MiB) is rejected cleanly
+        let huge = std::sync::Arc::new(vec![0u8; MEDIA_BLOB_CACHE_MAX_BYTES + 1]);
+        ctx.cache_media_blob(99, huge);
+        assert!(!ctx.media_blob_cache.contains_key(&99));
     }
 }

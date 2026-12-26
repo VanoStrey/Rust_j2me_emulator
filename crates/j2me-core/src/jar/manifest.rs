@@ -11,24 +11,43 @@ impl Manifest {
         let mut properties = HashMap::new();
         let mut current_key: Option<String> = None;
         let mut current_val = String::new();
+        let mut saw_blank_after_keys = false;
 
         for line in text.lines() {
-            if line.is_empty() {
+            let trimmed_line = line.trim_end_matches('\r');
+            if trimmed_line.is_empty() {
+                if let Some(key) = current_key.take() {
+                    properties.insert(key, current_val.trim().to_string());
+                    current_val.clear();
+                }
+                if !properties.is_empty() {
+                    saw_blank_after_keys = true;
+                }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
+            if let Some(rest) = trimmed_line
+                .strip_prefix(' ')
+                .or_else(|| trimmed_line.strip_prefix('\t'))
+            {
                 // Continuation line: strip single leading space per JAR manifest specification
                 if current_key.is_some() {
-                    current_val.push_str(rest.trim_end_matches('\r'));
+                    current_val.push_str(rest);
                 }
             } else {
                 if let Some(key) = current_key.take() {
                     properties.insert(key, current_val.trim().to_string());
                     current_val.clear();
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    current_key = Some(k.trim().to_string());
-                    let v_clean = v.strip_prefix(' ').unwrap_or(v).trim_end_matches('\r');
+                if let Some((k, v)) = trimmed_line.split_once(':') {
+                    let key_name = k.trim();
+                    // Stop reading Main Section once a Per-Entry Section (`Name:`) starts
+                    // after a blank line in a signed JAR manifest.
+                    if saw_blank_after_keys && key_name.eq_ignore_ascii_case("Name") {
+                        break;
+                    }
+                    saw_blank_after_keys = false;
+                    current_key = Some(key_name.to_string());
+                    let v_clean = v.strip_prefix(' ').unwrap_or(v);
                     current_val.push_str(v_clean);
                 }
             }
@@ -89,5 +108,47 @@ impl Manifest {
             return Some(c.to_string());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_main_section_at_signed_jar_per_entry_sections() {
+        let text = concat!(
+            "Manifest-Version: 1.0\r\n",
+            "MIDlet-Name: SignedGame\r\n",
+            "MIDlet-1: SignedGame, , com.game.Main\r\n",
+            "\r\n",
+            "Name: com/game/Main.class\r\n",
+            "SHA1-Digest: abc123==\r\n",
+            "MIDlet-Name: OverwrittenInPerEntry\r\n",
+            "\r\n",
+            "Name: res/bg.png\r\n",
+            "SHA1-Digest: def456==\r\n",
+        );
+        let m = Manifest::parse(text);
+        assert_eq!(m.midlet_name(), Some("SignedGame"));
+        assert_eq!(
+            m.get_primary_midlet_class().as_deref(),
+            Some("com.game.Main")
+        );
+        assert_eq!(m.get("Name"), None);
+        assert_eq!(m.get("SHA1-Digest"), None);
+    }
+
+    #[test]
+    fn tolerates_blank_line_inside_main_section_without_name_header() {
+        let text = concat!(
+            "Manifest-Version: 1.0\r\n",
+            "\r\n",
+            "MIDlet-Name: QuirkyGame\r\n",
+            "MIDlet-1: QuirkyGame, , Main\r\n",
+        );
+        let m = Manifest::parse(text);
+        assert_eq!(m.midlet_name(), Some("QuirkyGame"));
+        assert_eq!(m.get_primary_midlet_class().as_deref(), Some("Main"));
     }
 }

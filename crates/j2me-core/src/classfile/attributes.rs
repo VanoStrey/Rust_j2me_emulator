@@ -30,8 +30,25 @@ pub enum AttributeInfo {
     Other { name: String, data: Vec<u8> },
 }
 
+/// Maximum permitted attribute nesting depth when parsing JVM classfile attributes.
+pub const MAX_ATTRIBUTE_DEPTH: u8 = 4;
+
 impl AttributeInfo {
     pub fn parse(reader: &mut &[u8], cp: &ConstantPool) -> Result<Self, String> {
+        Self::parse_with_depth(reader, cp, 0)
+    }
+
+    pub fn parse_with_depth(
+        reader: &mut &[u8],
+        cp: &ConstantPool,
+        depth: u8,
+    ) -> Result<Self, String> {
+        if depth > MAX_ATTRIBUTE_DEPTH {
+            return Err(format!(
+                "VerifyError: attribute nesting depth {} exceeds maximum {}",
+                depth, MAX_ATTRIBUTE_DEPTH
+            ));
+        }
         if reader.len() < 6 {
             return Err("Unexpected EOF reading attribute header".to_string());
         }
@@ -52,6 +69,9 @@ impl AttributeInfo {
         let name = cp.get_utf8(name_index).unwrap_or("");
         match name {
             "Code" => {
+                if depth > 0 {
+                    return Err("VerifyError: nested Code attribute is not allowed".to_string());
+                }
                 if attr_bytes.len() < 8 {
                     return Err("Invalid Code attribute length".to_string());
                 }
@@ -78,6 +98,9 @@ impl AttributeInfo {
                     u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]) as usize;
                 attr_bytes = &attr_bytes[2..];
 
+                if exception_table_length > attr_bytes.len() / 8 {
+                    return Err("Truncated exception table entry".to_string());
+                }
                 let mut exception_table = Vec::with_capacity(exception_table_length);
                 for _ in 0..exception_table_length {
                     if attr_bytes.len() < 8 {
@@ -114,9 +137,16 @@ impl AttributeInfo {
                 let sub_attr_count = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]) as usize;
                 attr_bytes = &attr_bytes[2..];
 
+                if sub_attr_count > attr_bytes.len() / 6 {
+                    return Err("Truncated code sub-attributes".to_string());
+                }
                 let mut sub_attrs = Vec::with_capacity(sub_attr_count);
                 for _ in 0..sub_attr_count {
-                    sub_attrs.push(AttributeInfo::parse(&mut attr_bytes, cp)?);
+                    sub_attrs.push(AttributeInfo::parse_with_depth(
+                        &mut attr_bytes,
+                        cp,
+                        depth + 1,
+                    )?);
                 }
 
                 Ok(AttributeInfo::Code(CodeAttribute {
@@ -140,7 +170,7 @@ impl AttributeInfo {
                 }
                 let count = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]) as usize;
                 attr_bytes = &attr_bytes[2..];
-                let mut throws = Vec::with_capacity(count);
+                let mut throws = Vec::with_capacity(count.min(attr_bytes.len() / 2));
                 for _ in 0..count {
                     if attr_bytes.len() < 2 {
                         break;
@@ -168,7 +198,7 @@ impl AttributeInfo {
                 if attr_bytes.len() >= 2 {
                     let count = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]) as usize;
                     attr_bytes = &attr_bytes[2..];
-                    let mut lines = Vec::with_capacity(count);
+                    let mut lines = Vec::with_capacity(count.min(attr_bytes.len() / 4));
                     for _ in 0..count {
                         if attr_bytes.len() < 4 {
                             break;
@@ -191,5 +221,115 @@ impl AttributeInfo {
                 data: attr_bytes.to_vec(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classfile::constant_pool::ConstantPoolEntry;
+
+    fn make_code_attr_bytes(name_index: u16, sub_attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes()); // max_stack
+        payload.extend_from_slice(&1u16.to_be_bytes()); // max_locals
+        payload.extend_from_slice(&1u32.to_be_bytes()); // code_length
+        payload.push(0xB1); // return
+        payload.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+        payload.extend_from_slice(&(sub_attrs.len() as u16).to_be_bytes());
+        for sub in sub_attrs {
+            payload.extend_from_slice(sub);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&name_index.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn rejects_nested_code_attribute_with_verify_error() {
+        let cp = ConstantPool {
+            entries: vec![
+                ConstantPoolEntry::Empty,
+                ConstantPoolEntry::Utf8("Code".to_string()),
+            ],
+        };
+        let inner_code = make_code_attr_bytes(1, &[]);
+        let outer_code = make_code_attr_bytes(1, &[inner_code]);
+        let mut reader = outer_code.as_slice();
+        let err = AttributeInfo::parse(&mut reader, &cp).expect_err("nested Code must fail");
+        assert!(
+            err.contains("VerifyError"),
+            "expected VerifyError, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn enforces_max_attribute_depth_limit() {
+        let cp = ConstantPool {
+            entries: vec![
+                ConstantPoolEntry::Empty,
+                ConstantPoolEntry::Utf8("SourceFile".to_string()),
+            ],
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+
+        // Depth == MAX_ATTRIBUTE_DEPTH (4) is allowed
+        let mut r_ok = bytes.as_slice();
+        assert!(AttributeInfo::parse_with_depth(&mut r_ok, &cp, MAX_ATTRIBUTE_DEPTH).is_ok());
+
+        // Depth == MAX_ATTRIBUTE_DEPTH + 1 (5) is rejected with VerifyError
+        let mut r_err = bytes.as_slice();
+        let err = AttributeInfo::parse_with_depth(&mut r_err, &cp, MAX_ATTRIBUTE_DEPTH + 1)
+            .expect_err("depth > 4 must fail");
+        assert!(
+            err.contains("VerifyError"),
+            "expected VerifyError, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_exception_table_and_sub_attrs_without_overalloc() {
+        let cp = ConstantPool {
+            entries: vec![
+                ConstantPoolEntry::Empty,
+                ConstantPoolEntry::Utf8("Code".to_string()),
+            ],
+        };
+        // Claim 65535 exception table entries with 0 trailing bytes
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes()); // max_stack
+        payload.extend_from_slice(&1u16.to_be_bytes()); // max_locals
+        payload.extend_from_slice(&0u32.to_be_bytes()); // code_length
+        payload.extend_from_slice(&u16::MAX.to_be_bytes()); // bogus exception_table_length
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&payload);
+
+        let mut reader = bytes.as_slice();
+        assert!(AttributeInfo::parse(&mut reader, &cp).is_err());
+
+        // Claim 65535 sub-attributes with 0 trailing bytes
+        let mut payload2 = Vec::new();
+        payload2.extend_from_slice(&1u16.to_be_bytes());
+        payload2.extend_from_slice(&1u16.to_be_bytes());
+        payload2.extend_from_slice(&0u32.to_be_bytes());
+        payload2.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length = 0
+        payload2.extend_from_slice(&u16::MAX.to_be_bytes()); // bogus sub_attr_count
+        let mut bytes2 = Vec::new();
+        bytes2.extend_from_slice(&1u16.to_be_bytes());
+        bytes2.extend_from_slice(&(payload2.len() as u32).to_be_bytes());
+        bytes2.extend_from_slice(&payload2);
+
+        let mut reader2 = bytes2.as_slice();
+        assert!(AttributeInfo::parse(&mut reader2, &cp).is_err());
     }
 }

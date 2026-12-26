@@ -129,10 +129,13 @@ impl AnomalySentinel {
     }
 
     /// Register a causal input probe to check for game reaction.
-    pub fn note_input_probe(&mut self, tick: usize, current_hash: u64) {
+    /// Computes the baseline hash internally using the exact same `compute_frame_hash`
+    /// function that `check_tick_inner` evaluates against, preventing cross-algorithm mismatches.
+    pub fn note_input_probe(&mut self, tick: usize, framebuffer: &[u32]) {
         self.note_input_delivered();
         if self.pending_input_probe.is_none() {
-            self.pending_input_probe = Some((tick, current_hash));
+            let baseline_hash = compute_frame_hash(framebuffer);
+            self.pending_input_probe = Some((tick, baseline_hash));
             self.causal_probes_sent += 1;
         }
     }
@@ -718,5 +721,46 @@ mod tests {
         let frame2: Vec<f32> = (0..1024).map(|i| ((i + 128) % 256) as f32 / 255.0).collect();
         let ssim = compute_ssim(&frame1, &frame2);
         assert!(ssim < 0.9);
+    }
+
+    #[test]
+    fn test_static_non_black_screen_has_zero_causal_input_reactions() {
+        let mut emu = J2meEmulator::new(64, 64, 44100);
+        // Populate a static non-black screen (> 500 non-black pixels)
+        emu.context.framebuffer.fill(0xFF336699);
+
+        let mut sentinel = AnomalySentinel::new();
+        assert!(sentinel.check_tick(1, &mut emu, &[]).is_none());
+
+        sentinel.note_input_probe(10, &emu.context.framebuffer);
+        assert_eq!(sentinel.causal_probes_sent, 1);
+
+        // Advance through the entire causal probe observation window with an unchanged screen
+        for tick in 11..=50 {
+            let _ = sentinel.check_tick(tick, &mut emu, &[]);
+        }
+
+        assert_eq!(
+            sentinel.causal_input_reactions, 0,
+            "Static non-black screen must yield 0 causal_input_reactions"
+        );
+    }
+
+    #[test]
+    fn test_mutated_screen_records_causal_input_reaction() {
+        let mut emu = J2meEmulator::new(64, 64, 44100);
+        emu.context.framebuffer.fill(0xFF224466);
+
+        let mut sentinel = AnomalySentinel::new();
+        sentinel.note_input_probe(10, &emu.context.framebuffer);
+
+        for tick in 11..=14 {
+            let _ = sentinel.check_tick(tick, &mut emu, &[]);
+        }
+        // Mutate framebuffer inside the (probe_tick + 3 ..= probe_tick + 35) window
+        emu.context.framebuffer[0] = 0xFFFF0000;
+        let _ = sentinel.check_tick(15, &mut emu, &[]);
+
+        assert_eq!(sentinel.causal_input_reactions, 1);
     }
 }

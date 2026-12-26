@@ -46,8 +46,8 @@ with open("experiments/heroes_lore/spirit_input.txt", "w") as f:
 
 cmd = [
     "./target/release/j2me-cli",
-    "--jar", "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar",
-    "--jad", "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/heroes_lore.jad",
+    "--jar", "../j2me_market/roms/raw/heroes_lore.jar",
+    "--jad", "experiments/heroes_lore/heroes_lore.jad",
     "--ticks", "2200",
     "--dump-dir", "experiments/heroes_lore/spirit_dump",
     "--input", "experiments/heroes_lore/spirit_input.txt"

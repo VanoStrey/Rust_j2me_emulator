@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -139,9 +140,18 @@ def write_summary(
     summary_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def default_roms_dir() -> str:
+    env_dir = os.environ.get("J2ME_ROMS_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        return str(p / "Games" if (p / "Games").is_dir() else p)
+    market = Path(os.environ.get("J2ME_MARKET_DIR", "../j2me_market"))
+    return str(market / "roms" / "Games")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Multi-hour autonomous J2ME emulator self-debugging loop")
-    parser.add_argument("--roms-dir", default="/Users/foolvan/Desktop/j2me_market/roms/Games")
+    parser.add_argument("--roms-dir", default=default_roms_dir())
     parser.add_argument("--bench-limit", type=int, default=None, help="Limit ROMs per sweep (None = all)")
     parser.add_argument("--ticks", type=int, default=250)
     parser.add_argument("--jobs", type=int, default=8)

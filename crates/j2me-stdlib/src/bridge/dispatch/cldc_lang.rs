@@ -32,6 +32,22 @@ use j2me_core::vm::frame::Frame;
 use std::sync::Arc;
 
 impl NativeBridge {
+    /// Replaces a `StringBuffer`/`StringBuilder`'s backing string with a newly allocated
+    /// unshared `java.lang.String`, keeping `utf16_len`/`len_sid` synchronized and clearing
+    /// `shared = 0` so subsequent `append()` calls can mutate in place without CoW copies.
+    fn set_string_buffer_content(heap: &mut Heap, r_id: ObjectId, content: &str) {
+        let new_sid = heap.alloc_string(content);
+        let utf16_len = if content.is_ascii() {
+            content.len() as i32
+        } else {
+            content.encode_utf16().count() as i32
+        };
+        heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+        heap.set_field(r_id, "utf16_len", JavaValue::Int(utf16_len));
+        heap.set_field(r_id, "len_sid", JavaValue::Object(Some(new_sid)));
+        heap.set_field(r_id, "shared", JavaValue::Int(0));
+    }
+
     #[allow(clippy::too_many_arguments, clippy::ptr_arg, clippy::needless_borrow, clippy::collapsible_match, unused_variables)]
     pub(in crate::bridge) fn dispatch_cldc_lang(
         cls: &str,
@@ -714,8 +730,8 @@ impl NativeBridge {
             }
         }
 
-        // 11. java/lang/StringBuffer
-        if cls == "java/lang/StringBuffer" {
+        // 11. java/lang/StringBuffer & java/lang/StringBuilder
+        if cls == "java/lang/StringBuffer" || cls == "java/lang/StringBuilder" {
             match method_name {
                 "<init>" => {
                     let r_id = receiver.unwrap_or(ObjectId(0));
@@ -857,13 +873,7 @@ impl NativeBridge {
                 }
                 "toString" => {
                     let r_id = receiver.unwrap_or(ObjectId(0));
-                    let sid = heap
-                        .get_field(r_id, "str")
-                        .as_object()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| heap.alloc_string(""));
-                    heap.set_field(r_id, "shared", JavaValue::Int(1));
+                    let sid = Self::string_buffer_to_string(heap, r_id);
                     return Some(Ok(Some(JavaValue::Object(Some(sid)))));
                 }
                 "length" => {
@@ -904,8 +914,7 @@ impl NativeBridge {
                         chars.truncate(new_len);
                     }
                     let updated: String = chars.into_iter().collect();
-                    let new_sid = heap.alloc_string(&updated);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &updated);
                     return Some(Ok(None));
                 }
                 "charAt" => {
@@ -1015,8 +1024,7 @@ impl NativeBridge {
                         new_chars.extend_from_slice(&chars[real_end..]);
                     }
                     let new_s: String = new_chars.into_iter().collect();
-                    let new_sid = heap.alloc_string(&new_s);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &new_s);
                     return Some(Ok(Some(JavaValue::Object(Some(r_id)))));
                 }
                 "deleteCharAt" => {
@@ -1038,8 +1046,7 @@ impl NativeBridge {
                         chars.remove(idx);
                     }
                     let new_s: String = chars.into_iter().collect();
-                    let new_sid = heap.alloc_string(&new_s);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &new_s);
                     return Some(Ok(Some(JavaValue::Object(Some(r_id)))));
                 }
                 "insert" => {
@@ -1116,8 +1123,7 @@ impl NativeBridge {
                     new_chars.extend(insert_s.chars());
                     new_chars.extend_from_slice(&chars[real_offset..]);
                     let new_s: String = new_chars.into_iter().collect();
-                    let new_sid = heap.alloc_string(&new_s);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &new_s);
                     return Some(Ok(Some(JavaValue::Object(Some(r_id)))));
                 }
                 "reverse" => {
@@ -1130,8 +1136,7 @@ impl NativeBridge {
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
                     let rev: String = cur_s.chars().rev().collect();
-                    let new_sid = heap.alloc_string(&rev);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &rev);
                     return Some(Ok(Some(JavaValue::Object(Some(r_id)))));
                 }
                 "setCharAt" => {
@@ -1155,8 +1160,7 @@ impl NativeBridge {
                     }
                     utf16[idx_raw as usize] = ch_code as u16;
                     let updated = String::from_utf16_lossy(&utf16);
-                    let new_sid = heap.alloc_string(&updated);
-                    heap.set_field(r_id, "str", JavaValue::Object(Some(new_sid)));
+                    Self::set_string_buffer_content(heap, r_id, &updated);
                     return Some(Ok(None));
                 }
                 "ensureCapacity" => {
@@ -1913,5 +1917,154 @@ impl NativeBridge {
 
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_shared_buffer(
+        heap: &mut Heap,
+        loader: &mut ClassLoader,
+        scheduler: &mut Scheduler,
+        context: &mut VmContext,
+        text: &str,
+    ) -> (ObjectId, ObjectId) {
+        let sb = heap.alloc_instance("java/lang/StringBuffer");
+        let init = heap.alloc_string(text);
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "<init>",
+            "(Ljava/lang/String;)V",
+            Some(sb),
+            &[JavaValue::Object(Some(init))],
+            heap,
+            loader,
+            scheduler,
+            context,
+            0,
+        );
+        let snap = NativeBridge::string_buffer_to_string(heap, sb);
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(1));
+        (sb, snap)
+    }
+
+    #[test]
+    fn string_buffer_mutators_reset_shared_and_preserve_cow_snapshot() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+
+        // setLength
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "abcdef");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "setLength",
+            "(I)V",
+            Some(sb),
+            &[JavaValue::Int(3)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("abcdef"));
+
+        // delete
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "abcdef");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "delete",
+            "(II)Ljava/lang/StringBuffer;",
+            Some(sb),
+            &[JavaValue::Int(1), JavaValue::Int(4)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("abcdef"));
+
+        // deleteCharAt
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "abcdef");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "deleteCharAt",
+            "(I)Ljava/lang/StringBuffer;",
+            Some(sb),
+            &[JavaValue::Int(2)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("abcdef"));
+
+        // insert
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "ac");
+        let b_str = heap.alloc_string("b");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "insert",
+            "(ILjava/lang/String;)Ljava/lang/StringBuffer;",
+            Some(sb),
+            &[JavaValue::Int(1), JavaValue::Object(Some(b_str))],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("ac"));
+
+        // reverse
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "abc");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "reverse",
+            "()Ljava/lang/StringBuffer;",
+            Some(sb),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("abc"));
+
+        // setCharAt
+        let (sb, snap) = new_shared_buffer(&mut heap, &mut loader, &mut scheduler, &mut context, "abc");
+        let _ = NativeBridge::dispatch_cldc_lang(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "setCharAt",
+            "(IC)V",
+            Some(sb),
+            &[JavaValue::Int(0), JavaValue::Int('Z' as i32)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(0));
+        assert_eq!(heap.get_string_utf8(snap).as_deref(), Some("abc"));
     }
 }

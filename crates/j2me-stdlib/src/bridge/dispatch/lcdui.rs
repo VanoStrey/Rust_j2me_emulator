@@ -1920,32 +1920,60 @@ impl NativeBridge {
                         return Some(Ok(Some(JavaValue::Object(Some(id)))));
                     } else if args.len() == 3 {
                         // createImage(byte[] data, int offset, int len) -> Non-strict PNG
-                        let byte_arr_id = args[0].as_object().ok().flatten();
+                        let id = match args[0].as_object().ok().flatten() {
+                            Some(id) => id,
+                            None => {
+                                let exc = heap.alloc_instance("java/lang/NullPointerException");
+                                return Some(Err(format!(
+                                    "EXC:java/lang/NullPointerException:{}",
+                                    exc.0
+                                )));
+                            }
+                        };
                         let offset_i = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
                         let len_i = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
 
-                        if let Some(id) = byte_arr_id {
+                        let slice_res: Result<Option<Vec<u8>>, ()> =
                             if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(id) {
-                                if offset_i < 0
-                                    || len_i < 0
-                                    || (offset_i as usize) + (len_i as usize) > b.len()
-                                {
-                                    return Some(Err(
-                                        "EXC:java/lang/ArrayIndexOutOfBoundsException: array index out of bounds"
-                                            .to_string(),
-                                    ));
+                                let end_opt = if offset_i < 0 || len_i < 0 {
+                                    None
+                                } else {
+                                    (offset_i as usize).checked_add(len_i as usize)
+                                };
+                                match end_opt {
+                                    Some(end) if end <= b.len() => {
+                                        let offset = offset_i as usize;
+                                        Ok(Some(b[offset..end].iter().map(|&x| x as u8).collect()))
+                                    }
+                                    _ => Err(()),
                                 }
-                                let offset = offset_i as usize;
-                                let len = len_i as usize;
-                                let raw_slice: Vec<u8> =
-                                    b[offset..offset + len].iter().map(|&x| x as u8).collect();
-                                if let Ok(img) = Image::from_bytes(&raw_slice) {
-                                    let img_id =
-                                        heap.alloc_instance("javax/microedition/lcdui/Image");
-                                    context.images.insert(img_id, img);
-                                    return Some(Ok(Some(JavaValue::Object(Some(img_id)))));
-                                }
+                            } else {
+                                Ok(None)
+                            };
+                        let raw_slice = match slice_res {
+                            Ok(opt) => opt,
+                            Err(()) => {
+                                let exc =
+                                    heap.alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
+                                return Some(Err(format!(
+                                    "EXC:java/lang/ArrayIndexOutOfBoundsException:{}",
+                                    exc.0
+                                )));
                             }
+                        };
+                        if let Some(raw_slice) = raw_slice {
+                            if let Ok(img) = Image::from_bytes(&raw_slice) {
+                                let img_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+                                context.images.insert(img_id, img);
+                                return Some(Ok(Some(JavaValue::Object(Some(img_id)))));
+                            }
+                        }
+                        if context.strict_mode {
+                            let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                            return Some(Err(format!(
+                                "EXC:java/lang/IllegalArgumentException:{}",
+                                exc.0
+                            )));
                         }
                     } else if args.len() == 6 {
                         // createImage(Image image, int x, int y, int width, int height, int transform)
@@ -1966,7 +1994,11 @@ impl NativeBridge {
                             return Some(Err(format!("EXC:java/lang/IllegalArgumentException:{}", exc.0)));
                         }
                         if let Some(src) = context.images.get(&src_id) {
-                            if sx < 0 || sy < 0 || sx + sw > src.width || sy + sh > src.height {
+                            if sx < 0
+                                || sy < 0
+                                || sx.checked_add(sw).is_none_or(|e| e > src.width)
+                                || sy.checked_add(sh).is_none_or(|e| e > src.height)
+                            {
                                 let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
                                 return Some(Err(format!(
                                     "EXC:java/lang/IllegalArgumentException:{}",
@@ -2067,7 +2099,10 @@ impl NativeBridge {
                                     heap.set_field(
                                         stream_id,
                                         "pos",
-                                        JavaValue::Int((pos + raw.len()) as i32),
+                                        JavaValue::Int(
+                                            pos.saturating_add(raw.len()).min(i32::MAX as usize)
+                                                as i32,
+                                        ),
                                     );
                                     if let Ok(img) = Image::from_bytes(&raw) {
                                         let img_id =
@@ -2076,6 +2111,10 @@ impl NativeBridge {
                                         return Some(Ok(Some(JavaValue::Object(Some(img_id)))));
                                     }
                                 }
+                            }
+                            if context.strict_mode {
+                                let exc = heap.alloc_instance("java/io/IOException");
+                                return Some(Err(format!("EXC:java/io/IOException:{}", exc.0)));
                             }
                         }
                     }
@@ -2302,7 +2341,9 @@ impl NativeBridge {
         }
 
 
-        if cls == "javax/microedition/lcdui/CustomItem" {
+        if cls == "javax/microedition/lcdui/CustomItem"
+            || class_loader.is_instance_of(&cls, "javax/microedition/lcdui/CustomItem")
+        {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
                 "<init>" => {
@@ -2342,5 +2383,150 @@ impl NativeBridge {
 
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_image_byte_array_and_stream_error_semantics() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(64, 64, 44100);
+
+        // 1. null byte[] -> NullPointerException with real ObjectId
+        let err_null = NativeBridge::dispatch(
+            "javax/microedition/lcdui/Image",
+            "createImage",
+            "([BII)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(None), JavaValue::Int(0), JavaValue::Int(0)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .unwrap_err();
+        assert!(err_null.starts_with("EXC:java/lang/NullPointerException:"));
+        assert!(err_null
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .is_ok());
+
+        // 2. OOB & i32::MAX overflow -> ArrayIndexOutOfBoundsException with real ObjectId
+        let arr = heap.alloc_array(ArrayData::Byte(vec![1, 2, 3, 4]));
+        for &(off, len) in &[(-1, 2), (2, 3), (i32::MAX, 1)] {
+            let err_oob = NativeBridge::dispatch(
+                "javax/microedition/lcdui/Image",
+                "createImage",
+                "([BII)Ljavax/microedition/lcdui/Image;",
+                None,
+                &[
+                    JavaValue::Object(Some(arr)),
+                    JavaValue::Int(off),
+                    JavaValue::Int(len),
+                ],
+                &mut heap,
+                &mut cl,
+                &mut sched,
+                &mut ctx,
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                err_oob.starts_with("EXC:java/lang/ArrayIndexOutOfBoundsException:"),
+                "unexpected err: {err_oob}"
+            );
+            assert!(
+                err_oob.rsplit(':').next().unwrap().parse::<usize>().is_ok(),
+                "AIOOBE must carry real numeric ObjectId, got: {err_oob}"
+            );
+        }
+
+        // 3. Invalid image bytes: non-strict -> 1x1 fallback; strict -> IllegalArgumentException
+        ctx.strict_mode = false;
+        let legacy_img = NativeBridge::dispatch(
+            "javax/microedition/lcdui/Image",
+            "createImage",
+            "([BII)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(arr)), JavaValue::Int(0), JavaValue::Int(4)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .unwrap();
+        assert_eq!(ctx.images.get(&legacy_img).unwrap().width, 1);
+
+        ctx.strict_mode = true;
+        let strict_err = NativeBridge::dispatch(
+            "javax/microedition/lcdui/Image",
+            "createImage",
+            "([BII)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(arr)), JavaValue::Int(0), JavaValue::Int(4)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .unwrap_err();
+        assert!(strict_err.starts_with("EXC:java/lang/IllegalArgumentException:"));
+
+        // 4. Invalid InputStream bytes: non-strict -> 1x1 fallback; strict -> IOException
+        let bais = heap.alloc_instance("java/io/ByteArrayInputStream");
+        heap.set_field(bais, "buf", JavaValue::Object(Some(arr)));
+        heap.set_field(bais, "pos", JavaValue::Int(0));
+        heap.set_field(bais, "count", JavaValue::Int(4));
+
+        ctx.strict_mode = false;
+        let legacy_stream_img = NativeBridge::dispatch(
+            "javax/microedition/lcdui/Image",
+            "createImage",
+            "(Ljava/io/InputStream;)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(bais))],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .unwrap();
+        assert_eq!(ctx.images.get(&legacy_stream_img).unwrap().width, 1);
+
+        heap.set_field(bais, "pos", JavaValue::Int(0));
+        ctx.strict_mode = true;
+        let strict_io_err = NativeBridge::dispatch(
+            "javax/microedition/lcdui/Image",
+            "createImage",
+            "(Ljava/io/InputStream;)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(bais))],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .unwrap_err();
+        assert!(strict_io_err.starts_with("EXC:java/io/IOException:"));
     }
 }

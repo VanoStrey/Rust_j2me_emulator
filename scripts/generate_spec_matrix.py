@@ -523,9 +523,12 @@ def scan_vm_and_wasm_metrics() -> dict[str, object]:
     emu_src = EMULATOR_GC_RS.read_text(encoding="utf-8")
     wasm_src = WASM_LIB_RS.read_text(encoding="utf-8")
 
-    # Count non-test `.unwrap()` in interpreter.rs
+    # Count non-test `.unwrap()` in interpreter.rs (ignoring `//` line comments)
     interp_prod = interp_src.split("#[cfg(test)]")[0]
-    interp_unwraps = len(re.findall(r"\.unwrap\(\)", interp_prod))
+    interp_unwraps = sum(
+        len(re.findall(r"\.unwrap\(\)", line.split("//", 1)[0]))
+        for line in interp_prod.splitlines()
+    )
 
     # Count decoded opcodes in instruction.rs (including `0x.. ..= 0x..` ranges)
     opcodes: set[int] = set()
@@ -564,7 +567,7 @@ def scan_vm_and_wasm_metrics() -> dict[str, object]:
 
     has_emu_set_sound = any(fn == "emu_set_sound" for fn, _ in export_fns)
 
-    # Check GC root hygiene in emulator.rs `force_gc` (exact function body up to `let collected =` and end brace)
+    # Check GC root hygiene in emulator/gc.rs `force_gc` (exact function body up to `let collected =` and end brace)
     force_gc_body = ""
     if "pub fn force_gc(" in emu_src:
         tail = emu_src.split("pub fn force_gc(", 1)[1]
@@ -661,7 +664,7 @@ def generate_markdown() -> str:
         else "PASS: exact trace & weak peer retention"
     )
     out.append(
-        f"| **GC Native Peer Root Discipline** (`emulator.rs`) | {'Unconditional map pinning' if metrics['unconditional_sprite_roots'] else 'Weak native peer maps'} / `displayable_commands` rooted=`{metrics['roots_displayable_commands']}` | Weak peer maps retained post-mark + strong active callback roots | {gc_status} |"
+        f"| **GC Native Peer Root Discipline** (`emulator/gc.rs`) | {'Unconditional map pinning' if metrics['unconditional_sprite_roots'] else 'Weak native peer maps'} / `displayable_commands` rooted=`{metrics['roots_displayable_commands']}` | Weak peer maps retained post-mark + strong active callback roots | {gc_status} |"
     )
     out.append("")
     out.append("---")

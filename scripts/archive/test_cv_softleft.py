@@ -17,7 +17,7 @@ def test_keys(keys, name):
     
     cmd = [
         "./target/release/j2me-cli",
-        "--jar", "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaAoS.jar",
+        "--jar", "../j2me_market/roms/Games/CastlevaniaAoS.jar",
         "--ticks", str(tick + 60),
         "--dump-dir", out_dir,
         "--input", script_path

@@ -24,19 +24,19 @@ const TARGET_GAMES = [
   { id: 'cyberpunk', name: 'Cyberpunk: Arasakas Plot', jarPath: 'cyberpunk.jar' },
 
   // Market Games Sample
-  { id: 'box_panic', name: 'Box Panic', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/BoxPanic.jar' },
-  { id: 'contra_super', name: 'Contra: Super Spirits', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/ContraSuperSpirits.jar' },
-  { id: 'binary_land', name: 'Binary Land BW', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/BinaryLandBW.jar' },
-  { id: 'bomberman_panic', name: 'Bomberman Panic', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/BombermanPanic-176.jar' },
-  { id: 'mines', name: 'Mines', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/Mines.jar' },
-  { id: 'might_and_magic', name: 'Might And Magic', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/MightAndMagic-128.jar' },
-  { id: 'heroic_companion', name: 'Heroic Companion: Trail of Immortals', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/HeroicCompanionTrailOfTheImmortals.jar' },
-  { id: 'kobe_bryant', name: 'Kobe Bryant Pro Basketball 08', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/KobeBryantProBasketball08.jar' },
-  { id: 'cupid_3d', name: 'Cupid 3D', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/Cupid3D.jar' },
-  { id: 'duke_nukem_2', name: 'Duke Nukem Mobile 2', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/DukeNukemMobile2.jar' },
-  { id: 'chicken_run', name: 'Chicken Run', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/ChickenRun.jar' },
-  { id: 'bombix', name: 'Bombix', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/Bombix.jar' },
-  { id: 'mad_chemist', name: 'Mad Chemist', jarPath: '/Users/foolvan/Desktop/j2me_market/roms/Games/MadChemist.jar' },
+  { id: 'box_panic', name: 'Box Panic', jarPath: '../j2me_market/roms/Games/BoxPanic.jar' },
+  { id: 'contra_super', name: 'Contra: Super Spirits', jarPath: '../j2me_market/roms/Games/ContraSuperSpirits.jar' },
+  { id: 'binary_land', name: 'Binary Land BW', jarPath: '../j2me_market/roms/Games/BinaryLandBW.jar' },
+  { id: 'bomberman_panic', name: 'Bomberman Panic', jarPath: '../j2me_market/roms/Games/BombermanPanic-176.jar' },
+  { id: 'mines', name: 'Mines', jarPath: '../j2me_market/roms/Games/Mines.jar' },
+  { id: 'might_and_magic', name: 'Might And Magic', jarPath: '../j2me_market/roms/Games/MightAndMagic-128.jar' },
+  { id: 'heroic_companion', name: 'Heroic Companion: Trail of Immortals', jarPath: '../j2me_market/roms/Games/HeroicCompanionTrailOfTheImmortals.jar' },
+  { id: 'kobe_bryant', name: 'Kobe Bryant Pro Basketball 08', jarPath: '../j2me_market/roms/Games/KobeBryantProBasketball08.jar' },
+  { id: 'cupid_3d', name: 'Cupid 3D', jarPath: '../j2me_market/roms/Games/Cupid3D.jar' },
+  { id: 'duke_nukem_2', name: 'Duke Nukem Mobile 2', jarPath: '../j2me_market/roms/Games/DukeNukemMobile2.jar' },
+  { id: 'chicken_run', name: 'Chicken Run', jarPath: '../j2me_market/roms/Games/ChickenRun.jar' },
+  { id: 'bombix', name: 'Bombix', jarPath: '../j2me_market/roms/Games/Bombix.jar' },
+  { id: 'mad_chemist', name: 'Mad Chemist', jarPath: '../j2me_market/roms/Games/MadChemist.jar' },
 ];
 
 async function main() {

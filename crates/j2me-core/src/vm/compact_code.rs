@@ -19,7 +19,6 @@ pub struct CompactFieldRef {
     pub class_name: String,
     pub field_name: String,
     pub descriptor: String,
-    pub typed_key: String,
     /// Monomorphic inline cache storing the resolved flat `FieldSlot` on first hit.
     /// `u32::MAX` sentinel = unresolved; `u32::MAX - 1` = known non-slot (fallback);
     /// otherwise `FieldSlot(v)`.
@@ -28,9 +27,6 @@ pub struct CompactFieldRef {
     pub clinit_done: Cell<bool>,
     /// Monomorphic inline cache for resolved flat `ClassLoader::static_slots` index (`SLOT_UNRESOLVED` = unresolved).
     cached_static_slot: Cell<u32>,
-    /// Epoch-validated inline cache for `GetStatic` (0 = empty/invalid).
-    cached_static_ver: Cell<u64>,
-    cached_static_val: Cell<crate::heap::value::JavaValue>,
 }
 
 const SLOT_UNRESOLVED: u32 = u32::MAX;
@@ -38,17 +34,13 @@ const SLOT_NO_FLAT: u32 = u32::MAX - 1;
 
 impl CompactFieldRef {
     pub fn new(class_name: String, field_name: String, descriptor: String) -> Self {
-        let typed_key = format!("{}:{}", field_name, descriptor);
         Self {
             class_name,
             field_name,
             descriptor,
-            typed_key,
             cached_slot: Cell::new(SLOT_UNRESOLVED),
             clinit_done: Cell::new(false),
             cached_static_slot: Cell::new(SLOT_UNRESOLVED),
-            cached_static_ver: Cell::new(0),
-            cached_static_val: Cell::new(crate::heap::value::JavaValue::Int(0)),
         }
     }
 
@@ -65,23 +57,6 @@ impl CompactFieldRef {
     #[inline(always)]
     pub fn store_static_slot(&self, slot: u32) {
         self.cached_static_slot.set(slot);
-    }
-
-    #[inline(always)]
-    pub fn cached_static(&self, version: u64) -> Option<crate::heap::value::JavaValue> {
-        if version != 0 && self.cached_static_ver.get() == version {
-            Some(self.cached_static_val.get())
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    pub fn store_static(&self, version: u64, val: crate::heap::value::JavaValue) {
-        if version != 0 {
-            self.cached_static_val.set(val);
-            self.cached_static_ver.set(version);
-        }
     }
 
     #[inline(always)]

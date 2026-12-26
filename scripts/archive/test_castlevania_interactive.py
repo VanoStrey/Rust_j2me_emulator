@@ -12,7 +12,7 @@ def run_scenario(name, input_script, ticks=360):
     
     cmd = [
         "./target/release/j2me-cli",
-        "--jar", "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaAoS.jar",
+        "--jar", "../j2me_market/roms/Games/CastlevaniaAoS.jar",
         "--ticks", str(ticks),
         "--dump-dir", out_dir,
         "--input", script_path

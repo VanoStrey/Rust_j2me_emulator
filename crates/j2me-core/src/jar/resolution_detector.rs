@@ -149,11 +149,7 @@ impl ResolutionDetector {
         }
     }
 
-    /// Priority 1: Check Manifest & JAD properties.
-    pub fn detect_from_manifest_or_jad(
-        manifest: Option<&Manifest>,
-        jad: Option<&Jad>,
-    ) -> Option<(u32, u32)> {
+    fn detect_from_props<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<(u32, u32)> {
         // Properties with combined WxH or W,H
         const COMBINED_KEYS: &[&str] = &[
             "Nokia-MIDlet-Original-Display-Size",
@@ -173,7 +169,7 @@ impl ResolutionDetector {
         ];
 
         for &key in COMBINED_KEYS {
-            if let Some(val) = Jad::resolve_property(jad, manifest, key) {
+            if let Some(val) = get(key) {
                 if let Some((w, h)) = Self::parse_dimension_str(val) {
                     return Some((w, h));
                 }
@@ -195,10 +191,10 @@ impl ResolutionDetector {
         ];
 
         for &w_key in WIDTH_KEYS {
-            if let Some(w_str) = Jad::resolve_property(jad, manifest, w_key) {
+            if let Some(w_str) = get(w_key) {
                 if let Ok(w) = w_str.trim().parse::<u32>() {
                     for &h_key in HEIGHT_KEYS {
-                        if let Some(h_str) = Jad::resolve_property(jad, manifest, h_key) {
+                        if let Some(h_str) = get(h_key) {
                             if let Ok(h) = h_str.trim().parse::<u32>() {
                                 if (32..=1920).contains(&w) && (32..=1920).contains(&h) {
                                     return Some((w, h));
@@ -210,6 +206,24 @@ impl ResolutionDetector {
             }
         }
 
+        None
+    }
+
+    /// Priority 1: Check ALL JAD properties before falling back to Manifest properties.
+    pub fn detect_from_manifest_or_jad(
+        manifest: Option<&Manifest>,
+        jad: Option<&Jad>,
+    ) -> Option<(u32, u32)> {
+        if let Some(j) = jad {
+            if let Some(dims) = Self::detect_from_props(|k| j.get(k)) {
+                return Some(dims);
+            }
+        }
+        if let Some(m) = manifest {
+            if let Some(dims) = Self::detect_from_props(|k| m.get(k)) {
+                return Some(dims);
+            }
+        }
         None
     }
 
@@ -294,6 +308,9 @@ impl ResolutionDetector {
                                     return Some((w, h));
                                 }
                             }
+                            // Roll back to `start_h` so a failed pair like `2005_240` in
+                            // `FIFA_2005_240x320.jar` does not consume `240` before `240x320`.
+                            i = start_h;
                         }
                     }
                 }
@@ -402,24 +419,32 @@ impl ResolutionDetector {
         // wider UI images or M3G models with wider assets exist.
         let ignore_128_texture = (has_m3g && max_raw_w > 128) || max_raw_w >= 176;
 
-        // 1. Check exact match in prioritized images with standard resolutions
-        for &(sw, sh) in STANDARD_RESOLUTIONS {
-            if sw == 128 && sh == 128 && ignore_128_texture {
-                continue;
+        let best_standard_match = |dims: &[(u32, u32)]| -> Option<(u32, u32)> {
+            let mut best: Option<(u32, u32)> = None;
+            let mut best_area: u64 = 0;
+            for &(sw, sh) in STANDARD_RESOLUTIONS {
+                if sw == 128 && sh == 128 && ignore_128_texture {
+                    continue;
+                }
+                if dims.iter().any(|&(w, h)| w == sw && h == sh) {
+                    let area = (sw as u64) * (sh as u64);
+                    if area > best_area {
+                        best_area = area;
+                        best = Some((sw, sh));
+                    }
+                }
             }
-            if prioritized_dims.iter().any(|&(w, h)| w == sw && h == sh) {
-                return Some((sw, sh));
-            }
+            best
+        };
+
+        // 1. Check exact match in prioritized images with standard resolutions (largest area wins)
+        if let Some(res) = best_standard_match(&prioritized_dims) {
+            return Some(res);
         }
 
-        // 2. Check exact match in general images with standard resolutions
-        for &(sw, sh) in STANDARD_RESOLUTIONS {
-            if sw == 128 && sh == 128 && ignore_128_texture {
-                continue;
-            }
-            if general_dims.iter().any(|&(w, h)| w == sw && h == sh) {
-                return Some((sw, sh));
-            }
+        // 2. Check exact match in general images with standard resolutions (largest area wins)
+        if let Some(res) = best_standard_match(&general_dims) {
+            return Some(res);
         }
 
         // 3. Compact MIDP-1.0 / S40 128x128 asset envelope with no wider dimensions in bytecode
@@ -855,5 +880,49 @@ mod tests {
         let res = ResolutionDetector::detect(None, None, Some("MultiRes.jar"), Some(&jar));
         assert_eq!((res.width, res.height), (240, 320));
         assert_eq!(res.source, ResolutionSource::FallbackDefault);
+    }
+
+    #[test]
+    fn test_filename_year_prefix_rollback_detects_resolution() {
+        let res = ResolutionDetector::detect(None, None, Some("FIFA_2005_240x320.jar"), None);
+        assert_eq!((res.width, res.height), (240, 320));
+        assert_eq!(res.source, ResolutionSource::FileName);
+
+        let res2 = ResolutionDetector::detect(None, None, Some("NFS_2006_176_208.jar"), None);
+        assert_eq!((res2.width, res2.height), (176, 208));
+        assert_eq!(res2.source, ResolutionSource::FileName);
+    }
+
+    #[test]
+    fn test_asset_detection_prefers_largest_standard_resolution() {
+        fn fake_png_ihdr(w: u32, h: u32) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(24);
+            bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            bytes.extend_from_slice(&13u32.to_be_bytes());
+            bytes.extend_from_slice(b"IHDR");
+            bytes.extend_from_slice(&w.to_be_bytes());
+            bytes.extend_from_slice(&h.to_be_bytes());
+            bytes
+        }
+
+        let mut entries = std::collections::HashMap::new();
+        entries.insert("sprite_small.png".to_string(), fake_png_ihdr(128, 160));
+        entries.insert("level_canvas.png".to_string(), fake_png_ihdr(240, 320));
+        let jar = JarArchive {
+            entries,
+            manifest: None,
+        };
+        let res = ResolutionDetector::detect(None, None, Some("Game.jar"), Some(&jar));
+        assert_eq!((res.width, res.height), (240, 320));
+        assert_eq!(res.source, ResolutionSource::AssetInspection);
+    }
+
+    #[test]
+    fn test_all_jad_keys_take_precedence_over_manifest_keys() {
+        let m = Manifest::parse("Nokia-MIDlet-Original-Display-Size: 176,208\r\n");
+        let j = Jad::parse("Resolution: 240x320\r\n");
+        let res = ResolutionDetector::detect(Some(&m), Some(&j), None, None);
+        assert_eq!((res.width, res.height), (240, 320));
+        assert_eq!(res.source, ResolutionSource::Manifest);
     }
 }

@@ -337,12 +337,7 @@ impl NativeBridge {
                 }
                 if cls == "java/lang/StringBuffer" || cls == "java/lang/StringBuilder" {
                     let r_id = receiver.unwrap_or(ObjectId(0));
-                    let sid = heap
-                        .get_field(r_id, "str")
-                        .as_object()
-                        .ok()
-                        .flatten()
-                        .unwrap_or(r_id);
+                    let sid = Self::string_buffer_to_string(heap, r_id);
                     return Some(Ok(Some(JavaValue::Object(Some(sid)))));
                 }
                 let s = if let Some(r_id) = receiver {
@@ -779,7 +774,7 @@ impl NativeBridge {
                             .unwrap_or_else(|| "java/lang/Object".to_string())
                     };
                     let self_cls = receiver
-                        .map(&resolve_cls_name)
+                        .map(resolve_cls_name)
                         .unwrap_or_else(|| "java/lang/Object".to_string());
                     let other_cls = resolve_cls_name(other_cls_obj);
                     let assignable = if other_cls.starts_with('[') {
@@ -889,19 +884,33 @@ impl NativeBridge {
                                 .clamp(1, 10);
                             heap.set_field(r_id, "priority", JavaValue::Int(inherited_prio));
                         }
-                        if let Some(target) = args.first() {
-                            if let Ok(Some(obj_id)) = target.as_object() {
-                                let is_string = heap
-                                    .get(obj_id)
-                                    .map(|o| match o {
-                                        ObjectData::Instance(i) => {
-                                            i.class_name == "java/lang/String"
-                                        }
-                                        _ => false,
-                                    })
-                                    .unwrap_or(false);
-                                if !is_string {
-                                    heap.set_field(r_id, "target", *target);
+                        if let Some(arg0) = args.first() {
+                            if let Ok(Some(obj_id)) = arg0.as_object() {
+                                let is_string = matches!(
+                                    heap.get(obj_id),
+                                    Some(ObjectData::String(_))
+                                ) || matches!(
+                                    heap.get(obj_id),
+                                    Some(ObjectData::Instance(i)) if i.class_name == "java/lang/String"
+                                );
+                                if is_string {
+                                    heap.set_field(r_id, "name", *arg0);
+                                } else {
+                                    heap.set_field(r_id, "target", *arg0);
+                                }
+                            }
+                        }
+                        if let Some(arg1) = args.get(1) {
+                            if let Ok(Some(obj_id)) = arg1.as_object() {
+                                let is_string = matches!(
+                                    heap.get(obj_id),
+                                    Some(ObjectData::String(_))
+                                ) || matches!(
+                                    heap.get(obj_id),
+                                    Some(ObjectData::Instance(i)) if i.class_name == "java/lang/String"
+                                );
+                                if is_string {
+                                    heap.set_field(r_id, "name", *arg1);
                                 }
                             }
                         }
@@ -939,11 +948,14 @@ impl NativeBridge {
                             if run_m.is_synchronized() {
                                 run_frame.sync_monitor = Some(target_obj);
                             }
-                            let new_tid = scheduler.spawn(
-                                &format!("{}-run", target_cls),
-                                run_frame,
-                                Some(r_id),
-                            );
+                            let thread_name = heap
+                                .get_field(r_id, "name")
+                                .as_object()
+                                .ok()
+                                .flatten()
+                                .and_then(|sid| heap.get_string_utf8(sid))
+                                .unwrap_or_else(|| format!("{}-run", target_cls));
+                            let new_tid = scheduler.spawn(&thread_name, run_frame, Some(r_id));
                             let heap_prio = heap.get_field(r_id, "priority").as_int().unwrap_or(0);
                             let effective_prio = if (1..=10).contains(&heap_prio) {
                                 heap_prio
@@ -1088,11 +1100,16 @@ impl NativeBridge {
                                 })
                                 .filter(|&t| t > 0)
                                 .unwrap_or(5000);
-                            scheduler.threads[thread_idx].state = ThreadState::Waiting {
-                                monitor: Some(target_rid),
-                                timeout_wake_ms: Some(scheduler.current_time_ms + timeout_ms),
-                                saved_recursion: 0,
-                            };
+                            let total_inst = scheduler.total_instructions();
+                            let wake_ms = scheduler.current_time_ms + timeout_ms;
+                            if let Some(cur) = scheduler.threads.get_mut(thread_idx) {
+                                cur.wait_start_instructions = total_inst;
+                                cur.state = ThreadState::Waiting {
+                                    monitor: Some(target_rid),
+                                    timeout_wake_ms: Some(wake_ms),
+                                    saved_recursion: 0,
+                                };
+                            }
                         }
                     }
                     return Some(Ok(None));
@@ -1259,10 +1276,10 @@ impl NativeBridge {
                 }
                 "abs" => {
                     if let Ok(i) = args[0].as_int() {
-                        return Some(Ok(Some(JavaValue::Int(i.abs()))));
+                        return Some(Ok(Some(JavaValue::Int(i.wrapping_abs()))));
                     }
                     if let Ok(l) = args[0].as_long() {
-                        return Some(Ok(Some(JavaValue::Long(l.abs()))));
+                        return Some(Ok(Some(JavaValue::Long(l.wrapping_abs()))));
                     }
                     if let Ok(f) = args[0].as_float() {
                         return Some(Ok(Some(JavaValue::Float(f.abs()))));
@@ -1304,5 +1321,234 @@ impl NativeBridge {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn dummy_frame() -> Frame {
+        Frame::new(
+            "Test".to_string(),
+            "run".to_string(),
+            "()V".to_string(),
+            Arc::new(Vec::new()),
+            1,
+            1,
+            Vec::new(),
+            Arc::new(HashMap::new()),
+        )
+    }
+
+    #[test]
+    fn thread_init_string_sets_name_not_target() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+        scheduler.spawn("main", dummy_frame(), None);
+
+        let th = heap.alloc_instance("java/lang/Thread");
+        let name_str = heap.alloc_string("Worker-1");
+        let res = NativeBridge::dispatch_cldc_core(
+            "java/lang/Thread",
+            "java/lang/Thread",
+            "<init>",
+            "(Ljava/lang/String;)V",
+            Some(th),
+            &[JavaValue::Object(Some(name_str))],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert!(matches!(res, Some(Ok(None))));
+        assert_eq!(heap.get_field(th, "target").as_object().ok().flatten(), None);
+        assert_eq!(
+            heap.get_field(th, "name")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|id| heap.get_string_utf8(id))
+                .as_deref(),
+            Some("Worker-1")
+        );
+
+        let th2 = heap.alloc_instance("java/lang/Thread");
+        let runnable = heap.alloc_instance("MyRunnable");
+        let name_str2 = heap.alloc_string("Worker-2");
+        let res2 = NativeBridge::dispatch_cldc_core(
+            "java/lang/Thread",
+            "java/lang/Thread",
+            "<init>",
+            "(Ljava/lang/Runnable;Ljava/lang/String;)V",
+            Some(th2),
+            &[
+                JavaValue::Object(Some(runnable)),
+                JavaValue::Object(Some(name_str2)),
+            ],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert!(matches!(res2, Some(Ok(None))));
+        assert_eq!(
+            heap.get_field(th2, "target").as_object().ok().flatten(),
+            Some(runnable)
+        );
+        assert_eq!(
+            heap.get_field(th2, "name")
+                .as_object()
+                .ok()
+                .flatten()
+                .and_then(|id| heap.get_string_utf8(id))
+                .as_deref(),
+            Some("Worker-2")
+        );
+    }
+
+    #[test]
+    fn math_abs_min_value_wraps_without_panic() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+
+        let res_i32 = NativeBridge::dispatch_cldc_core(
+            "java/lang/Math",
+            "java/lang/Math",
+            "abs",
+            "(I)I",
+            None,
+            &[JavaValue::Int(i32::MIN)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(res_i32, Some(Ok(Some(JavaValue::Int(i32::MIN)))));
+
+        let res_i64 = NativeBridge::dispatch_cldc_core(
+            "java/lang/Math",
+            "java/lang/Math",
+            "abs",
+            "(J)J",
+            None,
+            &[JavaValue::Long(i64::MIN)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(res_i64, Some(Ok(Some(JavaValue::Long(i64::MIN)))));
+    }
+
+    #[test]
+    fn string_buffer_to_string_sets_shared_for_cow() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+
+        let sb = heap.alloc_instance("java/lang/StringBuffer");
+        let init_str = heap.alloc_string("hello");
+        let _ = NativeBridge::dispatch(
+            "java/lang/StringBuffer",
+            "<init>",
+            "(Ljava/lang/String;)V",
+            Some(sb),
+            &[JavaValue::Object(Some(init_str))],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+
+        let snap_res = NativeBridge::dispatch_cldc_core(
+            "java/lang/StringBuffer",
+            "java/lang/StringBuffer",
+            "toString",
+            "()Ljava/lang/String;",
+            Some(sb),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        let snap_id = match snap_res {
+            Some(Ok(Some(JavaValue::Object(Some(id))))) => id,
+            other => panic!("unexpected toString result: {:?}", other),
+        };
+        assert_eq!(heap.get_field(sb, "shared").as_int(), Ok(1));
+
+        let world = heap.alloc_string(" world");
+        let _ = NativeBridge::dispatch(
+            "java/lang/StringBuffer",
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuffer;",
+            Some(sb),
+            &[JavaValue::Object(Some(world))],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+
+        assert_eq!(heap.get_string_utf8(snap_id).as_deref(), Some("hello"));
+        let after_id = NativeBridge::string_buffer_to_string(&mut heap, sb);
+        assert_eq!(
+            heap.get_string_utf8(after_id).as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn thread_join_records_wait_start_instructions() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+
+        let main_obj = heap.alloc_instance("java/lang/Thread");
+        let worker_obj = heap.alloc_instance("java/lang/Thread");
+        scheduler.spawn("main", dummy_frame(), Some(main_obj));
+        scheduler.spawn("worker", dummy_frame(), Some(worker_obj));
+        scheduler.threads[0].instructions_executed = 123_456;
+        scheduler.threads[1].instructions_executed = 50_000;
+        let expected_total = scheduler.total_instructions();
+
+        let res = NativeBridge::dispatch_cldc_core(
+            "java/lang/Thread",
+            "java/lang/Thread",
+            "join",
+            "()V",
+            Some(worker_obj),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert!(matches!(res, Some(Ok(None))));
+        assert_eq!(scheduler.threads[0].wait_start_instructions, expected_total);
+        assert!(matches!(
+            scheduler.threads[0].state,
+            ThreadState::Waiting {
+                monitor: Some(m),
+                ..
+            } if m == worker_obj
+        ));
     }
 }

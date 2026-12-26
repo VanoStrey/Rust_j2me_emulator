@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--local-market-dir",
-        default="/Users/foolvan/Desktop/j2me_market/data",
+        default=str(Path(os.environ.get("J2ME_MARKET_DIR", "../j2me_market")) / "data"),
         help="Local j2me_market data directory fallback",
     )
     parser.add_argument(

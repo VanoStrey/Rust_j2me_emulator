@@ -6,5 +6,5 @@ pub mod rasterizer;
 pub use math::Mat4;
 pub use rasterizer::{
     FogParams, MascotActionTable, MascotFigure, MascotGraphics3D, MascotUtil3D, SoftwareRenderer3D,
-    Vertex3D,
+    Vertex3D, ViewportRect,
 };

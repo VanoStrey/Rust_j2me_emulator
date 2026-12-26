@@ -7,6 +7,28 @@ use j2me_core::heap::value::JavaValue;
 use j2me_core::threads::scheduler::Scheduler;
 use j2me_core::vm::class_loader::ClassLoader;
 
+/// Zero-allocation error type for stream reads; Java exception objects are materialized only
+/// when a throwing API (e.g. `readByte`/`readInt`/`readFully`) actually needs to throw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamReadError {
+    Eof,
+    NullPointer,
+    Io,
+}
+
+impl StreamReadError {
+    #[cold]
+    pub(in crate::bridge) fn into_java_exception(self, heap: &mut Heap) -> String {
+        let cls = match self {
+            StreamReadError::Eof => "java/io/EOFException",
+            StreamReadError::NullPointer => "java/lang/NullPointerException",
+            StreamReadError::Io => "java/io/IOException",
+        };
+        let exc_id = heap.alloc_instance(cls);
+        format!("EXC:{}:{}", cls, exc_id.0)
+    }
+}
+
 impl NativeBridge {
     pub(in crate::bridge) fn get_rms_name(receiver: Option<ObjectId>, heap: &Heap) -> String {
         receiver
@@ -402,41 +424,33 @@ impl NativeBridge {
         Some(out_bytes)
     }
 
-    /// Reads `N` big-endian bytes from a `DataInputStream` with a single stream/field resolution
-    /// (avoids 2×/4×/8× redundant heap & HashMap lookups for `readShort`/`readInt`/`readLong`).
+    /// Zero-allocation helper reading `N` big-endian bytes from a `DataInputStream` with a single
+    /// stream/field resolution. Returns [`StreamReadError`] without allocating exception objects
+    /// or formatting strings on EOF/error.
     #[inline]
-    pub(in crate::bridge) fn data_stream_read_bytes<const N: usize>(
+    pub(in crate::bridge) fn data_stream_read_bytes_raw<const N: usize>(
         heap: &mut Heap,
         dis_id: Option<ObjectId>,
-    ) -> Result<[u8; N], String> {
-        let r = match dis_id {
-            Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
-            }
-        };
-        let inner_id = match heap.get_field(r, "in").as_object().ok().flatten() {
-            Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
-            }
-        };
+    ) -> Result<[u8; N], StreamReadError> {
+        let r = dis_id.ok_or(StreamReadError::NullPointer)?;
+        let inner_id = heap
+            .get_field(r, "in")
+            .as_object()
+            .ok()
+            .flatten()
+            .ok_or(StreamReadError::NullPointer)?;
         let in_stream = Self::resolve_stream_source(heap, inner_id);
-        let buf_id = match heap.get_field(in_stream, "buf").as_object().ok().flatten() {
-            Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/io/IOException");
-                return Err(format!("EXC:java/io/IOException:{}", exc_id.0));
-            }
-        };
+        let buf_id = heap
+            .get_field(in_stream, "buf")
+            .as_object()
+            .ok()
+            .flatten()
+            .ok_or(StreamReadError::Io)?;
         let pos = heap.get_field(in_stream, "pos").as_int().unwrap_or(0);
         let count = heap.get_field(in_stream, "count").as_int().unwrap_or(0);
 
         if pos < 0 || pos.saturating_add(N as i32) > count {
-            let exc_id = heap.alloc_instance("java/io/EOFException");
-            return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+            return Err(StreamReadError::Eof);
         }
 
         let start = pos as usize;
@@ -444,8 +458,7 @@ impl NativeBridge {
         let mut out = [0u8; N];
         if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(buf_id) {
             if end > b.len() {
-                let exc_id = heap.alloc_instance("java/io/EOFException");
-                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+                return Err(StreamReadError::Eof);
             }
             for (dst, &src) in out.iter_mut().zip(&b[start..end]) {
                 *dst = src as u8;
@@ -454,8 +467,18 @@ impl NativeBridge {
             return Ok(out);
         }
 
-        let exc_id = heap.alloc_instance("java/io/IOException");
-        Err(format!("EXC:java/io/IOException:{}", exc_id.0))
+        Err(StreamReadError::Io)
+    }
+
+    /// Reads `N` big-endian bytes from a `DataInputStream` with a single stream/field resolution
+    /// (avoids 2×/4×/8× redundant heap & HashMap lookups for `readShort`/`readInt`/`readLong`).
+    #[inline]
+    pub(in crate::bridge) fn data_stream_read_bytes<const N: usize>(
+        heap: &mut Heap,
+        dis_id: Option<ObjectId>,
+    ) -> Result<[u8; N], String> {
+        Self::data_stream_read_bytes_raw::<N>(heap, dis_id)
+            .map_err(|err| err.into_java_exception(heap))
     }
 
     /// Reads `len` bytes from a `DataInputStream` in a single stream/field lookup.
@@ -466,55 +489,40 @@ impl NativeBridge {
     ) -> Result<Vec<u8>, String> {
         let r = match dis_id {
             Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
-            }
+            None => return Err(StreamReadError::NullPointer.into_java_exception(heap)),
         };
         let inner_id = match heap.get_field(r, "in").as_object().ok().flatten() {
             Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/lang/NullPointerException");
-                return Err(format!("EXC:java/lang/NullPointerException:{}", exc_id.0));
-            }
+            None => return Err(StreamReadError::NullPointer.into_java_exception(heap)),
         };
         let in_stream = Self::resolve_stream_source(heap, inner_id);
         let buf_id = match heap.get_field(in_stream, "buf").as_object().ok().flatten() {
             Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/io/IOException");
-                return Err(format!("EXC:java/io/IOException:{}", exc_id.0));
-            }
+            None => return Err(StreamReadError::Io.into_java_exception(heap)),
         };
         let pos = heap.get_field(in_stream, "pos").as_int().unwrap_or(0);
         let count = heap.get_field(in_stream, "count").as_int().unwrap_or(0);
 
         let len_i32 = match i32::try_from(len) {
             Ok(v) => v,
-            Err(_) => {
-                let exc_id = heap.alloc_instance("java/io/EOFException");
-                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
-            }
+            Err(_) => return Err(StreamReadError::Eof.into_java_exception(heap)),
         };
         if pos < 0 || pos.saturating_add(len_i32) > count {
-            let exc_id = heap.alloc_instance("java/io/EOFException");
-            return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+            return Err(StreamReadError::Eof.into_java_exception(heap));
         }
 
         let start = pos as usize;
         let end = start + len;
         if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(buf_id) {
             if end > b.len() {
-                let exc_id = heap.alloc_instance("java/io/EOFException");
-                return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+                return Err(StreamReadError::Eof.into_java_exception(heap));
             }
             let out: Vec<u8> = b[start..end].iter().map(|&v| v as u8).collect();
             heap.set_field(in_stream, "pos", JavaValue::Int(pos + len_i32));
             return Ok(out);
         }
 
-        let exc_id = heap.alloc_instance("java/io/IOException");
-        Err(format!("EXC:java/io/IOException:{}", exc_id.0))
+        Err(StreamReadError::Io.into_java_exception(heap))
     }
 
     #[inline]
@@ -525,29 +533,32 @@ impl NativeBridge {
         Self::data_stream_read_bytes::<1>(heap, dis_id).map(|[b]| b)
     }
 
-    pub(in crate::bridge) fn stream_read_bytes(
+    pub(in crate::bridge) fn stream_read_bytes_raw(
         heap: &mut Heap,
         stream_id: ObjectId,
         dst_arr_id: ObjectId,
         off: usize,
         len: usize,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, StreamReadError> {
         let stream_id = Self::resolve_stream_source(heap, stream_id);
-        let buf_id = match heap.get_field(stream_id, "buf").as_object().ok().flatten() {
-            Some(id) => id,
-            None => {
-                let exc_id = heap.alloc_instance("java/io/IOException");
-                return Err(format!("EXC:java/io/IOException:{}", exc_id.0));
-            }
-        };
-        let pos = heap.get_field(stream_id, "pos").as_int().unwrap_or(0) as usize;
-        let count = heap.get_field(stream_id, "count").as_int().unwrap_or(0) as usize;
+        let buf_id = heap
+            .get_field(stream_id, "buf")
+            .as_object()
+            .ok()
+            .flatten()
+            .ok_or(StreamReadError::Io)?;
+        let pos_i = heap.get_field(stream_id, "pos").as_int().unwrap_or(0);
+        let count_i = heap.get_field(stream_id, "count").as_int().unwrap_or(0);
 
-        if pos >= count && len > 0 {
-            let exc_id = heap.alloc_instance("java/io/EOFException");
-            return Err(format!("EXC:java/io/EOFException:{}", exc_id.0));
+        if (pos_i < 0 || pos_i >= count_i) && len > 0 {
+            return Err(StreamReadError::Eof);
+        }
+        if pos_i < 0 || count_i <= pos_i {
+            return Ok(0);
         }
 
+        let pos = pos_i as usize;
+        let count = count_i as usize;
         let avail = count.saturating_sub(pos);
         let to_copy = len.min(avail);
         if to_copy == 0 {
@@ -572,6 +583,17 @@ impl NativeBridge {
         }
         heap.set_field(stream_id, "pos", JavaValue::Int((pos + to_copy) as i32));
         Ok(to_copy)
+    }
+
+    pub(in crate::bridge) fn stream_read_bytes(
+        heap: &mut Heap,
+        stream_id: ObjectId,
+        dst_arr_id: ObjectId,
+        off: usize,
+        len: usize,
+    ) -> Result<usize, String> {
+        Self::stream_read_bytes_raw(heap, stream_id, dst_arr_id, off, len)
+            .map_err(|err| err.into_java_exception(heap))
     }
 
     pub(in crate::bridge) fn output_stream_write_bytes(heap: &mut Heap, receiver: Option<ObjectId>, bytes: &[i8]) {

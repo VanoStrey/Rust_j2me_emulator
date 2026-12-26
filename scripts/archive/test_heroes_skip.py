@@ -44,7 +44,7 @@ with open(script_path, "w") as f:
 
 cmd = [
     "./target/release/j2me-cli",
-    "--jar", "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar",
+    "--jar", "../j2me_market/roms/raw/heroes_lore.jar",
     "--jad", "experiments/heroes_lore/heroes_lore.jad",
     "--ticks", "1450",
     "--dump-dir", dump_dir,

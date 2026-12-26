@@ -119,7 +119,7 @@ impl ClassFile {
         let interfaces_count = u16::from_be_bytes([reader[0], reader[1]]) as usize;
         reader = &reader[2..];
 
-        let mut interfaces = Vec::with_capacity(interfaces_count);
+        let mut interfaces = Vec::with_capacity(interfaces_count.min(reader.len() / 2));
         for _ in 0..interfaces_count {
             if reader.len() < 2 {
                 return Err("Unexpected EOF reading interface index".to_string());
@@ -138,7 +138,7 @@ impl ClassFile {
         let fields_count = u16::from_be_bytes([reader[0], reader[1]]) as usize;
         reader = &reader[2..];
 
-        let mut fields = Vec::with_capacity(fields_count);
+        let mut fields = Vec::with_capacity(fields_count.min(reader.len() / 8));
         for _ in 0..fields_count {
             if reader.len() < 8 {
                 return Err("Unexpected EOF reading field header".to_string());
@@ -158,7 +158,7 @@ impl ClassFile {
                 .ok_or_else(|| "Invalid field descriptor index".to_string())?
                 .to_string();
 
-            let mut attributes = Vec::with_capacity(attr_count);
+            let mut attributes = Vec::with_capacity(attr_count.min(reader.len() / 6));
             for _ in 0..attr_count {
                 attributes.push(AttributeInfo::parse(&mut reader, &constant_pool)?);
             }
@@ -177,7 +177,7 @@ impl ClassFile {
         let methods_count = u16::from_be_bytes([reader[0], reader[1]]) as usize;
         reader = &reader[2..];
 
-        let mut methods = Vec::with_capacity(methods_count);
+        let mut methods = Vec::with_capacity(methods_count.min(reader.len() / 8));
         for _ in 0..methods_count {
             if reader.len() < 8 {
                 return Err("Unexpected EOF reading method header".to_string());
@@ -197,7 +197,7 @@ impl ClassFile {
                 .ok_or_else(|| "Invalid method descriptor index".to_string())?
                 .to_string();
 
-            let mut attributes = Vec::with_capacity(attr_count);
+            let mut attributes = Vec::with_capacity(attr_count.min(reader.len() / 6));
             for _ in 0..attr_count {
                 attributes.push(AttributeInfo::parse(&mut reader, &constant_pool)?);
             }
@@ -216,7 +216,7 @@ impl ClassFile {
         let attr_count = u16::from_be_bytes([reader[0], reader[1]]) as usize;
         reader = &reader[2..];
 
-        let mut attributes = Vec::with_capacity(attr_count);
+        let mut attributes = Vec::with_capacity(attr_count.min(reader.len() / 6));
         for _ in 0..attr_count {
             attributes.push(AttributeInfo::parse(&mut reader, &constant_pool)?);
         }

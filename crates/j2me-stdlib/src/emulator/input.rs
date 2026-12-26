@@ -2,6 +2,7 @@ use super::J2meEmulator;
 
 impl J2meEmulator {
     pub fn key_event(&mut self, key_code: i32, pressed: bool) {
+        self.quiescent_wait_ms = 0.0;
         self.context.input_delivered_count += 1;
         self.context.last_input_event = Some(format!(
             "key={} ({}) at t={:.1}ms",
@@ -20,6 +21,7 @@ impl J2meEmulator {
     }
 
     pub fn pointer_event(&mut self, action_code: i32, x: i32, y: i32) {
+        self.quiescent_wait_ms = 0.0;
         let action = crate::ui::PointerAction::from_code(action_code);
         let clamped_x = x.clamp(0, (self.context.screen_width as i32).saturating_sub(1));
         let clamped_y = y.clamp(0, (self.context.screen_height as i32).saturating_sub(1));

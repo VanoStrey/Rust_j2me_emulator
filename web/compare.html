@@ -770,6 +770,7 @@
     </div>
   </div>
 
+  <script src="wasm_imports.js"></script>
   <script type="module">
     import { TelemetryTracker } from "./telemetry.js";
 
@@ -816,9 +817,15 @@
     // Init Rust WASM
     async function initRustWasm() {
       try {
-        const resp = await fetch("./emulator.wasm");
+        let resp = await fetch("./j2me_wasm.wasm");
+        if (!resp.ok) {
+          resp = await fetch("./emulator.wasm");
+        }
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch WASM binary (HTTP ${resp.status})`);
+        }
         const bytes = await resp.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(bytes, {});
+        const { instance } = await WebAssembly.instantiate(bytes, window.createJ2meWasmImports());
         wasm = instance.exports;
         memory = wasm.memory;
         wasm.emu_init(240, 320, 44100);

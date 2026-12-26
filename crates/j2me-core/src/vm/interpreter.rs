@@ -422,13 +422,12 @@ impl Interpreter {
                                 break;
                             }
                             CompactOp::BALoadU8 => {
-                                let s_len = frame.stack.len();
-                                if s_len < 2 {
+                                let [.., slot, idx_val] = frame.stack.as_mut_slice() else {
                                     hit_fallback = true;
                                     break;
-                                }
+                                };
                                 let (JavaValue::Object(Some(arr_ref)), JavaValue::Int(idx)) =
-                                    (frame.stack[s_len - 2], frame.stack[s_len - 1])
+                                    (*slot, *idx_val)
                                 else {
                                     hit_fallback = true;
                                     break;
@@ -448,8 +447,8 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
+                                *slot = JavaValue::Int((b as u8) as i32);
                                 frame.stack.pop();
-                                *frame.stack.last_mut().unwrap() = JavaValue::Int((b as u8) as i32);
                                 pc += 3;
                                 exec_guard.val += 3;
                             }
@@ -714,12 +713,6 @@ impl Interpreter {
                                 break;
                             }
                             CompactOp::ILoadIALoad(lidx) => {
-                                let Some(JavaValue::Object(Some(arr_ref))) =
-                                    frame.stack.last().copied()
-                                else {
-                                    hit_fallback = true;
-                                    break;
-                                };
                                 let JavaValue::Int(idx) = frame.get_local(lidx as usize) else {
                                     hit_fallback = true;
                                     break;
@@ -728,6 +721,14 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 }
+                                let Some(top) = frame.stack.last_mut() else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Object(Some(arr_ref)) = *top else {
+                                    hit_fallback = true;
+                                    break;
+                                };
                                 let Some(crate::heap::object::ObjectData::Array(
                                     ArrayData::Int(v),
                                 )) = heap.get(arr_ref)
@@ -739,17 +740,11 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
-                                *frame.stack.last_mut().unwrap() = JavaValue::Int(val);
+                                *top = JavaValue::Int(val);
                                 pc += 2;
                                 exec_guard.val += 2;
                             }
                             CompactOp::ILoadBALoad(lidx) => {
-                                let Some(JavaValue::Object(Some(arr_ref))) =
-                                    frame.stack.last().copied()
-                                else {
-                                    hit_fallback = true;
-                                    break;
-                                };
                                 let JavaValue::Int(idx) = frame.get_local(lidx as usize) else {
                                     hit_fallback = true;
                                     break;
@@ -758,6 +753,14 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 }
+                                let Some(top) = frame.stack.last_mut() else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Object(Some(arr_ref)) = *top else {
+                                    hit_fallback = true;
+                                    break;
+                                };
                                 let Some(crate::heap::object::ObjectData::Array(
                                     ArrayData::Byte(v),
                                 )) = heap.get(arr_ref)
@@ -769,7 +772,7 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
-                                *frame.stack.last_mut().unwrap() = JavaValue::Int(val as i32);
+                                *top = JavaValue::Int(val as i32);
                                 pc += 2;
                                 exec_guard.val += 2;
                             }
@@ -778,9 +781,11 @@ impl Interpreter {
                                     hit_fallback = true;
                                     break;
                                 };
-                                let Some(JavaValue::Object(Some(obj_ref))) =
-                                    frame.stack.last().copied()
-                                else {
+                                let Some(top) = frame.stack.last_mut() else {
+                                    hit_fallback = true;
+                                    break;
+                                };
+                                let JavaValue::Object(Some(obj_ref)) = *top else {
                                     hit_fallback = true;
                                     break;
                                 };
@@ -798,7 +803,7 @@ impl Interpreter {
                                 };
                                 if let Some(slot) = slot_opt {
                                     if let Some(v) = heap.get_field_slot(obj_ref, slot) {
-                                        *frame.stack.last_mut().unwrap() = v;
+                                        *top = v;
                                         pc += 1;
                                         exec_guard.val += 1;
                                         continue;
@@ -1008,13 +1013,12 @@ impl Interpreter {
                         | CompactOp::BALoad
                         | CompactOp::CALoad
                         | CompactOp::SALoad => {
-                            let s_len = frame.stack.len();
-                            if s_len < 2 {
+                            let [.., slot, idx_val] = frame.stack.as_mut_slice() else {
                                 hit_fallback = true;
                                 break;
-                            }
+                            };
                             let (JavaValue::Object(Some(arr_ref)), JavaValue::Int(idx)) =
-                                (frame.stack[s_len - 2], frame.stack[s_len - 1])
+                                (*slot, *idx_val)
                             else {
                                 hit_fallback = true;
                                 break;
@@ -1043,8 +1047,8 @@ impl Interpreter {
                                 hit_fallback = true;
                                 break;
                             };
+                            *slot = JavaValue::Int(v);
                             frame.stack.pop();
-                            *frame.stack.last_mut().unwrap() = JavaValue::Int(v);
                             pc += 1;
                             exec_guard.val += 1;
                         }
@@ -1879,23 +1883,29 @@ fn try_exec_long_op(
             false
         }
         Instruction::I2L => {
-            if let Some(JavaValue::Int(v)) = stack.last().copied() {
-                *stack.last_mut().unwrap() = JavaValue::Long(v as i64);
-                return true;
+            if let Some(top) = stack.last_mut() {
+                if let JavaValue::Int(v) = *top {
+                    *top = JavaValue::Long(v as i64);
+                    return true;
+                }
             }
             false
         }
         Instruction::L2I => {
-            if let Some(JavaValue::Long(v)) = stack.last().copied() {
-                *stack.last_mut().unwrap() = JavaValue::Int(v as i32);
-                return true;
+            if let Some(top) = stack.last_mut() {
+                if let JavaValue::Long(v) = *top {
+                    *top = JavaValue::Int(v as i32);
+                    return true;
+                }
             }
             false
         }
         Instruction::LNeg => {
-            if let Some(JavaValue::Long(v)) = stack.last().copied() {
-                *stack.last_mut().unwrap() = JavaValue::Long(v.wrapping_neg());
-                return true;
+            if let Some(top) = stack.last_mut() {
+                if let JavaValue::Long(v) = *top {
+                    *top = JavaValue::Long(v.wrapping_neg());
+                    return true;
+                }
             }
             false
         }

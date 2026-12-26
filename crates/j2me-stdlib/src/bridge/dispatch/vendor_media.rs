@@ -91,7 +91,7 @@ impl NativeBridge {
 
                         if let Some(id) = byte_arr_id {
                             if let Some(ObjectData::Array(ArrayData::Byte(b))) = heap.get(id) {
-                                if off_u + len_u > b.len() {
+                                if off_u.checked_add(len_u).is_none_or(|end| end > b.len()) {
                                     let exc = heap
                                         .alloc_instance("java/lang/ArrayIndexOutOfBoundsException");
                                     return Some(Err(format!(
@@ -101,11 +101,22 @@ impl NativeBridge {
                                 }
                                 let raw_slice: Vec<u8> =
                                     b[off_u..off_u + len_u].iter().map(|&x| x as u8).collect();
-                                if let Ok(img) = Image::from_bytes(&raw_slice) {
-                                    let img_id =
-                                        heap.alloc_instance("javax/microedition/lcdui/Image");
-                                    context.images.insert(img_id, img);
-                                    return Some(Ok(Some(JavaValue::Object(Some(img_id)))));
+                                match Image::from_bytes(&raw_slice) {
+                                    Ok(img) => {
+                                        let img_id =
+                                            heap.alloc_instance("javax/microedition/lcdui/Image");
+                                        context.images.insert(img_id, img);
+                                        return Some(Ok(Some(JavaValue::Object(Some(img_id)))));
+                                    }
+                                    Err(_) if context.strict_mode => {
+                                        let exc = heap
+                                            .alloc_instance("java/lang/IllegalArgumentException");
+                                        return Some(Err(format!(
+                                            "EXC:java/lang/IllegalArgumentException:{}",
+                                            exc.0
+                                        )));
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                         }
@@ -818,7 +829,19 @@ impl NativeBridge {
                                     } else {
                                         "audio/midi"
                                     };
-                                    let (_, player) = context.alloc_player(content_type, bytes);
+                                    let (_, mut player) = context.alloc_player(content_type, bytes);
+                                    if !player.media_data.is_empty() {
+                                        if let Some(cached) =
+                                            context.media_blob_cache.get(&player.media_hash)
+                                        {
+                                            player.media_data = Arc::clone(cached);
+                                        } else {
+                                            context.cache_media_blob(
+                                                player.media_hash,
+                                                Arc::clone(&player.media_data),
+                                            );
+                                        }
+                                    }
                                     context.players.insert(r, player);
                                 }
                             } else if let Ok(freq) = args[0].as_int() {
@@ -928,6 +951,7 @@ impl NativeBridge {
                     if let Some(r) = receiver {
                         let clip_type = args.first().and_then(|v| v.as_int().ok()).unwrap_or(3);
                         let mut bytes = Vec::new();
+                        let mut source_jar_path: Option<String> = None;
                         if let Some(arg1_id) = args.get(1).and_then(|v| v.as_object().ok()).flatten()
                         {
                             if let Some(filename) = heap.get_string_utf8(arg1_id) {
@@ -937,6 +961,7 @@ impl NativeBridge {
                                     );
                                     if let Some(data) = jar.get_entry(&norm) {
                                         bytes = data.to_vec();
+                                        source_jar_path = Some(norm);
                                     }
                                 }
                             } else if let Some(ObjectData::Array(ArrayData::Byte(b))) =
@@ -978,7 +1003,18 @@ impl NativeBridge {
                         } else {
                             "audio/midi"
                         };
-                        let (_, player) = context.alloc_player(content_type, bytes);
+                        let (_, mut player) = context.alloc_player(content_type, bytes);
+                        player.media_source_jar_path = source_jar_path;
+                        if !player.media_data.is_empty() {
+                            if let Some(cached) = context.media_blob_cache.get(&player.media_hash) {
+                                player.media_data = Arc::clone(cached);
+                            } else {
+                                context.cache_media_blob(
+                                    player.media_hash,
+                                    Arc::clone(&player.media_data),
+                                );
+                            }
+                        }
                         context.players.insert(r, player);
                     }
                     return Some(Ok(None));
@@ -1460,7 +1496,20 @@ impl NativeBridge {
                                 } else {
                                     "audio/midi"
                                 };
-                                let (_, player) = context.alloc_player(ct, bytes);
+                                let (_, mut player) = context.alloc_player(ct, bytes);
+                                player.media_source_jar_path = Some(norm);
+                                if !player.media_data.is_empty() {
+                                    if let Some(cached) =
+                                        context.media_blob_cache.get(&player.media_hash)
+                                    {
+                                        player.media_data = Arc::clone(cached);
+                                    } else {
+                                        context.cache_media_blob(
+                                            player.media_hash,
+                                            Arc::clone(&player.media_data),
+                                        );
+                                    }
+                                }
                                 context.players.insert(r, player);
                             }
                         }
@@ -1535,6 +1584,7 @@ impl NativeBridge {
                 "createPlayer" => {
                     let mut media_bytes = Vec::new();
                     let mut content_type = "audio/midi".to_string();
+                    let mut source_jar_path: Option<String> = None;
 
                     if !args.is_empty() {
                         if let Some(arg0_id) = args[0].as_object().ok().flatten() {
@@ -1550,6 +1600,7 @@ impl NativeBridge {
                                     let norm = Self::normalize_jar_resource_path(stripped);
                                     if let Some(entry_data) = jar.get_entry(&norm) {
                                         media_bytes = entry_data.to_vec();
+                                        source_jar_path = Some(norm);
                                     }
                                 }
                             } else {
@@ -1621,7 +1672,18 @@ impl NativeBridge {
                         }
                     }
 
-                    let (pid, player) = context.alloc_player(&content_type, media_bytes);
+                    let (pid, mut player) = context.alloc_player(&content_type, media_bytes);
+                    player.media_source_jar_path = source_jar_path;
+                    if !player.media_data.is_empty() {
+                        if let Some(cached) = context.media_blob_cache.get(&player.media_hash) {
+                            player.media_data = Arc::clone(cached);
+                        } else {
+                            context.cache_media_blob(
+                                player.media_hash,
+                                Arc::clone(&player.media_data),
+                            );
+                        }
+                    }
                     let inst = heap.alloc_instance("javax/microedition/media/Player");
                     heap.set_field(inst, "playerId", JavaValue::Int(pid));
                     context.players.insert(inst, player);
@@ -1752,10 +1814,10 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::Int(state))));
                 }
                 "setMediaTime" => {
-                    let ms = args.first().and_then(|v| v.as_long().ok()).unwrap_or(0);
+                    let us = args.first().and_then(|v| v.as_long().ok()).unwrap_or(0);
                     let landed = receiver
                         .and_then(|r| context.players.get_mut(&r))
-                        .map(|p| p.set_media_time(ms))
+                        .map(|p| p.set_media_time_us(us))
                         .unwrap_or(0);
                     return Some(Ok(Some(JavaValue::Long(landed))));
                 }
@@ -1778,11 +1840,11 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::NULL)));
                 }
                 "getMediaTime" => {
-                    let ms = receiver
+                    let us = receiver
                         .and_then(|r| context.players.get(&r))
-                        .map(|p| p.media_time())
+                        .map(|p| p.media_time_us())
                         .unwrap_or(0);
-                    return Some(Ok(Some(JavaValue::Long(ms))));
+                    return Some(Ok(Some(JavaValue::Long(us))));
                 }
                 "getDuration" => return Some(Ok(Some(JavaValue::Long(-1)))),
                 "getContentType" => {
@@ -1800,7 +1862,7 @@ impl NativeBridge {
                         .flatten()
                         .and_then(|id| heap.get_string_utf8(id))
                         .unwrap_or_default();
-                    if ctrl_type.contains("ToneControl") {
+                    if ctrl_type.ends_with("ToneControl") {
                         let tc_id =
                             heap.alloc_instance("javax/microedition/media/control/ToneControl");
                         if let Some(r) = receiver {
@@ -1808,33 +1870,38 @@ impl NativeBridge {
                         }
                         return Some(Ok(Some(JavaValue::Object(Some(tc_id)))));
                     }
-                    let vc_id = if let Some(r) = receiver {
-                        if let Some(&id) = context.player_volume_controls.get(&r) {
-                            id
+                    if ctrl_type.ends_with("VolumeControl") {
+                        let vc_id = if let Some(r) = receiver {
+                            if let Some(&id) = context.player_volume_controls.get(&r) {
+                                id
+                            } else {
+                                let id = heap.alloc_instance(
+                                    "javax/microedition/media/control/VolumeControl",
+                                );
+                                heap.set_field(id, "playerObj", JavaValue::Object(Some(r)));
+                                context.player_volume_controls.insert(r, id);
+                                context.volume_controls.insert(
+                                    id,
+                                    crate::bridge::context::VolumeControlState {
+                                        level: 100,
+                                        muted: false,
+                                        player_obj: Some(r),
+                                    },
+                                );
+                                id
+                            }
                         } else {
-                            let id =
-                                heap.alloc_instance("javax/microedition/media/control/VolumeControl");
-                            heap.set_field(id, "playerObj", JavaValue::Object(Some(r)));
-                            context.player_volume_controls.insert(r, id);
+                            let id = heap
+                                .alloc_instance("javax/microedition/media/control/VolumeControl");
                             context.volume_controls.insert(
                                 id,
-                                crate::bridge::context::VolumeControlState {
-                                    level: 100,
-                                    muted: false,
-                                    player_obj: Some(r),
-                                },
+                                crate::bridge::context::VolumeControlState::default(),
                             );
                             id
-                        }
-                    } else {
-                        let id =
-                            heap.alloc_instance("javax/microedition/media/control/VolumeControl");
-                        context
-                            .volume_controls
-                            .insert(id, crate::bridge::context::VolumeControlState::default());
-                        id
-                    };
-                    return Some(Ok(Some(JavaValue::Object(Some(vc_id)))));
+                        };
+                        return Some(Ok(Some(JavaValue::Object(Some(vc_id)))));
+                    }
+                    return Some(Ok(Some(JavaValue::NULL)));
                 }
                 "getControls" => {
                     let vc_id = if let Some(r) = receiver {
@@ -1972,7 +2039,23 @@ impl NativeBridge {
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             dump_tone_wav_if_enabled(&dec, &seq_bytes);
+                            let raw_seq: Vec<u8> = seq_bytes.iter().map(|&b| b as u8).collect();
+                            let seq_hash =
+                                crate::media::manager::Player::compute_media_hash(&raw_seq);
+                            let shared_seq = if let Some(cached) =
+                                context.media_blob_cache.get(&seq_hash)
+                            {
+                                Arc::clone(cached)
+                            } else {
+                                let arc = Arc::new(raw_seq);
+                                context.cache_media_blob(seq_hash, Arc::clone(&arc));
+                                arc
+                            };
                             if let Some(player) = context.players.get_mut(&player_obj) {
+                                player.content_type = "audio/x-tone-seq".to_string();
+                                player.media_data = shared_seq;
+                                player.media_hash = seq_hash;
+                                player.media_source_jar_path = None;
                                 player.wav_decoder = Some(dec);
                                 player.wav_play_head = 0;
                             }
@@ -2028,4 +2111,187 @@ fn dump_tone_wav_if_enabled(dec: &crate::media::wav::WavDecoder, seq_bytes: &[i8
         out.extend_from_slice(&pcm.to_le_bytes());
     }
     let _ = std::fs::write(path, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_wav(rate: u32, frames: usize) -> Vec<u8> {
+        let pcm = vec![0u8; frames * 2];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        out
+    }
+
+    #[test]
+    fn player_get_control_returns_null_for_unsupported_controls() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(240, 320, 44100);
+
+        let p_obj = heap.alloc_instance("javax/microedition/media/Player");
+        let (_, player) = ctx.alloc_player("audio/x-wav", test_wav(8000, 800));
+        ctx.players.insert(p_obj, player);
+
+        for supported in [
+            "VolumeControl",
+            "javax.microedition.media.control.VolumeControl",
+            "ToneControl",
+            "javax.microedition.media.control.ToneControl",
+        ] {
+            let s = heap.alloc_string(supported);
+            let res = NativeBridge::dispatch_vendor_media(
+                "javax/microedition/media/Player",
+                "javax/microedition/media/Player",
+                "getControl",
+                "(Ljava/lang/String;)Ljavax/microedition/media/Control;",
+                Some(p_obj),
+                &[JavaValue::Object(Some(s))],
+                &mut heap,
+                &mut cl,
+                &mut sched,
+                &mut ctx,
+                0,
+            )
+            .expect("handled")
+            .expect("ok");
+            assert!(
+                matches!(res, Some(JavaValue::Object(Some(_)))),
+                "expected non-null control for {supported}"
+            );
+        }
+
+        for unsupported in ["VideoControl", "TempoControl", "MIDIControl", ""] {
+            let s = heap.alloc_string(unsupported);
+            let res = NativeBridge::dispatch_vendor_media(
+                "javax/microedition/media/Player",
+                "javax/microedition/media/Player",
+                "getControl",
+                "(Ljava/lang/String;)Ljavax/microedition/media/Control;",
+                Some(p_obj),
+                &[JavaValue::Object(Some(s))],
+                &mut heap,
+                &mut cl,
+                &mut sched,
+                &mut ctx,
+                0,
+            )
+            .expect("handled")
+            .expect("ok");
+            assert_eq!(
+                res,
+                Some(JavaValue::NULL),
+                "expected NULL control for unsupported {unsupported}"
+            );
+        }
+    }
+
+    #[test]
+    fn player_media_time_bridge_uses_microseconds() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(240, 320, 8000);
+
+        let p_obj = heap.alloc_instance("javax/microedition/media/Player");
+        let (_, player) = ctx.alloc_player("audio/x-wav", test_wav(8000, 800));
+        ctx.players.insert(p_obj, player);
+
+        let landed = NativeBridge::dispatch_vendor_media(
+            "javax/microedition/media/Player",
+            "javax/microedition/media/Player",
+            "setMediaTime",
+            "(J)J",
+            Some(p_obj),
+            &[JavaValue::Long(50_000)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .expect("handled")
+        .expect("ok");
+        assert_eq!(landed, Some(JavaValue::Long(50_000)));
+        assert_eq!(ctx.players[&p_obj].wav_play_head, 400);
+
+        let current = NativeBridge::dispatch_vendor_media(
+            "javax/microedition/media/Player",
+            "javax/microedition/media/Player",
+            "getMediaTime",
+            "()J",
+            Some(p_obj),
+            &[],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .expect("handled")
+        .expect("ok");
+        assert_eq!(current, Some(JavaValue::Long(50_000)));
+    }
+
+    #[test]
+    fn direct_utils_create_image_throws_iae_in_strict_mode_on_invalid_bytes() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(240, 320, 44100);
+        let bad = heap.alloc_array(ArrayData::Byte(vec![1, 2, 3, 4]));
+
+        ctx.strict_mode = true;
+        let strict_res = NativeBridge::dispatch_vendor_media(
+            "com/nokia/mid/ui/DirectUtils",
+            "com/nokia/mid/ui/DirectUtils",
+            "createImage",
+            "([BII)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(bad)), JavaValue::Int(0), JavaValue::Int(4)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .expect("handled");
+        assert!(
+            strict_res
+                .as_ref()
+                .is_err_and(|e| e.contains("EXC:java/lang/IllegalArgumentException:")),
+            "expected IllegalArgumentException in strict mode, got {strict_res:?}"
+        );
+
+        ctx.strict_mode = false;
+        let lenient_res = NativeBridge::dispatch_vendor_media(
+            "com/nokia/mid/ui/DirectUtils",
+            "com/nokia/mid/ui/DirectUtils",
+            "createImage",
+            "([BII)Ljavax/microedition/lcdui/Image;",
+            None,
+            &[JavaValue::Object(Some(bad)), JavaValue::Int(0), JavaValue::Int(4)],
+            &mut heap,
+            &mut cl,
+            &mut sched,
+            &mut ctx,
+            0,
+        )
+        .expect("handled");
+        assert_eq!(lenient_res, Ok(Some(JavaValue::NULL)));
+    }
 }

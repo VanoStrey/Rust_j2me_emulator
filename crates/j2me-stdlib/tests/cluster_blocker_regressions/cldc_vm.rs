@@ -1309,6 +1309,7 @@ fn test_phase58_scheduler_cooperative_yield_and_starvation_prevention() {
 fn test_phase58_aggressive_deadlock_breaker_200k_instructions() {
     let mut heap = Heap::new();
     let mut scheduler = Scheduler::new(1000);
+    scheduler.strict_mode = false;
 
     let dummy_frame1 = Frame::new(
         "Worker1".to_string(),
@@ -1405,7 +1406,7 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
     let mut scheduler = Scheduler::new(1000);
     let mut context = VmContext::new(240, 320, 44100);
 
-    // Create Graphics object
+    // Create Graphics object and wire DirectGraphics -> Graphics peer mapping
     let g_inst = heap.alloc_instance("javax/microedition/lcdui/Graphics");
     let dg_inst = heap.alloc_instance("com/nokia/mid/ui/DirectGraphics");
     context.graphics_contexts.insert(
@@ -1415,12 +1416,13 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
             target: GraphicsTarget::Display,
         },
     );
+    context.dg_to_graphics.insert(dg_inst, g_inst);
 
-    let pixels_arr = heap.alloc_array(ArrayData::Int(vec![0xFF0000; 10]));
+    let pixels_arr = heap.alloc_array(ArrayData::Int(vec![0xFFFF0000u32 as i32; 10]));
     let dg_res = NativeBridge::dispatch(
         "com/nokia/mid/ui/DirectGraphics",
         "drawPixels",
-        "([Z[IIIIIIII)V",
+        "([IZIIIIIIII)V",
         Some(dg_inst),
         &[
             JavaValue::Object(Some(pixels_arr)),
@@ -1441,6 +1443,11 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
         0,
     );
     assert!(dg_res.is_ok(), "drawPixels must not throw exception on out-of-bound stride");
+    assert_eq!(
+        context.framebuffer[0] & 0x00FFFFFF,
+        0x000000FF,
+        "drawPixels through dg_to_graphics must rasterize red pixel into Display framebuffer"
+    );
 
     let get_pixels_arr = heap.alloc_array(ArrayData::Int(vec![0; 5]));
     let get_res = NativeBridge::dispatch(
@@ -1465,6 +1472,15 @@ fn test_phase510_uncaught_athrow_auto_healing_and_region_clamping() {
         0,
     );
     assert!(get_res.is_ok(), "getPixels must not throw exception on out-of-bound dimensions");
+    if let Some(ObjectData::Array(ArrayData::Int(ref read_back))) = heap.get(get_pixels_arr) {
+        assert_eq!(
+            read_back[0] & 0x00FFFFFF,
+            0x00FF0000,
+            "getPixels must read back the drawn ARGB red pixel from the Display target"
+        );
+    } else {
+        panic!("get_pixels_arr must remain an Int array");
+    }
 
     // 3. Verify Konami MIDlet stubs
     let req_res = NativeBridge::dispatch(

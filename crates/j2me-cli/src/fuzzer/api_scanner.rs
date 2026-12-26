@@ -1,5 +1,5 @@
 use crate::fuzzer::clustering::normalize_game_title;
-use crate::market::sha256_digest;
+use crate::util::sha256_hex as sha256_digest;
 use j2me_core::classfile::{ClassFile, ConstantPoolEntry};
 use j2me_core::jar::jar_loader::JarArchive;
 use j2me_core::jar::resolution_detector::ResolutionDetector;

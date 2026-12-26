@@ -20,6 +20,14 @@ pub struct FogParams {
     pub density: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SoftwareRenderer3D {
     pub width: i32,
@@ -100,26 +108,56 @@ impl SoftwareRenderer3D {
         self.viewport_h = h.clamp(1, (self.height - self.viewport_y).max(1));
     }
 
+    #[inline]
+    pub fn viewport_rect(&self) -> ViewportRect {
+        ViewportRect {
+            x: self.viewport_x,
+            y: self.viewport_y,
+            width: self.viewport_w,
+            height: self.viewport_h,
+        }
+    }
+
     pub fn clear_depth(&mut self) {
         self.depth_buffer.fill(1.0);
     }
 
-    pub fn clear_color(&self, framebuffer: &mut [u32], rgba_color: u32) {
-        let x0 = self.viewport_x.max(0);
-        let y0 = self.viewport_y.max(0);
-        let x1 = (self.viewport_x + self.viewport_w).min(self.width);
-        let y1 = (self.viewport_y + self.viewport_h).min(self.height);
-        if x0 == 0 && y0 == 0 && x1 == self.width && y1 == self.height {
+    pub fn clear_color_in_viewport(
+        vp: ViewportRect,
+        framebuffer: &mut [u32],
+        fb_w: i32,
+        fb_h: i32,
+        rgba_color: u32,
+    ) {
+        if fb_w <= 0 || fb_h <= 0 {
+            return;
+        }
+        let x0 = vp.x.clamp(0, fb_w);
+        let y0 = vp.y.clamp(0, fb_h);
+        let x1 = vp.x.saturating_add(vp.width).clamp(x0, fb_w);
+        let y1 = vp.y.saturating_add(vp.height).clamp(y0, fb_h);
+        if x0 == 0 && y0 == 0 && x1 == fb_w && y1 == fb_h {
             framebuffer.fill(rgba_color);
             return;
         }
         for y in y0..y1 {
-            let start = (y * self.width + x0) as usize;
-            let end = (y * self.width + x1) as usize;
-            if end <= framebuffer.len() {
+            let row = (y as usize).saturating_mul(fb_w as usize);
+            let start = row.saturating_add(x0 as usize);
+            let end = row.saturating_add(x1 as usize);
+            if start <= end && end <= framebuffer.len() {
                 framebuffer[start..end].fill(rgba_color);
             }
         }
+    }
+
+    pub fn clear_color(&self, framebuffer: &mut [u32], rgba_color: u32) {
+        Self::clear_color_in_viewport(
+            self.viewport_rect(),
+            framebuffer,
+            self.width,
+            self.height,
+            rgba_color,
+        );
     }
 }
 
@@ -664,12 +702,14 @@ impl SoftwareRenderer3D {
         }
     }
 
-    /// Blits a JSR-184 `Background` `Image2D` across the active viewport with optional
-    /// crop rectangle and `BORDER (32)` / `REPEAT (33)` tiling modes.
+    /// Pure viewport-scoped JSR-184 `Background` `Image2D` blit requiring no `&SoftwareRenderer3D`
+    /// borrow or clone (eliminates per-frame `depth_buffer` clones).
     #[allow(clippy::too_many_arguments)]
-    pub fn blit_background_image(
-        &self,
+    pub fn blit_background_image_in_viewport(
+        vp: ViewportRect,
         framebuffer: &mut [u32],
+        fb_w: i32,
+        fb_h: i32,
         img: &Image,
         crop_x: i32,
         crop_y: i32,
@@ -678,15 +718,15 @@ impl SoftwareRenderer3D {
         mode_x: i32,
         mode_y: i32,
     ) {
-        if img.width <= 0 || img.height <= 0 || img.pixels.is_empty() {
+        if fb_w <= 0 || fb_h <= 0 || img.width <= 0 || img.height <= 0 || img.pixels.is_empty() {
             return;
         }
         let cw = if crop_w > 0 { crop_w } else { img.width };
         let ch = if crop_h > 0 { crop_h } else { img.height };
-        let vx0 = self.viewport_x.max(0);
-        let vy0 = self.viewport_y.max(0);
-        let vx1 = (self.viewport_x + self.viewport_w).min(self.width);
-        let vy1 = (self.viewport_y + self.viewport_h).min(self.height);
+        let vx0 = vp.x.clamp(0, fb_w);
+        let vy0 = vp.y.clamp(0, fb_h);
+        let vx1 = vp.x.saturating_add(vp.width).clamp(vx0, fb_w);
+        let vy1 = vp.y.saturating_add(vp.height).clamp(vy0, fb_h);
         let vw = (vx1 - vx0).max(1) as f32;
         let vh = (vy1 - vy0).max(1) as f32;
 
@@ -700,8 +740,8 @@ impl SoftwareRenderer3D {
             } else {
                 sy_raw
             };
-            let dst_row = (py * self.width) as usize;
-            let src_row = (sy * img.width) as usize;
+            let dst_row = (py as usize).saturating_mul(fb_w as usize);
+            let src_row = (sy as usize).saturating_mul(img.width as usize);
             for px in vx0..vx1 {
                 let fx = ((px - vx0) as f32 + 0.5) / vw;
                 let sx_raw = crop_x + (fx * cw as f32).floor() as i32;
@@ -731,6 +771,35 @@ impl SoftwareRenderer3D {
                 }
             }
         }
+    }
+
+    /// Blits a JSR-184 `Background` `Image2D` across the active viewport with optional
+    /// crop rectangle and `BORDER (32)` / `REPEAT (33)` tiling modes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_background_image(
+        &self,
+        framebuffer: &mut [u32],
+        img: &Image,
+        crop_x: i32,
+        crop_y: i32,
+        crop_w: i32,
+        crop_h: i32,
+        mode_x: i32,
+        mode_y: i32,
+    ) {
+        Self::blit_background_image_in_viewport(
+            self.viewport_rect(),
+            framebuffer,
+            self.width,
+            self.height,
+            img,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            mode_x,
+            mode_y,
+        );
     }
 
     /// Renders a JSR-184 `Sprite3D` billboard quad (scaled or unscaled) with depth test/write

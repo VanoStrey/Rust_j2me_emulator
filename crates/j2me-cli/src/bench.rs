@@ -13,13 +13,13 @@ use crate::fuzzer::clustering::{
 };
 use crate::fuzzer::menu_driver::WhiteBoxMenuDriver;
 use crate::fuzzer::replay_recorder::{ReplayLog, ReplayRecorder};
-use crate::market::sha256_digest;
+use crate::util::{resolve_manifest_jar_path, sha256_hex as sha256_digest};
 use j2me_stdlib::midp::rms::record_store::RmsManager;
 use j2me_stdlib::{CanvasObsEvent, CanvasObsKind, J2meEmulator};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -310,11 +310,18 @@ fn collect_jars_from_manifest(manifest_path: &Path) -> Result<Vec<PathBuf>, Stri
         .map_err(|e| format!("Failed to read manifest '{}': {}", manifest_path.display(), e))?;
     if let Ok(wrapper) = serde_json::from_str::<ManifestWrapper>(&content) {
         if !wrapper.roms.is_empty() {
-            return Ok(wrapper.roms.into_iter().map(|r| PathBuf::from(r.jar_path)).collect());
+            return Ok(wrapper
+                .roms
+                .into_iter()
+                .map(|r| resolve_manifest_jar_path(&r.jar_path))
+                .collect());
         }
     }
     if let Ok(paths) = serde_json::from_str::<Vec<String>>(&content) {
-        return Ok(paths.into_iter().map(PathBuf::from).collect());
+        return Ok(paths
+            .into_iter()
+            .map(|p| resolve_manifest_jar_path(&p))
+            .collect());
     }
     Err(format!(
         "Unsupported manifest JSON schema in '{}'",
@@ -497,7 +504,7 @@ fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) ->
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -514,28 +521,66 @@ fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) ->
         }
     };
 
+    // Drain stdout & stderr concurrently on background threads so large worker logs
+    // can never fill the OS 64 KB pipe buffer and deadlock `try_wait()`.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Duration::from_millis(opts.timeout_ms);
     let mut timed_out = false;
+    let mut exit_code: Option<i32> = None;
 
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
             Ok(None) => {
                 if start.elapsed() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
-                    let _ = child.wait();
+                    if let Ok(status) = child.wait() {
+                        exit_code = status.code();
+                    }
                     break;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return make_fallback_record(
+                    slug,
+                    normalized_title,
+                    jar_str,
+                    opts,
+                    start.elapsed().as_millis() as u64,
+                    false,
+                    Some(format!("Worker wait error: {}", e)),
+                );
             }
         }
     }
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
 
     if timed_out {
         return make_fallback_record(
@@ -549,22 +594,7 @@ fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) ->
         );
     }
 
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
-            return make_fallback_record(
-                slug,
-                normalized_title,
-                jar_str,
-                opts,
-                start.elapsed().as_millis() as u64,
-                false,
-                Some(format!("Worker wait error: {}", e)),
-            );
-        }
-    };
-
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     // Find the last JSON line printed by the worker
     for line in stdout_str.lines().rev() {
         let trimmed = line.trim();
@@ -575,7 +605,7 @@ fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) ->
         }
     }
 
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
     let panic_summary = if !stderr_str.trim().is_empty() {
         stderr_str
             .lines()
@@ -585,7 +615,7 @@ fn invoke_worker_subprocess(exe: &Path, jar_path: &Path, opts: &BenchOptions) ->
     } else {
         format!(
             "Worker exited with status {:?} without JSON output",
-            output.status.code()
+            exit_code
         )
     };
 

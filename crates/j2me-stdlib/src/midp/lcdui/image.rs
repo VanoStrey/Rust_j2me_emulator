@@ -407,9 +407,13 @@ impl Image {
 
     /// Non-strict PNG decoder: ignores all CRC32 and Adler32 checksums
     fn decode_png_non_strict(bytes: &[u8]) -> Result<Self, String> {
-        let mut pos = 8;
-        let mut width = 0i32;
-        let mut height = 0i32;
+        const MAX_PNG_DIMENSION: u32 = 4096;
+        const MAX_PNG_PIXELS: usize = 16_777_216;
+        const MAX_PNG_INFLATE_BYTES: usize = 64 * 1024 * 1024;
+
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
         let mut bit_depth = 8u8;
         let mut color_type = 6u8;
         let mut interlace_method = 0u8;
@@ -418,21 +422,23 @@ impl Image {
         let mut trns_gray: Option<u16> = None;
         let mut idat_data = Vec::new();
 
-        while pos + 8 <= bytes.len() {
+        while let Some(header_end) = pos.checked_add(8) {
+            if header_end > bytes.len() {
+                break;
+            }
             let length =
                 u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
                     as usize;
-            pos += 4;
-            let chunk_type = &bytes[pos..pos + 4];
-            pos += 4;
+            let chunk_type = &bytes[pos + 4..header_end];
+            pos = header_end;
 
-            if pos + length > bytes.len() {
-                break;
-            }
-            let chunk_data = &bytes[pos..pos + length];
-            pos += length;
+            let data_end = match pos.checked_add(length) {
+                Some(end) if end <= bytes.len() => end,
+                _ => break,
+            };
+            let chunk_data = &bytes[pos..data_end];
             // Skip 4-byte CRC without checking!
-            pos += 4;
+            let next_pos = data_end.checked_add(4);
 
             match chunk_type {
                 b"IHDR" if chunk_data.len() >= 13 => {
@@ -441,13 +447,13 @@ impl Image {
                         chunk_data[1],
                         chunk_data[2],
                         chunk_data[3],
-                    ]) as i32;
+                    ]);
                     height = u32::from_be_bytes([
                         chunk_data[4],
                         chunk_data[5],
                         chunk_data[6],
                         chunk_data[7],
-                    ]) as i32;
+                    ]);
                     bit_depth = chunk_data[8];
                     color_type = chunk_data[9];
                     interlace_method = chunk_data[12];
@@ -491,15 +497,33 @@ impl Image {
                 b"IEND" => break,
                 _ => {}
             }
+
+            match next_pos {
+                Some(np) => pos = np,
+                None => break,
+            }
         }
 
-        if width <= 0 || height <= 0 || idat_data.is_empty() {
+        if width == 0
+            || height == 0
+            || width > MAX_PNG_DIMENSION
+            || height > MAX_PNG_DIMENSION
+            || (width as usize).saturating_mul(height as usize) > MAX_PNG_PIXELS
+            || idat_data.is_empty()
+        {
             return Err("Invalid PNG dimensions or missing IDAT".to_string());
         }
 
-        // Decompress IDAT (try zlib first, then raw deflate if Adler32 was broken by palette swap)
-        let decompressed = match miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data) {
+        // Decompress IDAT with hard 64 MiB cap to guard against PNG zip bombs / OOM
+        // (try zlib first, then raw deflate if Adler32 was broken by palette swap)
+        let decompressed = match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+            &idat_data,
+            MAX_PNG_INFLATE_BYTES,
+        ) {
             Ok(data) => data,
+            Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                return Err(format!("PNG IDAT exceeds decompression limit: {:?}", e));
+            }
             Err(_) => {
                 // If zlib header is present, skip 2 bytes and raw inflate
                 let slice = if idat_data.len() > 2 {
@@ -507,7 +531,7 @@ impl Image {
                 } else {
                     &idat_data
                 };
-                miniz_oxide::inflate::decompress_to_vec(slice)
+                miniz_oxide::inflate::decompress_to_vec_with_limit(slice, MAX_PNG_INFLATE_BYTES)
                     .map_err(|e| format!("Deflate failed: {:?}", e))?
             }
         };
@@ -561,7 +585,7 @@ impl Image {
                 let filter_type = decompressed[dec_pos];
                 dec_pos += 1;
 
-                if dec_pos + stride > decompressed.len() {
+                if dec_pos.checked_add(stride).is_none_or(|end| end > decompressed.len()) {
                     break;
                 }
                 let row_bytes = &decompressed[dec_pos..dec_pos + stride];
@@ -782,7 +806,7 @@ impl Image {
             }
         }
 
-        Ok(Self::new_immutable(width, height, pixels))
+        Ok(Self::new_immutable(width as i32, height as i32, pixels))
     }
 
     /// Sub-region with transformation
@@ -1186,5 +1210,65 @@ mod tests {
         let img16 = Image::from_bytes(&png_16).expect("16-bit RGBA PNG must decode");
         assert_eq!(unpack_rgba(img16.pixels[0]), (0x12, 0x56, 0x9A, 0xFF));
         assert_eq!(unpack_rgba(img16.pixels[1]), (0xAA, 0xBB, 0xCC, 0x80));
+    }
+
+    #[test]
+    fn test_decode_png_guards_oversize_chunk_overflow_and_zip_bomb() {
+        let make_raw_png = |w: u32, h: u32, idat: &[u8]| {
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            write_chunk(&mut png, b"IHDR", &ihdr);
+            write_chunk(&mut png, b"IDAT", idat);
+            write_chunk(&mut png, b"IEND", &[]);
+            png
+        };
+
+        // 1. Dimensions > 4096 must be rejected without allocating huge pixel buffers
+        let tiny_idat = miniz_oxide::deflate::compress_to_vec_zlib(&[0, 0, 0, 0, 0], 1);
+        assert!(Image::from_bytes(&make_raw_png(4097, 1, &tiny_idat)).is_err());
+        assert!(Image::from_bytes(&make_raw_png(1, 4097, &tiny_idat)).is_err());
+        assert!(Image::from_bytes(&make_raw_png(u32::MAX, 1, &tiny_idat)).is_err());
+
+        // 2. Chunk length u32::MAX must not overflow pos + length
+        let mut bad_chunk = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        bad_chunk.extend_from_slice(&u32::MAX.to_be_bytes());
+        bad_chunk.extend_from_slice(b"IDAT");
+        assert!(Image::from_bytes(&bad_chunk).is_err());
+
+        // 3. PNG zip-bomb (> 64 MiB decompressed IDAT) must fail cleanly instead of OOM
+        // Build a valid zlib-wrapped fixed-Huffman deflate stream expanding to ~65.2 MiB of zeros:
+        // BFINAL=1, BTYPE=01 (3 bits: 0b011), literal 0 (8 bits: 0x0C), then 265_000 x (len=258 sym 285: 0xA3 + dist=1 code 0: 0b00000), EOB sym 256 (7 zero bits).
+        let mut bomb_idat = vec![0x78u8, 0x01]; // valid zlib header (CM=8, CINFO=7, FCHECK=1)
+        let mut bit_buf: u64 = 0;
+        let mut bit_cnt: u32 = 0;
+        let mut push_bits = |bits: u64, n: u32| {
+            bit_buf |= bits << bit_cnt;
+            bit_cnt += n;
+            while bit_cnt >= 8 {
+                bomb_idat.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_cnt -= 8;
+            }
+        };
+        push_bits(0b011, 3); // BFINAL=1, BTYPE=01 (fixed Huffman)
+        push_bits(0x0C, 8); // literal 0 (00110000 reversed)
+        for _ in 0..265_000 {
+            push_bits(0xA3, 8); // length 258 (symbol 285 = 11000101 reversed)
+            push_bits(0, 5); // distance 1 (code 0 = 00000)
+        }
+        push_bits(0, 7); // EOB (symbol 256)
+        if bit_cnt > 0 {
+            bomb_idat.push((bit_buf & 0xFF) as u8);
+        }
+        bomb_idat.extend_from_slice(&[0, 0, 0, 1]); // Adler32 placeholder
+
+        let bomb_png = make_raw_png(1, 1, &bomb_idat);
+        assert!(
+            Image::from_bytes(&bomb_png).is_err(),
+            "PNG IDAT expanding beyond 64 MiB limit must be rejected"
+        );
     }
 }

@@ -154,15 +154,10 @@ impl ChaosAgent {
             } else {
                 self.prng.next_i32_choice(&probe_keys)
             };
-            let cur_hash = super::anomaly_sentinel::compute_scene_hash(
-                &emu.context.framebuffer,
-                emu.context.screen_width as usize,
-                emu.context.screen_height as usize,
-            );
+            sentinel.note_input_probe(tick, &emu.context.framebuffer);
             emu.key_event(key, true);
             recorder.record_key(tick, key, true);
             self.total_events_sent += 1;
-            sentinel.note_input_probe(tick, cur_hash);
             self.active_holds.push(HeldKeyInfo {
                 key,
                 release_tick: tick + self.prng.next_range(3, 5),

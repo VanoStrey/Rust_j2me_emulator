@@ -19,13 +19,22 @@ pub struct GuiServerOptions {
     pub open_browser: bool,
 }
 
-/// Find the `web/` assets directory.
+/// Find the `web/` assets directory (`J2ME_WEB_DIR` env var or repo-relative fallbacks).
 fn locate_web_dir() -> Result<PathBuf, String> {
+    if let Ok(env_dir) = std::env::var("J2ME_WEB_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.join("index.html").is_file() {
+                return Ok(p);
+            }
+        }
+    }
+
     let candidates = [
         PathBuf::from("web"),
         PathBuf::from("./web"),
         PathBuf::from("../web"),
-        PathBuf::from("/Users/foolvan/Desktop/Rust_j2me_emulator/web"),
     ];
 
     for candidate in &candidates {
@@ -74,6 +83,34 @@ fn get_mime_type(path: &Path) -> &'static str {
     }
 }
 
+fn decode_uri_component(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 {
+                return Err(());
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err(());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     web_dir: &Path,
@@ -99,7 +136,14 @@ fn handle_connection(
         return;
     }
 
-    let req_path = path.split('?').next().unwrap_or("/");
+    let raw_req_path = path.split('?').next().unwrap_or("/");
+    let req_path = match decode_uri_component(raw_req_path) {
+        Ok(decoded) => decoded,
+        Err(()) => {
+            send_404(&mut stream);
+            return;
+        }
+    };
 
     // 1. Specific API endpoints for active ROM
     if req_path == "/api/game.jar" {
@@ -185,11 +229,13 @@ pub fn launch_gui(options: GuiServerOptions) -> Result<(), String> {
 
     let web_dir = locate_web_dir()?;
 
-    // Bind to available port
+    // Bind to available port (guarded against u16 overflow)
     let mut port = options.port;
     let mut listener: Option<TcpListener> = None;
-    for offset in 0..15 {
-        let try_port = port + offset;
+    for offset in 0..15u16 {
+        let Some(try_port) = options.port.checked_add(offset) else {
+            break;
+        };
         if let Ok(l) = TcpListener::bind(("127.0.0.1", try_port)) {
             port = try_port;
             listener = Some(l);
@@ -199,7 +245,13 @@ pub fn launch_gui(options: GuiServerOptions) -> Result<(), String> {
 
     let listener = match listener {
         Some(l) => l,
-        None => return Err(format!("Failed to bind to 127.0.0.1:{}..{}", options.port, options.port + 15)),
+        None => {
+            return Err(format!(
+                "Failed to bind to 127.0.0.1:{}..={}",
+                options.port,
+                options.port.saturating_add(14)
+            ));
+        }
     };
 
     let game_name = options
@@ -271,4 +323,27 @@ pub fn launch_gui(options: GuiServerOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_uri_component_basic_and_traversal() {
+        assert_eq!(decode_uri_component("/index.html").unwrap(), "/index.html");
+        assert_eq!(
+            decode_uri_component("/my%20game%2Ftest.jar").unwrap(),
+            "/my game/test.jar"
+        );
+        // Encoded traversal decodes to ".." so the traversal guard catches it
+        assert_eq!(
+            decode_uri_component("/%2e%2e/secret").unwrap(),
+            "/../secret"
+        );
+        // Invalid hex & NUL byte rejected
+        assert!(decode_uri_component("/bad%ZZ").is_err());
+        assert!(decode_uri_component("/bad%2").is_err());
+        assert!(decode_uri_component("/nul%00byte").is_err());
+    }
 }

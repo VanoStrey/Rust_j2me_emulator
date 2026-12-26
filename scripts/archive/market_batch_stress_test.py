@@ -262,7 +262,7 @@ def save_report(results, total_scanned, out_json_path, out_md_path, start_time):
 
 def main():
     parser = argparse.ArgumentParser(description="J2ME Market Batch Compatibility Runner")
-    parser.add_argument("--market-dir", default="/Users/foolvan/Desktop/j2me_market", help="Directory containing .jar files")
+    parser.add_argument("--market-dir", default="../j2me_market", help="Directory containing .jar files")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of games to test")
     parser.add_argument("--ticks", type=int, default=300, help="Frames/ticks to execute per game")
     parser.add_argument("--timeout", type=float, default=16.0, help="Subprocess timeout in seconds")

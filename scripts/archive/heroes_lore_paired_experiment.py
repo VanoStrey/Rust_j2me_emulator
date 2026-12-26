@@ -3,7 +3,7 @@ import os
 import hashlib
 
 def run_experiment():
-    jar_path = "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar"
+    jar_path = "../j2me_market/roms/raw/heroes_lore.jar"
     jad_path = "experiments/heroes_lore/heroes_lore.jad"
     exp_dir = "experiments/heroes_lore_gameplay"
     os.makedirs(exp_dir, exist_ok=True)

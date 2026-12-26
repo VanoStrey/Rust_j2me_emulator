@@ -7,7 +7,7 @@ const __dirname = path.dirname(__filename);
 
 const WASM_PATH = path.resolve(__dirname, '../web/j2me_wasm.wasm');
 const BOUNCE_JAR = path.resolve(__dirname, '../web/bounce_tales.jar');
-const POP_JAR = '/Users/foolvan/Desktop/j2me_market/roms/raw/prince_sands.jar';
+const POP_JAR = '../j2me_market/roms/raw/prince_sands.jar';
 
 async function testGame(wasmInstance, gameName, jarPath) {
   const wasm = wasmInstance.exports;

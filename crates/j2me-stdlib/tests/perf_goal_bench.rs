@@ -91,22 +91,29 @@ fn bench_rom(path: &str, ticks: usize) {
 #[test]
 #[ignore]
 fn bench_catalog_baseline() {
-    let roms = [
-        "/Users/foolvan/Desktop/j2me_market/roms/raw/god_of_war.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/GodOfWarBetrayal-240.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/Bounce-v1.13.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaDoS-240.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/DoomRPG.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/Asphalt6_240x320.jar",
-        "/Users/foolvan/Desktop/j2me_market/roms/Games/Asphalt3_3D.jar",
+    let roms_root = std::env::var("J2ME_ROMS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../j2me_market/roms")
+        });
+    let rel_roms = [
+        "raw/god_of_war.jar",
+        "Games/GodOfWarBetrayal-240.jar",
+        "Games/Bounce-v1.13.jar",
+        "Games/CastlevaniaDoS-240.jar",
+        "Games/DoomRPG.jar",
+        "Games/Asphalt6_240x320.jar",
+        "Games/Asphalt3_3D.jar",
     ];
     println!(
         "size_of::<Instruction>() = {} bytes, size_of::<JavaValue>() = {} bytes",
         std::mem::size_of::<j2me_core::vm::instruction::Instruction>(),
         std::mem::size_of::<j2me_core::heap::value::JavaValue>(),
     );
-    for r in roms {
-        bench_rom(r, 150);
+    for rel in rel_roms {
+        let full = roms_root.join(rel);
+        bench_rom(&full.to_string_lossy(), 150);
     }
     if let Ok(extra) = std::env::var("J2ME_EXTRA_ROMS") {
         for r in extra.split(':').filter(|s| !s.is_empty()) {

@@ -818,6 +818,7 @@
     </div>
   </main>
 
+  <script src="wasm_imports.js"></script>
   <script type="module">
     import { TelemetryTracker, TelemetryUI } from "./telemetry.js";
 
@@ -924,7 +925,7 @@
       try {
         const telEl = document.getElementById("telemetry-container");
         if (telEl) {
-          telemetryUI = new TelemetryUI(telEl, tracker);
+          telemetryUI = new TelemetryUI(tracker, telEl.id || "telemetry-container");
         }
 
         let response = await fetch("./j2me_wasm.wasm");
@@ -935,7 +936,7 @@
           response = await fetch("../target/wasm32-unknown-unknown/release/j2me_wasm.wasm");
         }
         const wasmBytes = await response.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+        const { instance } = await WebAssembly.instantiate(wasmBytes, window.createJ2meWasmImports());
         wasm = instance.exports;
         memory = wasm.memory;
 
@@ -1302,6 +1303,9 @@
         }
         const sr = (audioCtx && audioCtx.sampleRate) ? (audioCtx.sampleRate | 0) : 44100;
         wasm.emu_init(screenW || 240, screenH || 320, sr);
+        if (isMuted && typeof wasm.emu_set_sound === "function") {
+          wasm.emu_set_sound(0);
+        }
         audioBufferPtr = wasm.emu_alloc_buffer(4096 * 4);
       }
 
@@ -1506,6 +1510,12 @@
     document.getElementById("btn-audio-mute").addEventListener("click", () => {
       isMuted = !isMuted;
       document.getElementById("btn-audio-mute").textContent = isMuted ? "Unmute Audio" : "Mute Audio";
+      if (wasm && typeof wasm.emu_set_sound === "function") {
+        wasm.emu_set_sound(isMuted ? 0 : 1);
+      }
+      if (isMuted && workletNode) {
+        workletNode.port.postMessage({ type: "clear" });
+      }
       if (masterGainNode && audioCtx) {
         masterGainNode.gain.setValueAtTime(isMuted ? 0.0 : 0.85, audioCtx.currentTime);
       }

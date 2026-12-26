@@ -62,14 +62,35 @@ def list_untracked_rust_files() -> list[str]:
 def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
     violations: list[str] = []
     current_file = ""
+    pending_old_file = ""
+    deleted_files: set[str] = set()
     added_lines_by_file: dict[str, list[str]] = {}
     removed_lines_by_file: dict[str, list[str]] = {}
 
     for raw_line in diff_text.splitlines():
+        if raw_line.startswith("--- a/"):
+            pending_old_file = raw_line[6:].strip()
+            continue
+        if raw_line.startswith("--- /dev/null"):
+            pending_old_file = ""
+            continue
         if raw_line.startswith("+++ b/"):
             current_file = raw_line[6:].strip()
+            pending_old_file = ""
             added_lines_by_file.setdefault(current_file, [])
             removed_lines_by_file.setdefault(current_file, [])
+            continue
+        if raw_line.startswith("+++ /dev/null"):
+            current_file = pending_old_file
+            pending_old_file = ""
+            if current_file:
+                deleted_files.add(current_file)
+                added_lines_by_file.setdefault(current_file, [])
+                removed_lines_by_file.setdefault(current_file, [])
+            continue
+        if raw_line.startswith("diff --git "):
+            current_file = ""
+            pending_old_file = ""
             continue
         if raw_line.startswith("---") or raw_line.startswith("@@"):
             continue
@@ -89,10 +110,11 @@ def audit_diff(diff_text: str, allow_oracle_edits: bool) -> list[str]:
         if not fpath:
             continue
 
-        # 1. Protected oracle / verification files
+        # 1. Protected oracle / verification files (including deletions)
         if not allow_oracle_edits and fpath in PROTECTED_ORACLE_FILES:
+            action = "Deleted" if fpath in deleted_files else "Modified"
             violations.append(
-                f"[ORACLE_PROTECTED] Modified protected verification/oracle file: {fpath}"
+                f"[ORACLE_PROTECTED] {action} protected verification/oracle file: {fpath}"
             )
 
         # 2. Trivial empty stub arms in dispatch/*.rs (single-line and short multi-line arms)

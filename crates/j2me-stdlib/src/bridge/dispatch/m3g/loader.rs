@@ -31,9 +31,11 @@ pub(super) fn read_f32_le(data: &[u8], off: usize) -> Option<f32> {
                     .map(f32::from_le_bytes)
             }
 
-pub(super) fn m3g_parse_transformable(data: &[u8]) -> Option<crate::m3d::Mat4> {
+pub(super) fn m3g_parse_transformable(
+    data: &[u8],
+) -> Option<crate::bridge::context::M3gTransformComponents> {
                 let mut off = m3g_object3d_body_offset(data)?;
-                let mut mat = crate::m3d::Mat4::identity();
+                let mut comp = crate::bridge::context::M3gTransformComponents::default();
                 let has_comp = *data.get(off)?;
                 off += 1;
                 if has_comp != 0 {
@@ -48,14 +50,10 @@ pub(super) fn m3g_parse_transformable(data: &[u8]) -> Option<crate::m3d::Mat4> {
                     let ay = read_f32_le(data, off + 32)?;
                     let az = read_f32_le(data, off + 36)?;
                     off = off.checked_add(40)?;
-                    if tx != 0.0 || ty != 0.0 || tz != 0.0 {
-                        mat.post_translate(tx, ty, tz);
-                    }
+                    comp.translation = [tx, ty, tz];
+                    comp.scale = [sx, sy, sz];
                     if ang != 0.0 {
-                        mat.post_rotate(ang, ax, ay, az);
-                    }
-                    if sx != 1.0 || sy != 1.0 || sz != 1.0 {
-                        mat.post_scale(sx, sy, sz);
+                        comp.orientation = crate::m3d::math::axis_angle_to_quat(ang, ax, ay, az);
                     }
                 }
                 let has_gen = *data.get(off)?;
@@ -65,9 +63,9 @@ pub(super) fn m3g_parse_transformable(data: &[u8]) -> Option<crate::m3d::Mat4> {
                     for (i, dst) in gm.iter_mut().enumerate() {
                         *dst = read_f32_le(data, off + i * 4)?;
                     }
-                    mat = mat.mul(&crate::m3d::Mat4 { m: gm });
+                    comp.generic = crate::m3d::Mat4 { m: gm };
                 }
-                Some(mat)
+                Some(comp)
             }
 
 pub(super) fn m3g_object3d_body_offset(data: &[u8]) -> Option<usize> {

@@ -104,13 +104,14 @@ fn test_rms_full_destruction_and_recreation_cycle() {
 
 #[test]
 fn test_heroes_lore_actual_save_c_roundtrip() {
-    let jar_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/web/heroes_lore.jar";
-    if !std::path::Path::new(jar_path).exists() {
-        eprintln!("heroes_lore.jar not present at path, skipping");
+    let jar_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/heroes_lore.jar");
+    if !jar_path.exists() {
+        eprintln!("heroes_lore.jar not present at {:?}, skipping", jar_path);
         return;
     }
 
-    let jar_bytes = std::fs::read(jar_path).expect("Failed to read heroes_lore.jar");
+    let jar_bytes = std::fs::read(&jar_path).expect("Failed to read heroes_lore.jar");
 
     // Phase 1: Boot Heroes Lore and simulate writing save _c (exact 6-byte config payload used by game)
     let exported_bytes = {

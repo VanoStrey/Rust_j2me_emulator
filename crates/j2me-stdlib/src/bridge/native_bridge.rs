@@ -324,9 +324,6 @@ impl NativeBridge {
         if class_name.contains('.') {
             return None;
         }
-        if class_name.contains('.') {
-            return None;
-        }
         if let Some(res) = Self::dispatch_inline_lang(
             class_name,
             method_name,

@@ -150,13 +150,19 @@ impl NativeBridge {
             context.renderer_3d.clear_depth();
         }
         if clear_color_rgba.is_some() || bg_img_info.is_some() {
-            let renderer_clone = context.renderer_3d.clone();
+            let vp = context.renderer_3d.viewport_rect();
+            let fb_w = context.renderer_3d.width;
+            let fb_h = context.renderer_3d.height;
             with_graphics_target_mut(context, target, |buf| {
                 if let Some(rgba) = clear_color_rgba {
-                    renderer_clone.clear_color(buf, rgba);
+                    crate::m3d::SoftwareRenderer3D::clear_color_in_viewport(
+                        vp, buf, fb_w, fb_h, rgba,
+                    );
                 }
                 if let Some((ref img, cx, cy, cw, ch, mx, my)) = bg_img_info {
-                    renderer_clone.blit_background_image(buf, img, cx, cy, cw, ch, mx, my);
+                    crate::m3d::SoftwareRenderer3D::blit_background_image_in_viewport(
+                        vp, buf, fb_w, fb_h, img, cx, cy, cw, ch, mx, my,
+                    );
                 }
             });
         }
@@ -232,7 +238,13 @@ impl NativeBridge {
 
             for tr_id in tracks {
                 let prop = Self::m3g_opt_int(heap, tr_id, "property").unwrap_or(0);
-                let ks_id = match heap.get_field(tr_id, "keyframeSequence").as_object().ok().flatten() {
+                let ks_id = match heap
+                    .get_field(tr_id, "keyframeSequence")
+                    .as_object()
+                    .ok()
+                    .flatten()
+                    .or_else(|| heap.get_field(tr_id, "sequence").as_object().ok().flatten())
+                {
                     Some(id) => id,
                     None => continue,
                 };
@@ -260,6 +272,7 @@ impl NativeBridge {
                 let comp_count = Self::m3g_opt_int(heap, ks_id, "componentCount").unwrap_or(0) as usize;
                 let duration = Self::m3g_opt_int(heap, ks_id, "duration").unwrap_or(0);
                 let repeat_mode = Self::m3g_opt_int(heap, ks_id, "repeatMode").unwrap_or(192); // 192=CONSTANT, 193=LOOP
+                let interp_mode = Self::m3g_opt_int(heap, ks_id, "interpolation").unwrap_or(176); // 176=LINEAR, 180=STEP
                 let times: Vec<i32> = heap
                     .get_field(ks_id, "times")
                     .as_object()
@@ -309,10 +322,11 @@ impl NativeBridge {
 
                 let mut sampled = [0.0f32; 4];
                 let n = comp_count.min(4);
+                let eff_alpha = if interp_mode == 180 { 0.0 } else { alpha };
                 for (ci, dst) in sampled.iter_mut().take(n).enumerate() {
                     let v0 = values[k0 * comp_count + ci];
                     let v1 = values[k1 * comp_count + ci];
-                    *dst = v0 + (v1 - v0) * alpha;
+                    *dst = v0 + (v1 - v0) * eff_alpha;
                 }
 
                 match prop {
@@ -350,16 +364,17 @@ impl NativeBridge {
             }
 
             if anim_tx.is_some() || anim_scale.is_some() || anim_quat.is_some() {
-                let mut m = crate::m3d::Mat4::identity();
-                if let Some([tx, ty, tz]) = anim_tx {
-                    m.post_translate(tx, ty, tz);
+                let comp = context.m3g_transform_components.entry(node_id).or_default();
+                if let Some(tx) = anim_tx {
+                    comp.translation = tx;
                 }
-                if let Some([qx, qy, qz, qw]) = anim_quat {
-                    m.post_rotate_quat(qx, qy, qz, qw);
+                if let Some(quat) = anim_quat {
+                    comp.orientation = quat;
                 }
-                if let Some([sx, sy, sz]) = anim_scale {
-                    m.post_scale(sx, sy, sz);
+                if let Some(scale) = anim_scale {
+                    comp.scale = scale;
                 }
+                let m = comp.composite_mat4();
                 context.m3g_transforms.insert(node_id, m);
             }
         }
@@ -435,5 +450,104 @@ impl NativeBridge {
             return Some(res);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        cls: &str,
+        method: &str,
+        desc: &str,
+        rec: Option<ObjectId>,
+        args: &[JavaValue],
+        heap: &mut Heap,
+        cl: &mut ClassLoader,
+        sched: &mut Scheduler,
+        ctx: &mut VmContext,
+    ) -> Option<JavaValue> {
+        NativeBridge::dispatch_m3g(cls, cls, method, desc, rec, args, heap, cl, sched, ctx, 0)
+            .expect("handled by dispatch_m3g")
+            .expect("no guest exception")
+    }
+
+    #[test]
+    fn transform_components_preserve_trs_and_distinguish_pre_vs_post_rotate() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(128, 128, 44100);
+
+        let n1 = heap.alloc_instance("javax/microedition/m3g/Group");
+        call("javax/microedition/m3g/Group", "setTranslation", "(FFF)V", Some(n1), &[JavaValue::Float(10.0), JavaValue::Float(20.0), JavaValue::Float(30.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "setOrientation", "(FFFF)V", Some(n1), &[JavaValue::Float(90.0), JavaValue::Float(1.0), JavaValue::Float(0.0), JavaValue::Float(0.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "setScale", "(FFF)V", Some(n1), &[JavaValue::Float(2.0), JavaValue::Float(3.0), JavaValue::Float(4.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+
+        // Verify orientation was NOT wiped by setScale
+        let ori_arr = heap.alloc_array(ArrayData::Float(vec![0.0; 4]));
+        call("javax/microedition/m3g/Group", "getOrientation", "([F)V", Some(n1), &[JavaValue::Object(Some(ori_arr))], &mut heap, &mut cl, &mut sched, &mut ctx);
+        if let Some(ObjectData::Array(ArrayData::Float(v))) = heap.get(ori_arr) {
+            assert!((v[0] - 90.0).abs() < 1e-3, "expected 90 deg, got {}", v[0]);
+            assert!((v[1] - 1.0).abs() < 1e-3);
+        } else {
+            panic!("expected float[]");
+        }
+
+        // Duplicate must carry independent components
+        let dup = call("javax/microedition/m3g/Group", "duplicate", "()Ljavax/microedition/m3g/Object3D;", Some(n1), &[], &mut heap, &mut cl, &mut sched, &mut ctx)
+            .expect("dup")
+            .as_object()
+            .expect("obj")
+            .expect("non-null");
+        assert!(ctx.m3g_transform_components.contains_key(&dup));
+
+        // Compare postRotate vs preRotate starting from Rx(90)
+        let a = heap.alloc_instance("javax/microedition/m3g/Group");
+        let b = heap.alloc_instance("javax/microedition/m3g/Group");
+        call("javax/microedition/m3g/Group", "setOrientation", "(FFFF)V", Some(a), &[JavaValue::Float(90.0), JavaValue::Float(1.0), JavaValue::Float(0.0), JavaValue::Float(0.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "postRotate", "(FFFF)V", Some(a), &[JavaValue::Float(90.0), JavaValue::Float(0.0), JavaValue::Float(1.0), JavaValue::Float(0.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+
+        call("javax/microedition/m3g/Group", "setOrientation", "(FFFF)V", Some(b), &[JavaValue::Float(90.0), JavaValue::Float(1.0), JavaValue::Float(0.0), JavaValue::Float(0.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "preRotate", "(FFFF)V", Some(b), &[JavaValue::Float(90.0), JavaValue::Float(0.0), JavaValue::Float(1.0), JavaValue::Float(0.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+
+        let va = ctx.m3g_transforms[&a].transform_vec4([1.0, 0.0, 0.0, 1.0]);
+        let vb = ctx.m3g_transforms[&b].transform_vec4([1.0, 0.0, 0.0, 1.0]);
+        assert!((va[1] - 1.0).abs() < 1e-4, "postRotate expected (0,1,0), got {va:?}");
+        assert!((vb[2] + 1.0).abs() < 1e-4, "preRotate expected (0,0,-1), got {vb:?}");
+    }
+
+    #[test]
+    fn keyframe_sequence_set_keyframe_animates_via_animation_track_preserving_scale() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut sched = Scheduler::new(1000);
+        let mut ctx = VmContext::new(128, 128, 44100);
+
+        let ks = heap.alloc_instance("javax/microedition/m3g/KeyframeSequence");
+        call("javax/microedition/m3g/KeyframeSequence", "<init>", "(III)V", Some(ks), &[JavaValue::Int(2), JavaValue::Int(3), JavaValue::Int(176)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        let kf0 = heap.alloc_array(ArrayData::Float(vec![0.0, 0.0, 0.0]));
+        let kf1 = heap.alloc_array(ArrayData::Float(vec![10.0, 20.0, 30.0]));
+        call("javax/microedition/m3g/KeyframeSequence", "setKeyframe", "(II[F)V", Some(ks), &[JavaValue::Int(0), JavaValue::Int(0), JavaValue::Object(Some(kf0))], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/KeyframeSequence", "setKeyframe", "(II[F)V", Some(ks), &[JavaValue::Int(1), JavaValue::Int(1000), JavaValue::Object(Some(kf1))], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/KeyframeSequence", "setDuration", "(I)V", Some(ks), &[JavaValue::Int(1000)], &mut heap, &mut cl, &mut sched, &mut ctx);
+
+        let track = heap.alloc_instance("javax/microedition/m3g/AnimationTrack");
+        call("javax/microedition/m3g/AnimationTrack", "<init>", "(Ljavax/microedition/m3g/KeyframeSequence;I)V", Some(track), &[JavaValue::Object(Some(ks)), JavaValue::Int(274)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        let got_ks = call("javax/microedition/m3g/AnimationTrack", "getKeyframeSequence", "()Ljavax/microedition/m3g/KeyframeSequence;", Some(track), &[], &mut heap, &mut cl, &mut sched, &mut ctx);
+        assert_eq!(got_ks, Some(JavaValue::Object(Some(ks))));
+
+        let node = heap.alloc_instance("javax/microedition/m3g/Group");
+        call("javax/microedition/m3g/Group", "setScale", "(FFF)V", Some(node), &[JavaValue::Float(2.0), JavaValue::Float(2.0), JavaValue::Float(2.0)], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "addAnimationTrack", "(Ljavax/microedition/m3g/AnimationTrack;)V", Some(node), &[JavaValue::Object(Some(track))], &mut heap, &mut cl, &mut sched, &mut ctx);
+        call("javax/microedition/m3g/Group", "animate", "(I)I", Some(node), &[JavaValue::Int(500)], &mut heap, &mut cl, &mut sched, &mut ctx);
+
+        let mat = ctx.m3g_transforms[&node];
+        assert!((mat.m[3] - 5.0).abs() < 1e-3);
+        assert!((mat.m[7] - 10.0).abs() < 1e-3);
+        assert!((mat.m[11] - 15.0).abs() < 1e-3);
+        assert!((mat.m[0] - 2.0).abs() < 1e-3, "animate TRANSLATION must preserve scale");
     }
 }

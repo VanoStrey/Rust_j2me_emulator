@@ -194,31 +194,37 @@ impl NativeBridge {
                     let tx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let ty = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let tz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
-                    let entry = context.m3g_transforms.entry(r).or_default();
-                    entry.m[3] = tx;
-                    entry.m[7] = ty;
-                    entry.m[11] = tz;
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.translation = [tx, ty, tz];
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
                 "translate" => {
                     let tx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let ty = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let tz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
-                    context
-                        .m3g_transforms
-                        .entry(r)
-                        .or_default()
-                        .post_translate(tx, ty, tz);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.translation[0] += tx;
+                    comp.translation[1] += ty;
+                    comp.translation[2] += tz;
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
                 "getTranslation" => {
-                    let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                    let xyz = if let Some(comp) = context.m3g_transform_components.get(&r) {
+                        comp.translation
+                    } else {
+                        let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                        [mat.m[3], mat.m[7], mat.m[11]]
+                    };
                     if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
                         if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
                             if f.len() >= 3 {
-                                f[0] = mat.m[3];
-                                f[1] = mat.m[7];
-                                f[2] = mat.m[11];
+                                f[0] = xyz[0];
+                                f[1] = xyz[1];
+                                f[2] = xyz[2];
                             }
                         }
                     }
@@ -228,23 +234,29 @@ impl NativeBridge {
                     let sx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let sy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let sz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
-                    let entry = context.m3g_transforms.entry(r).or_default();
-                    let tx = entry.m[3];
-                    let ty = entry.m[7];
-                    let tz = entry.m[11];
-                    *entry = crate::m3d::Mat4::identity();
-                    entry.post_translate(tx, ty, tz);
-                    entry.post_scale(sx, sy, sz);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.scale = [sx, sy, sz];
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
                 "getScale" => {
-                    let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                    let xyz = if let Some(comp) = context.m3g_transform_components.get(&r) {
+                        comp.scale
+                    } else {
+                        let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
+                        [
+                            (mat.m[0] * mat.m[0] + mat.m[4] * mat.m[4] + mat.m[8] * mat.m[8]).sqrt(),
+                            (mat.m[1] * mat.m[1] + mat.m[5] * mat.m[5] + mat.m[9] * mat.m[9]).sqrt(),
+                            (mat.m[2] * mat.m[2] + mat.m[6] * mat.m[6] + mat.m[10] * mat.m[10]).sqrt(),
+                        ]
+                    };
                     if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
                         if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
                             if f.len() >= 3 {
-                                f[0] = (mat.m[0] * mat.m[0] + mat.m[4] * mat.m[4] + mat.m[8] * mat.m[8]).sqrt();
-                                f[1] = (mat.m[1] * mat.m[1] + mat.m[5] * mat.m[5] + mat.m[9] * mat.m[9]).sqrt();
-                                f[2] = (mat.m[2] * mat.m[2] + mat.m[6] * mat.m[6] + mat.m[10] * mat.m[10]).sqrt();
+                                f[0] = xyz[0];
+                                f[1] = xyz[1];
+                                f[2] = xyz[2];
                             }
                         }
                     }
@@ -254,11 +266,12 @@ impl NativeBridge {
                     let sx = args.first().and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let sy = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let sz = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
-                    context
-                        .m3g_transforms
-                        .entry(r)
-                        .or_default()
-                        .post_scale(sx, sy, sz);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.scale[0] *= sx;
+                    comp.scale[1] *= sy;
+                    comp.scale[2] *= sz;
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
                 "setOrientation" => {
@@ -266,35 +279,62 @@ impl NativeBridge {
                     let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
-                    let entry = context.m3g_transforms.entry(r).or_default();
-                    let tx = entry.m[3];
-                    let ty = entry.m[7];
-                    let tz = entry.m[11];
-                    *entry = crate::m3d::Mat4::identity();
-                    entry.post_translate(tx, ty, tz);
-                    entry.post_rotate(ang, ax, ay, az);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.orientation = crate::m3d::math::axis_angle_to_quat(ang, ax, ay, az);
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
-                "postRotate" | "preRotate" => {
+                "postRotate" => {
                     let ang = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
                     let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
                     let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
-                    context
-                        .m3g_transforms
-                        .entry(r)
-                        .or_default()
-                        .post_rotate(ang, ax, ay, az);
+                    let dq = crate::m3d::math::axis_angle_to_quat(ang, ax, ay, az);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.orientation = crate::m3d::math::quat_mul(comp.orientation, dq);
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
+                    return Some(Ok(None));
+                }
+                "preRotate" => {
+                    let ang = args.first().and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ax = args.get(1).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let ay = args.get(2).and_then(|v| v.as_float().ok()).unwrap_or(1.0);
+                    let az = args.get(3).and_then(|v| v.as_float().ok()).unwrap_or(0.0);
+                    let dq = crate::m3d::math::axis_angle_to_quat(ang, ax, ay, az);
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.orientation = crate::m3d::math::quat_mul(dq, comp.orientation);
+                    let mat = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, mat);
                     return Some(Ok(None));
                 }
                 "setTransform" => {
+                    let mat = args
+                        .first()
+                        .and_then(|v| v.as_object().ok())
+                        .flatten()
+                        .and_then(|tid| context.m3g_transforms.get(&tid).copied())
+                        .unwrap_or_default();
+                    let comp = context.m3g_transform_components.entry(r).or_default();
+                    comp.generic = mat;
+                    let composite = comp.composite_mat4();
+                    context.m3g_transforms.insert(r, composite);
+                    return Some(Ok(None));
+                }
+                "getTransform" => {
+                    let mat = context
+                        .m3g_transform_components
+                        .get(&r)
+                        .map(|c| c.generic)
+                        .or_else(|| context.m3g_transforms.get(&r).copied())
+                        .unwrap_or_default();
                     if let Some(tid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
-                        let mat = context.m3g_transforms.get(&tid).copied().unwrap_or_default();
-                        context.m3g_transforms.insert(r, mat);
+                        context.m3g_transforms.insert(tid, mat);
                     }
                     return Some(Ok(None));
                 }
-                "getTransform" | "getCompositeTransform" => {
+                "getCompositeTransform" => {
                     let mat = context.m3g_transforms.get(&r).copied().unwrap_or_default();
                     if let Some(tid) = args.first().and_then(|v| v.as_object().ok()).flatten() {
                         context.m3g_transforms.insert(tid, mat);
@@ -451,13 +491,18 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::Int(cnt))));
                 }
                 "getOrientation" => {
+                    let aa = context
+                        .m3g_transform_components
+                        .get(&r)
+                        .map(|c| crate::m3d::math::quat_to_axis_angle(c.orientation))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     if let Some(arr_id) = args.first().and_then(|v| v.as_object().ok()).flatten() {
                         if let Some(ObjectData::Array(ArrayData::Float(f))) = heap.get_mut(arr_id) {
                             if f.len() >= 4 {
-                                f[0] = 0.0;
-                                f[1] = 0.0;
-                                f[2] = 0.0;
-                                f[3] = 1.0;
+                                f[0] = aa[0];
+                                f[1] = aa[1];
+                                f[2] = aa[2];
+                                f[3] = aa[3];
                             }
                         }
                     }
@@ -491,6 +536,9 @@ impl NativeBridge {
                     }
                     if let Some(mat) = context.m3g_transforms.get(&r).copied() {
                         context.m3g_transforms.insert(dup_id, mat);
+                    }
+                    if let Some(comp) = context.m3g_transform_components.get(&r).cloned() {
+                        context.m3g_transform_components.insert(dup_id, comp);
                     }
                     if let Some(children) = context.m3g_children.get(&r).cloned() {
                         context.m3g_children.insert(dup_id, children);

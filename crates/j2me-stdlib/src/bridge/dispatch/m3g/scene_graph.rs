@@ -252,7 +252,176 @@ impl NativeBridge {
         {
             let r = receiver.unwrap_or(ObjectId(0));
             match method_name {
-                "<init>" | "setKeyframe" | "setValidRange" => return Some(Ok(None)),
+                "<init>" => {
+                    let num_kf = args
+                        .first()
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(1)
+                        .clamp(0, 65_536) as usize;
+                    let num_comp = args
+                        .get(1)
+                        .and_then(|v| v.as_int().ok())
+                        .unwrap_or(3)
+                        .clamp(1, 16) as usize;
+                    let interp = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(176);
+                    heap.set_field(r, "keyframeCount", JavaValue::Int(num_kf as i32));
+                    heap.set_field(r, "componentCount", JavaValue::Int(num_comp as i32));
+                    heap.set_field(r, "interpolation", JavaValue::Int(interp));
+                    heap.set_field(r, "repeatMode", JavaValue::Int(192));
+                    heap.set_field(r, "duration", JavaValue::Int(0));
+                    heap.set_field(r, "validRangeFirst", JavaValue::Int(0));
+                    heap.set_field(
+                        r,
+                        "validRangeLast",
+                        JavaValue::Int(num_kf.saturating_sub(1) as i32),
+                    );
+                    let t_arr = heap.alloc_array(ArrayData::Int(vec![0; num_kf]));
+                    let v_arr = heap.alloc_array(ArrayData::Float(vec![
+                        0.0;
+                        num_kf.saturating_mul(num_comp)
+                    ]));
+                    heap.set_field(r, "times", JavaValue::Object(Some(t_arr)));
+                    heap.set_field(r, "values", JavaValue::Object(Some(v_arr)));
+                    return Some(Ok(None));
+                }
+                "setKeyframe" => {
+                    let idx_i = args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                    let time = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let val_arr_id = args.get(2).and_then(|v| v.as_object().ok()).flatten();
+                    if idx_i < 0 {
+                        return Some(Ok(None));
+                    }
+                    let idx = idx_i as usize;
+                    let src_vals: Vec<f32> = val_arr_id
+                        .and_then(|vid| match heap.get(vid) {
+                            Some(ObjectData::Array(ArrayData::Float(v))) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let comp_count = Self::m3g_opt_int(heap, r, "componentCount")
+                        .unwrap_or_else(|| src_vals.len().clamp(1, 16) as i32)
+                        .clamp(1, 16) as usize;
+
+                    // Ensure `times` array exists (supports instances allocated without `<init>`)
+                    let times_id = match heap.get_field(r, "times").as_object().ok().flatten() {
+                        Some(id) => id,
+                        None => {
+                            let cap = Self::m3g_opt_int(heap, r, "keyframeCount")
+                                .unwrap_or(0)
+                                .max(idx_i.saturating_add(1))
+                                .clamp(0, 65_536) as usize;
+                            let tid = heap.alloc_array(ArrayData::Int(vec![0; cap]));
+                            heap.set_field(r, "times", JavaValue::Object(Some(tid)));
+                            heap.set_field(r, "keyframeCount", JavaValue::Int(cap as i32));
+                            heap.set_field(r, "componentCount", JavaValue::Int(comp_count as i32));
+                            tid
+                        }
+                    };
+                    if let Some(ObjectData::Array(ArrayData::Int(ref mut tvec))) =
+                        heap.get_mut(times_id)
+                    {
+                        if idx >= tvec.len() {
+                            return Some(Ok(None));
+                        }
+                        tvec[idx] = time;
+                    }
+
+                    let kcnt = Self::m3g_opt_int(heap, r, "keyframeCount")
+                        .unwrap_or(0)
+                        .clamp(0, 65_536) as usize;
+                    let values_id = match heap.get_field(r, "values").as_object().ok().flatten() {
+                        Some(id) => id,
+                        None => {
+                            let vid = heap.alloc_array(ArrayData::Float(vec![
+                                0.0;
+                                kcnt.saturating_mul(comp_count)
+                            ]));
+                            heap.set_field(r, "values", JavaValue::Object(Some(vid)));
+                            vid
+                        }
+                    };
+                    if let Some(ObjectData::Array(ArrayData::Float(ref mut vvec))) =
+                        heap.get_mut(values_id)
+                    {
+                        let base = idx.saturating_mul(comp_count);
+                        let copy_len = src_vals.len().min(comp_count);
+                        for (ci, &val) in src_vals.iter().take(copy_len).enumerate() {
+                            if let Some(dst) = vvec.get_mut(base + ci) {
+                                *dst = val;
+                            }
+                        }
+                    }
+                    return Some(Ok(None));
+                }
+                "getKeyframe" => {
+                    let idx_i = args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                    let dst_arr_id = args.get(1).and_then(|v| v.as_object().ok()).flatten();
+                    if idx_i < 0 {
+                        return Some(Ok(Some(JavaValue::Int(0))));
+                    }
+                    let idx = idx_i as usize;
+                    let comp_count = Self::m3g_opt_int(heap, r, "componentCount")
+                        .unwrap_or(3)
+                        .clamp(1, 16) as usize;
+                    let kf_time = heap
+                        .get_field(r, "times")
+                        .as_object()
+                        .ok()
+                        .flatten()
+                        .and_then(|tid| match heap.get(tid) {
+                            Some(ObjectData::Array(ArrayData::Int(v))) => v.get(idx).copied(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if let Some(did) = dst_arr_id {
+                        let vals_slice: Option<Vec<f32>> = heap
+                            .get_field(r, "values")
+                            .as_object()
+                            .ok()
+                            .flatten()
+                            .and_then(|vid| match heap.get(vid) {
+                                Some(ObjectData::Array(ArrayData::Float(v))) => {
+                                    let base = idx.saturating_mul(comp_count);
+                                    let end = base.saturating_add(comp_count).min(v.len());
+                                    if base < end {
+                                        Some(v[base..end].to_vec())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            });
+                        if let Some(src) = vals_slice {
+                            if let Some(ObjectData::Array(ArrayData::Float(ref mut dst))) =
+                                heap.get_mut(did)
+                            {
+                                let n = dst.len().min(src.len());
+                                dst[..n].copy_from_slice(&src[..n]);
+                            }
+                        }
+                    }
+                    return Some(Ok(Some(JavaValue::Int(kf_time))));
+                }
+                "setValidRange" => {
+                    let first = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let last = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    heap.set_field(r, "validRangeFirst", JavaValue::Int(first));
+                    heap.set_field(r, "validRangeLast", JavaValue::Int(last));
+                    return Some(Ok(None));
+                }
+                "getValidRangeFirst" => {
+                    return Some(Ok(Some(JavaValue::Int(
+                        Self::m3g_opt_int(heap, r, "validRangeFirst").unwrap_or(0),
+                    ))));
+                }
+                "getValidRangeLast" => {
+                    let def_last = Self::m3g_opt_int(heap, r, "keyframeCount")
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    return Some(Ok(Some(JavaValue::Int(
+                        Self::m3g_opt_int(heap, r, "validRangeLast").unwrap_or(def_last),
+                    ))));
+                }
                 "setDuration" => {
                     if let Some(v) = args.first() {
                         heap.set_field(r, "duration", *v);
@@ -275,9 +444,21 @@ impl NativeBridge {
                         Self::m3g_opt_int(heap, r, "repeatMode").unwrap_or(192),
                     ))));
                 }
-                "getKeyframeCount" => return Some(Ok(Some(JavaValue::Int(1)))),
-                "getComponentCount" => return Some(Ok(Some(JavaValue::Int(3)))),
-                "getInterpolationType" => return Some(Ok(Some(JavaValue::Int(176)))),
+                "getKeyframeCount" => {
+                    return Some(Ok(Some(JavaValue::Int(
+                        Self::m3g_opt_int(heap, r, "keyframeCount").unwrap_or(1),
+                    ))));
+                }
+                "getComponentCount" => {
+                    return Some(Ok(Some(JavaValue::Int(
+                        Self::m3g_opt_int(heap, r, "componentCount").unwrap_or(3),
+                    ))));
+                }
+                "getInterpolationType" => {
+                    return Some(Ok(Some(JavaValue::Int(
+                        Self::m3g_opt_int(heap, r, "interpolation").unwrap_or(176),
+                    ))));
+                }
                 _ => {}
             }
         }
@@ -741,7 +922,7 @@ impl NativeBridge {
             match method_name {
                 "<init>" => {
                     if let Some(v) = args.first() {
-                        heap.set_field(r, "sequence", *v);
+                        heap.set_field(r, "keyframeSequence", *v);
                     }
                     if let Some(v) = args.get(1) {
                         heap.set_field(r, "property", *v);
@@ -758,6 +939,10 @@ impl NativeBridge {
                     return Some(Ok(Some(heap.get_field(r, "controller"))));
                 }
                 "getKeyframeSequence" => {
+                    let ks = heap.get_field(r, "keyframeSequence");
+                    if matches!(ks, JavaValue::Object(Some(_))) {
+                        return Some(Ok(Some(ks)));
+                    }
                     return Some(Ok(Some(heap.get_field(r, "sequence"))));
                 }
                 "getTargetProperty" => {

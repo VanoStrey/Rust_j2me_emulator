@@ -19,20 +19,30 @@ class J2meAudioProcessor extends AudioWorkletProcessor {
       if (data && data.samples) {
         const samples = data.samples;
         const len = samples.length;
-        for (let i = 0; i < len; i++) {
-          this.ringBuffer[this.writePos] = samples[i];
-          this.writePos = (this.writePos + 1) & 16383;
-        }
-        if (this.buffered + len > 16384) {
-          // Ring buffer wrapped: keep readPos aligned with oldest valid sample
-          this.readPos = this.writePos;
+        if (len >= 16384) {
+          this.ringBuffer.set(samples.subarray(len - 16384));
+          this.writePos = 0;
+          this.readPos = 0;
           this.buffered = 16384;
-        } else {
-          this.buffered += len;
+        } else if (len > 0) {
+          const firstPart = Math.min(len, 16384 - this.writePos);
+          this.ringBuffer.set(samples.subarray(0, firstPart), this.writePos);
+          if (firstPart < len) {
+            this.ringBuffer.set(samples.subarray(firstPart), 0);
+          }
+          this.writePos = (this.writePos + len) & 16383;
+          if (this.buffered + len > 16384) {
+            // Ring buffer wrapped: keep readPos aligned with oldest valid sample
+            this.readPos = this.writePos;
+            this.buffered = 16384;
+          } else {
+            this.buffered += len;
+          }
         }
 
-        // Prebuffer threshold (~23ms = 1024 samples)
-        if (!this.prebuffered && this.buffered >= 1024) {
+        // Prebuffer threshold (~90ms = 4096 samples at 44.1/48 kHz)
+        // Prevents rhythmic underrun crackling on 20 FPS / mobile jittery ticks.
+        if (!this.prebuffered && this.buffered >= 4096) {
           this.prebuffered = true;
         }
       } else if (data && data.type === 'clear') {
@@ -56,15 +66,17 @@ class J2meAudioProcessor extends AudioWorkletProcessor {
       let written = 0;
       if (this.prebuffered && this.buffered > 0) {
         written = this.buffered;
-        for (let i = 0; i < written; i++) {
-          channel[i] = this.ringBuffer[this.readPos];
-          this.readPos = (this.readPos + 1) & 16383;
+        const firstPart = Math.min(written, 16384 - this.readPos);
+        channel.set(this.ringBuffer.subarray(this.readPos, this.readPos + firstPart), 0);
+        if (firstPart < written) {
+          channel.set(this.ringBuffer.subarray(0, written - firstPart), firstPart);
         }
+        this.readPos = (this.readPos + written) & 16383;
         this.lastSample = channel[written - 1];
         this.buffered = 0;
       }
       if (Math.abs(this.lastSample) > 0.0001) {
-        const fadeLen = Math.min(16, len - written);
+        const fadeLen = Math.min(64, len - written);
         for (let i = 0; i < fadeLen; i++) {
           channel[written + i] = this.lastSample * (1.0 - (i + 1) / fadeLen);
         }
@@ -84,21 +96,31 @@ class J2meAudioProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    // Drain from ring buffer
-    for (let i = 0; i < len; i++) {
-      channel[i] = this.ringBuffer[this.readPos];
-      this.readPos = (this.readPos + 1) & 16383;
+    // Drain from ring buffer via block TypedArray.set with wrap-around
+    const firstPart = Math.min(len, 16384 - this.readPos);
+    channel.set(this.ringBuffer.subarray(this.readPos, this.readPos + firstPart), 0);
+    if (firstPart < len) {
+      channel.set(this.ringBuffer.subarray(0, len - firstPart), firstPart);
     }
+    this.readPos = (this.readPos + len) & 16383;
     this.buffered -= len;
     if (len > 0) {
       this.lastSample = channel[len - 1];
     }
 
-    // Discard stale excess if queue grew beyond 120ms to prevent audio-video lag
-    if (this.buffered > 6144) {
-      const excess = this.buffered - 4096;
+    // Discard stale excess only if queue grew beyond ~256ms (12288 samples)
+    // and crossfade smoothly at the head to eliminate hard-jump clicks.
+    if (this.buffered > 12288) {
+      const targetBuffered = 6144;
+      const excess = this.buffered - targetBuffered;
       this.readPos = (this.readPos + excess) & 16383;
-      this.buffered -= excess;
+      this.buffered = targetBuffered;
+      const fadeLen = Math.min(64, this.buffered);
+      for (let i = 0; i < fadeLen; i++) {
+        const idx = (this.readPos + i) & 16383;
+        const t = (i + 1) / fadeLen;
+        this.ringBuffer[idx] = this.lastSample * (1.0 - t) + this.ringBuffer[idx] * t;
+      }
     }
 
     // Mirror to stereo right channel if available

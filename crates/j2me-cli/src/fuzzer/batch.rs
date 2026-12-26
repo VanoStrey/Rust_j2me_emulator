@@ -6,6 +6,7 @@
 
 use super::anomaly_sentinel::{AnomalyKind, AnomalyReport, AnomalySentinel, SentinelVerdict};
 use super::chaos_agent::{ChaosAgent, DeterministicPrng};
+use super::clustering::{classify_root_cause, ClassificationInput};
 use super::explorer::{explore_emulator, ExploreStrategy, ExplorerConfig};
 use super::replay_recorder::{ReplayLog, ReplayRecorder};
 use j2me_stdlib::J2meEmulator;
@@ -798,60 +799,105 @@ fn extract_vendor_stubs(unhandled_apis: &[String]) -> Vec<String> {
 }
 
 fn classify_crash_cluster(r: &BatchGameRecord) -> Option<String> {
-    match r.verdict {
-        SentinelVerdict::SilentExceptionFailure => {
-            if !r.swallowed_classes.is_empty() {
-                Some(format!(
-                    "SilentExceptionLoop({})",
-                    r.swallowed_classes.join(", ")
-                ))
-            } else {
-                Some("SilentExceptionLoop".to_string())
-            }
-        }
-        SentinelVerdict::HardAnomaly | SentinelVerdict::Panic => {
-            let kind = r.anomaly_kind.as_deref().unwrap_or("");
-            if kind.starts_with("FatalGuestException") {
-                let exc_cls = kind
-                    .split("exception_class: \"")
-                    .nth(1)
-                    .and_then(|s| s.split('"').next())
-                    .unwrap_or("Exception");
-                let op = if let Some(msg) = kind.split("during ").nth(1) {
-                    let op_head = msg
-                        .split(['{', ' '])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if let Some(method) = msg.split("method_name: \"").nth(1).and_then(|s| s.split('"').next()) {
-                        format!(" during {}.{}", op_head, method)
-                    } else if !op_head.is_empty() {
-                        format!(" during {}", op_head)
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                Some(format!("FatalGuestException::{}{}", exc_cls, op))
-            } else if kind.starts_with("DeadlockOrInfiniteLoop") {
-                if kind.contains("CPU spin") {
-                    Some("InfiniteCpuSpinNoRepaint".to_string())
-                } else {
-                    Some("ThreadDeadlock".to_string())
-                }
-            } else if kind.starts_with("VisualFreeze") {
-                Some("VisualFreeze".to_string())
-            } else if kind.starts_with("BlackScreen") || r.flags.iter().any(|f| f == "BLACK_SCREEN") {
-                Some("BlackScreen".to_string())
-            } else if let Some(ref d) = r.anomaly_detail {
-                Some(d.split(':').next().unwrap_or(d).trim().to_string())
-            } else {
-                Some("UnknownHardAnomaly".to_string())
-            }
-        }
-        _ => None,
+    if !matches!(
+        r.verdict,
+        SentinelVerdict::SilentExceptionFailure
+            | SentinelVerdict::HardAnomaly
+            | SentinelVerdict::Panic
+    ) {
+        return None;
     }
+
+    let unhandled_pairs: Vec<(String, u64)> =
+        r.unhandled_apis.iter().map(|s| (s.clone(), 1)).collect();
+
+    let kind_str = r.anomaly_kind.as_deref().unwrap_or("");
+    let reconstructed_kind = if kind_str.starts_with("FatalGuestException") {
+        let exc_cls = kind_str
+            .split("exception_class: \"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("Exception")
+            .to_string();
+        Some(AnomalyKind::FatalGuestException {
+            exception_class: exc_cls,
+            message: r.anomaly_detail.clone().unwrap_or_default(),
+        })
+    } else if kind_str.starts_with("DeadlockOrInfiniteLoop") {
+        Some(AnomalyKind::DeadlockOrInfiniteLoop {
+            details: r
+                .anomaly_detail
+                .clone()
+                .unwrap_or_else(|| kind_str.to_string()),
+        })
+    } else if kind_str.starts_with("VisualFreeze") {
+        Some(AnomalyKind::VisualFreeze {
+            ssim: 1.0,
+            frozen_ticks: r.ticks_executed,
+        })
+    } else if kind_str.starts_with("BlackScreen") || r.flags.iter().any(|f| f == "BLACK_SCREEN") {
+        Some(AnomalyKind::BlackScreen {
+            ticks_count: r.ticks_executed,
+        })
+    } else if kind_str.starts_with("AudioAnomaly") {
+        Some(AnomalyKind::AudioAnomaly {
+            details: r
+                .anomaly_detail
+                .clone()
+                .unwrap_or_else(|| kind_str.to_string()),
+        })
+    } else if kind_str.starts_with("HeapLeak") {
+        Some(AnomalyKind::HeapLeak {
+            live_objects: 0,
+            freed_by_gc: 0,
+        })
+    } else if kind_str.starts_with("HostCrash") {
+        Some(AnomalyKind::HostCrash {
+            error: r
+                .anomaly_detail
+                .clone()
+                .unwrap_or_else(|| kind_str.to_string()),
+        })
+    } else if kind_str.starts_with("SilentExceptionLoop") {
+        Some(AnomalyKind::SilentExceptionLoop {
+            count: r.swallowed_critical_exceptions,
+            classes: r.swallowed_classes.clone(),
+        })
+    } else {
+        None
+    };
+
+    let reconstructed_report = reconstructed_kind.map(|kind| AnomalyReport {
+        tick: r.ticks_executed,
+        kind,
+        total_instructions: r.instructions,
+        active_threads: 0,
+        summary: r.anomaly_detail.clone().unwrap_or_default(),
+        debug_context: None,
+    });
+
+    let host_panic = if r.verdict == SentinelVerdict::Panic {
+        Some(r.anomaly_detail.as_deref().unwrap_or("host panic"))
+    } else {
+        None
+    };
+
+    let cls = classify_root_cause(&ClassificationInput {
+        verdict: r.verdict,
+        wall_timeout: false,
+        load_error: None,
+        host_panic,
+        anomaly: reconstructed_report.as_ref(),
+        unhandled_natives: &unhandled_pairs,
+        last_native_call: None,
+        last_uncaught_exception: r.last_vm_error.as_deref(),
+        swallowed_classes: &r.swallowed_classes,
+        audio_api_invoked: r.silent_audio,
+        audio_energy: r.audio_energy,
+        rms_errors: 0,
+    });
+
+    Some(cls.root_cause_key)
 }
 
 fn collect_unhandled_and_vendor_stubs(emu: &J2meEmulator) -> (Vec<String>, Vec<String>) {
@@ -987,16 +1033,17 @@ fn write_markdown_report(summary: &BatchFuzzSummary, file_path: &str) -> std::io
     md.push_str(&format!("* **Total VM Bytecode Instructions:** {}\n", summary.total_instructions));
     md.push_str(&format!("* **Elapsed Run Time:** {:.2}s\n\n", summary.total_elapsed_secs));
 
+    let total_denom = summary.total_sampled.max(1) as f64;
     md.push_str("## 1. Multi-Dimensional Verdict Matrix\n\n");
     md.push_str("| Verdict Classification | Count | Percentage | Description |\n");
     md.push_str("|---|---|---|---|\n");
-    md.push_str(&format!("| **🌟 FULL_GAMEPLAY_PASS** | **{}** | **{:.1}%** | $\\ge 3$ visual phases, proven causal input response, clean runtime |\n", summary.full_gameplay_passes, (summary.full_gameplay_passes as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **🎮 MENU_REACHED_PASS** | **{}** | **{:.1}%** | $\\ge 2$ visual phases or reactive menu, awaiting longer navigation |\n", summary.menu_reached_passes, (summary.menu_reached_passes as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **⚠️ SPLASH_LOOP_SUSPICIOUS** | **{}** | **{:.1}%** | *False Negative Risk:* $< 3$ scenes & zero input reaction (stuck on splash) |\n", summary.splash_loop_suspicious, (summary.splash_loop_suspicious as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **🔇 SILENT_EXCEPTION_FAILURE** | **{}** | **{:.1}%** | *False Negative Risk:* $> 50$ critical exceptions swallowed in `try-catch` |\n", summary.silent_exception_failures, (summary.silent_exception_failures as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **🚨 HARD_ANOMALIES** | **{}** | **{:.1}%** | Deadlock, freeze, black screen, uncaught crash |\n", summary.hard_anomalies, (summary.hard_anomalies as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **ℹ️ LOAD ERRORS** | **{}** | **{:.1}%** | Corrupted JAR or bad manifest |\n", summary.load_errors, (summary.load_errors as f64 / summary.total_sampled as f64) * 100.0));
-    md.push_str(&format!("| **💥 HOST PANICS** | **{}** | **{:.1}%** | Isolated host emulator panic |\n\n", summary.panics, (summary.panics as f64 / summary.total_sampled as f64) * 100.0));
+    md.push_str(&format!("| **🌟 FULL_GAMEPLAY_PASS** | **{}** | **{:.1}%** | $\\ge 3$ visual phases, proven causal input response, clean runtime |\n", summary.full_gameplay_passes, (summary.full_gameplay_passes as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **🎮 MENU_REACHED_PASS** | **{}** | **{:.1}%** | $\\ge 2$ visual phases or reactive menu, awaiting longer navigation |\n", summary.menu_reached_passes, (summary.menu_reached_passes as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **⚠️ SPLASH_LOOP_SUSPICIOUS** | **{}** | **{:.1}%** | *False Negative Risk:* $< 3$ scenes & zero input reaction (stuck on splash) |\n", summary.splash_loop_suspicious, (summary.splash_loop_suspicious as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **🔇 SILENT_EXCEPTION_FAILURE** | **{}** | **{:.1}%** | *False Negative Risk:* $> 50$ critical exceptions swallowed in `try-catch` |\n", summary.silent_exception_failures, (summary.silent_exception_failures as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **🚨 HARD_ANOMALIES** | **{}** | **{:.1}%** | Deadlock, freeze, black screen, uncaught crash |\n", summary.hard_anomalies, (summary.hard_anomalies as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **ℹ️ LOAD ERRORS** | **{}** | **{:.1}%** | Corrupted JAR or bad manifest |\n", summary.load_errors, (summary.load_errors as f64 / total_denom) * 100.0));
+    md.push_str(&format!("| **💥 HOST PANICS** | **{}** | **{:.1}%** | Isolated host emulator panic |\n\n", summary.panics, (summary.panics as f64 / total_denom) * 100.0));
 
     md.push_str("## 2. Emulation Bug-Hunting Hotspots\n\n");
     if !summary.top_unhandled_apis.is_empty() {

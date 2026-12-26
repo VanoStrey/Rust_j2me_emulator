@@ -32,7 +32,11 @@ function percentile(arr, pct) {
 // 1. WASM Benchmark Runner
 async function benchmarkWasm(gameName, jarPath, targetTicks, strictMode) {
   const wasmBuffer = fs.readFileSync(WASM_PATH);
-  const wasmModule = await WebAssembly.instantiate(wasmBuffer, {});
+  const wasmModule = await WebAssembly.instantiate(wasmBuffer, {
+    env: {
+      jit_call_i64: () => 1n << 32n
+    }
+  });
   const wasm = wasmModule.instance.exports;
 
   const jarBytes = fs.readFileSync(jarPath);
@@ -104,11 +108,12 @@ function benchmarkNative(gameName, scenarioFile, targetTicks, strictMode) {
     ];
 
     const t0 = performance.now();
+    const cargoBin = process.env.CARGO_HOME ? `${process.env.CARGO_HOME}/bin:` : '';
     const proc = spawn(cmd, args, {
       cwd: path.resolve(__dirname, '../..'),
       env: {
         ...process.env,
-        PATH: `/Users/foolvan/AntigravityProfiles/1/.rustup/toolchains/stable-aarch64-apple-darwin/bin:${process.env.PATH}`
+        PATH: `${cargoBin}${process.env.PATH}`
       }
     });
 
@@ -133,6 +138,7 @@ function benchmarkNative(gameName, scenarioFile, targetTicks, strictMode) {
         const meanTickMs = +(rep.wall_time_ms / targetTicks).toFixed(3);
         const instructionsPerSec = +(rep.instructions_executed / (rep.wall_time_ms / 1000)).toFixed(0);
 
+        const hasSamples = Array.isArray(rep.tick_times_ms) && rep.tick_times_ms.length > 0;
         resolve({
           engine: 'Native Rust',
           game: gameName,
@@ -144,9 +150,9 @@ function benchmarkNative(gameName, scenarioFile, targetTicks, strictMode) {
           cpuUtilization60Fps: Math.min(100.0, +((meanTickMs / 16.66667) * 100).toFixed(1)),
           tickLatency: {
             mean: meanTickMs,
-            median: +(meanTickMs * 0.95).toFixed(3),
-            p95: +(meanTickMs * 1.15).toFixed(3),
-            p99: +(meanTickMs * 1.35).toFixed(3)
+            median: hasSamples ? percentile(rep.tick_times_ms, 50) : null,
+            p95: hasSamples ? percentile(rep.tick_times_ms, 95) : null,
+            p99: hasSamples ? percentile(rep.tick_times_ms, 99) : null
           },
           liveObjs: rep.final_heap_objects || 0,
           peakObjs: rep.peak_heap_objects || 0,
@@ -223,9 +229,9 @@ async function runAllBenchmarks() {
     const mode = (r.strictMode ? 'Strict' : 'Non-Strict').padEnd(11);
     const tps = String(r.ticksPerSec).padStart(8);
     const mean = String(r.tickLatency.mean).padStart(8);
-    const med = String(r.tickLatency.median).padStart(8);
-    const p95 = String(r.tickLatency.p95).padStart(8);
-    const p99 = String(r.tickLatency.p99).padStart(8);
+    const med = String(r.tickLatency.median ?? 'N/A').padStart(8);
+    const p95 = String(r.tickLatency.p95 ?? 'N/A').padStart(8);
+    const p99 = String(r.tickLatency.p99 ?? 'N/A').padStart(8);
     const objs = String(r.liveObjs).padStart(8);
     console.log(`${game} | ${eng} | ${mode} | ${tps} | ${mean} | ${med} | ${p95} | ${p99} | ${objs}`);
   }

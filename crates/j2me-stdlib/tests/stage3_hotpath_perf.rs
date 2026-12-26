@@ -117,6 +117,7 @@ fn test_stg3_symbol_table_and_flat_field_slots_gc_and_savestate() {
         Instruction::Return,
     ]);
 
+    let steps_before_return = code.len() - 1;
     let frame = Frame::new(
         "Main".into(),
         "run".into(),
@@ -132,16 +133,40 @@ fn test_stg3_symbol_table_and_flat_field_slots_gc_and_savestate() {
         &mut emu.scheduler.threads[0],
         &mut emu.class_loader,
         &mut emu.heap,
-        100,
+        steps_before_return,
     );
 
-    // Verify flat slots were populated and GC traces the `tag` String stored in `InstanceData::slots`
-    let entity_id = emu.scheduler.threads[0].call_stack
+    // Verify flat slots were populated and `x + hp == 42 + 100 == 142` before frame returns
+    let live_frame = emu.scheduler.threads[0]
+        .call_stack
         .first()
-        .map(|f| f.get_local(0))
-        .unwrap_or(JavaValue::NULL);
-    // Thread finished; check via heap scan before GC by re-running with yield or inspecting static
-    let _ = entity_id;
+        .expect("Main.run frame must still be live before Return");
+    assert_eq!(
+        live_frame.get_local(1),
+        JavaValue::Int(142),
+        "GetField on flat slots must compute 42 + 100 == 142"
+    );
+    let entity_id = live_frame
+        .get_local(0)
+        .as_object()
+        .expect("local 0 must hold PlayerEntity ref")
+        .expect("PlayerEntity ref must be non-null");
+    assert_eq!(emu.heap.get_field_slot(entity_id, slot_x), Some(JavaValue::Int(42)));
+    assert_eq!(emu.heap.get_field_slot(entity_id, slot_hp), Some(JavaValue::Int(100)));
+    let tag_id = emu
+        .heap
+        .get_field_slot(entity_id, slot_tag)
+        .and_then(|v| v.as_object().ok().flatten())
+        .expect("tag flat slot must hold String ref");
+    assert_eq!(emu.heap.get_string_utf8(tag_id).as_deref(), Some("Hero"));
+
+    // Finish Return cleanly
+    let _ = Interpreter::step_slice(
+        &mut emu.scheduler.threads[0],
+        &mut emu.class_loader,
+        &mut emu.heap,
+        4,
+    );
 
     // Directly test GC tracing of an object reference stored exclusively in `InstanceData::slots`
     let layout = emu.class_loader.get_instance_layout("PlayerEntity");

@@ -11,9 +11,10 @@
 //! - Arbitrary JVM control-flow graphs (`Goto`, `If*`, loops, diamonds) are emitted
 //!   via a structured `loop` + nested `block` + `br_table` basic-block dispatcher.
 //! - Zero-trap safety: `IDiv`/`IRem` check for divisor `0` (and `INT32_MIN / -1`),
-//!   and array loads/stores check bounds (`u32 >= len`) and null/type guards,
-//!   returning a deoptimization sentinel (`1i64 << 32`) instead of trapping so the
-//!   interpreter can execute the method and throw exact JVM exceptions.
+//!   read-only array loads check bounds (`u32 >= len`) and null/type guards, and
+//!   CFG back-edges decrement a bounded fuel budget (`JIT_BACKEDGE_FUEL`), returning
+//!   a deoptimization sentinel (`1i64 << 32`) instead of trapping or hanging so the
+//!   interpreter can execute the method atomically and throw exact JVM exceptions.
 //! - A lightweight thread-local profiler tracks hot method entries (`JIT_HOT_THRESHOLD`)
 //!   and queues compiled `.wasm` modules for the host/browser to instantiate and bind
 //!   back via `register_jit_slot`.
@@ -61,6 +62,14 @@ const MAX_WASM_ARGS: usize = 6;
 /// Packed `i64` return sentinel indicating safe deoptimization back to the interpreter.
 /// Upper 32 bits = `1` (deopt), lower 32 bits = `0`.
 pub const JIT_DEOPT_SENTINEL: i64 = 1i64 << 32;
+
+/// Maximum CFG back-edges executed per JIT invocation before safely deoptimizing back
+/// to the interpreter so cooperative scheduling and infinite-loop yields stay responsive.
+pub const JIT_BACKEDGE_FUEL: i32 = 262_144;
+
+/// Maximum number of runtime deoptimizations before a compiled JIT method is
+/// permanently marked `Ineligible` to prevent JIT/interpreter thrashing.
+pub const MAX_JIT_DEOPTS: u8 = 8;
 
 /// Host/browser callback invoked to execute a compiled WASM JIT slot.
 ///
@@ -285,12 +294,9 @@ fn is_supported_op(
         | CompactOp::IShlConst(_)
         | CompactOp::ArrayLength
         | CompactOp::IALoad
-        | CompactOp::IAStore
         | CompactOp::BALoad
         | CompactOp::BALoadU8
-        | CompactOp::BAStore
-        | CompactOp::SALoad
-        | CompactOp::SAStore => true,
+        | CompactOp::SALoad => true,
 
         CompactOp::GetField(fidx)
         | CompactOp::PutField(fidx)
@@ -390,7 +396,6 @@ fn stack_effect(op: CompactOp) -> (usize, usize) {
         | CompactOp::BALoad
         | CompactOp::BALoadU8
         | CompactOp::SALoad => (2, 1),
-        CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => (3, 0),
         CompactOp::PutField(_)
         | CompactOp::IfICmpEq(_)
         | CompactOp::IfICmpNe(_)
@@ -422,12 +427,12 @@ fn collect_instance_fields(
     let mut field_slots = [0u16; MAX_JIT_FIELDS];
     let mut field_count = 0usize;
     let mut writes_fields = false;
-    let mut has_array_store = false;
 
     for &op in code.ops.as_ref() {
         match op {
             CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => {
-                has_array_store = true;
+                // Disallow in-place array stores to guarantee atomic deoptimization on bailout.
+                return None;
             }
             CompactOp::GetField(fidx)
             | CompactOp::PutField(fidx)
@@ -476,11 +481,6 @@ fn collect_instance_fields(
             }
             _ => {}
         }
-    }
-
-    // Guarantee atomic deoptimization: never mix buffered field writes with in-place array stores.
-    if writes_fields && has_array_store {
-        return None;
     }
 
     sig.field_slots = field_slots;
@@ -736,6 +736,22 @@ fn emit_return_deopt(body: &mut Vec<u8>) {
 }
 
 #[inline]
+fn emit_backedge_fuel_check(body: &mut Vec<u8>, fuel_local: u32) {
+    // fuel = fuel - 1; if (fuel <= 0) return JIT_DEOPT_SENTINEL;
+    emit_local_get(body, fuel_local);
+    emit_i32_const(body, 1);
+    body.push(0x6B); // i32.sub
+    body.push(0x22); // local.tee
+    write_uleb128(body, fuel_local);
+    emit_i32_const(body, 0);
+    body.push(0x4C); // i32.le_s
+    body.push(0x04); // if (void)
+    body.push(0x40);
+    emit_return_deopt(body);
+    body.push(0x0B); // end if
+}
+
+#[inline]
 fn emit_br(body: &mut Vec<u8>, depth: u32) {
     body.push(0x0C);
     write_uleb128(body, depth);
@@ -823,13 +839,18 @@ pub fn emit_wasm_module_with_loader(
     let arr_ptr_base = pc_local + 3; // 3 slots for up to 3 array args
     let arr_len_base = arr_ptr_base + 3; // 3 slots for up to 3 array args
     let fields_ptr_local = arr_len_base + 3; // scratch [i32; 8] ptr for `this` fields
-    let total_locals = fields_ptr_local + 1;
+    let fuel_local = fields_ptr_local + 1; // CFG back-edge fuel counter
+    let total_locals = fuel_local + 1;
     let extra_locals = total_locals - wasm_param_count;
 
     let num_blocks = analyzed.blocks.len();
 
     // Build function body instructions.
     let mut expr = Vec::with_capacity(ops.len() * 10 + num_blocks * 12);
+
+    // Initialize CFG back-edge fuel budget so infinite or ultra-long loops safely deopt.
+    emit_i32_const(&mut expr, JIT_BACKEDGE_FUEL);
+    emit_local_set(&mut expr, fuel_local);
 
     // Prologue: unpack 6 WASM i32 params into JVM locals, `this` fields ptr, and array (ptr, len) registers.
     let mut arr_kinds: [Option<JitParamKind>; 3] = [None; 3];
@@ -1196,48 +1217,6 @@ pub fn emit_wasm_module_with_loader(
                     expr.push(0x00); // offset 0
                     emit_local_set(&mut expr, s_slot(d - 2));
                 }
-                CompactOp::IAStore | CompactOp::BAStore | CompactOp::SAStore => {
-                    // Stack: [..., arr_id, index, val] -> [...]
-                    let (expected_kind, shift, store_op, align) = match op {
-                        CompactOp::IAStore => (JitParamKind::IntArray, 2u8, 0x36u8, 2u8),
-                        CompactOp::BAStore => (JitParamKind::ByteArray, 0u8, 0x3Au8, 0u8),
-                        CompactOp::SAStore => (JitParamKind::ShortArray, 1u8, 0x3Bu8, 1u8),
-                        _ => unreachable!(),
-                    };
-                    emit_local_get(&mut expr, s_slot(d - 3));
-                    emit_local_set(&mut expr, tmp_local);
-                    emit_resolve_array(
-                        &mut expr,
-                        tmp_local,
-                        &arr_kinds,
-                        Some(expected_kind),
-                        arr_ptr_base,
-                        arr_len_base,
-                        Some(tmp_local),
-                        tmp2_local,
-                    );
-                    // Unsigned bounds check: (index as u32) >= (len as u32) -> deopt
-                    emit_local_get(&mut expr, s_slot(d - 2));
-                    emit_local_get(&mut expr, tmp2_local);
-                    expr.push(0x4F); // i32.ge_u
-                    expr.push(0x04); // if (void)
-                    expr.push(0x40);
-                    emit_return_deopt(&mut expr);
-                    expr.push(0x0B); // end if
-
-                    // addr = ptr + (index << shift)
-                    emit_local_get(&mut expr, tmp_local);
-                    emit_local_get(&mut expr, s_slot(d - 2));
-                    if shift > 0 {
-                        emit_i32_const(&mut expr, shift as i32);
-                        expr.push(0x74); // i32.shl
-                    }
-                    expr.push(0x6A); // i32.add
-                    emit_local_get(&mut expr, s_slot(d - 1));
-                    expr.push(store_op);
-                    expr.push(align);
-                    expr.push(0x00); // offset 0
-                }
                 CompactOp::ILoadIALoad(lidx) | CompactOp::ILoadBALoad(lidx) => {
                     // Stack: [..., arr_id] -> [..., val]; index comes from local `lidx`.
                     let (expected_kind, shift, load_op, align) = match op {
@@ -1338,6 +1317,9 @@ pub fn emit_wasm_module_with_loader(
                 }
                 CompactOp::Goto(t) => {
                     let target_block = *analyzed.pc_to_block.get(&(t as usize))?;
+                    if target_block <= b_idx as u32 {
+                        emit_backedge_fuel_check(&mut expr, fuel_local);
+                    }
                     emit_i32_const(&mut expr, target_block as i32);
                     emit_local_set(&mut expr, pc_local);
                     emit_br(&mut expr, dispatch_depth);
@@ -1377,13 +1359,26 @@ pub fn emit_wasm_module_with_loader(
                         }
                         _ => unreachable!(),
                     }
-                    // select(target_block, fall_block, cond)
-                    emit_local_set(&mut expr, tmp_local);
-                    emit_i32_const(&mut expr, target_block as i32);
-                    emit_i32_const(&mut expr, fall_block as i32);
-                    emit_local_get(&mut expr, tmp_local);
-                    expr.push(0x1B); // select
-                    emit_local_set(&mut expr, pc_local);
+                    if target_block <= b_idx as u32 {
+                        // Taken branch is a CFG back-edge: decrement fuel only on back-edge.
+                        expr.push(0x04); // if (void)
+                        expr.push(0x40);
+                        emit_backedge_fuel_check(&mut expr, fuel_local);
+                        emit_i32_const(&mut expr, target_block as i32);
+                        emit_local_set(&mut expr, pc_local);
+                        expr.push(0x05); // else
+                        emit_i32_const(&mut expr, fall_block as i32);
+                        emit_local_set(&mut expr, pc_local);
+                        expr.push(0x0B); // end if
+                    } else {
+                        // select(target_block, fall_block, cond)
+                        emit_local_set(&mut expr, tmp_local);
+                        emit_i32_const(&mut expr, target_block as i32);
+                        emit_i32_const(&mut expr, fall_block as i32);
+                        emit_local_get(&mut expr, tmp_local);
+                        expr.push(0x1B); // select
+                        emit_local_set(&mut expr, pc_local);
+                    }
                     emit_br(&mut expr, dispatch_depth);
                     break;
                 }
@@ -1406,12 +1401,25 @@ pub fn emit_wasm_module_with_loader(
                         CompactOp::IfICmpLe(_) => expr.push(0x4C), // i32.le_s
                         _ => unreachable!(),
                     }
-                    emit_local_set(&mut expr, tmp_local);
-                    emit_i32_const(&mut expr, target_block as i32);
-                    emit_i32_const(&mut expr, fall_block as i32);
-                    emit_local_get(&mut expr, tmp_local);
-                    expr.push(0x1B); // select
-                    emit_local_set(&mut expr, pc_local);
+                    if target_block <= b_idx as u32 {
+                        // Taken branch is a CFG back-edge: decrement fuel only on back-edge.
+                        expr.push(0x04); // if (void)
+                        expr.push(0x40);
+                        emit_backedge_fuel_check(&mut expr, fuel_local);
+                        emit_i32_const(&mut expr, target_block as i32);
+                        emit_local_set(&mut expr, pc_local);
+                        expr.push(0x05); // else
+                        emit_i32_const(&mut expr, fall_block as i32);
+                        emit_local_set(&mut expr, pc_local);
+                        expr.push(0x0B); // end if
+                    } else {
+                        emit_local_set(&mut expr, tmp_local);
+                        emit_i32_const(&mut expr, target_block as i32);
+                        emit_i32_const(&mut expr, fall_block as i32);
+                        emit_local_get(&mut expr, tmp_local);
+                        expr.push(0x1B); // select
+                        emit_local_set(&mut expr, pc_local);
+                    }
                     emit_br(&mut expr, dispatch_depth);
                     break;
                 }
@@ -1512,6 +1520,7 @@ enum JitEntryState {
     Compiled {
         slot: i32,
         sig: JitSignature,
+        deopts: u8,
     },
     Ineligible,
 }
@@ -1566,7 +1575,14 @@ pub fn register_jit_slot(method_id: i32, slot: i32) {
             return;
         }
         if let Some(JitEntryState::Pending { sig }) = r.entries.get(&key).copied() {
-            r.entries.insert(key, JitEntryState::Compiled { slot, sig });
+            r.entries.insert(
+                key,
+                JitEntryState::Compiled {
+                    slot,
+                    sig,
+                    deopts: 0,
+                },
+            );
         }
     });
 }
@@ -1672,15 +1688,43 @@ pub fn try_execute_jit(
         let caller = r.caller?;
 
         match r.entries.get(&code_key).copied() {
-            Some(JitEntryState::Compiled { slot, sig }) => {
+            Some(JitEntryState::Compiled { slot, sig, deopts }) => {
                 let mut field_scratch = [0i32; MAX_JIT_FIELDS];
-                let (args, this_id_opt) = pack_jit_args(frame, &sig, heap, &mut field_scratch)?;
+                let Some((args, this_id_opt)) = pack_jit_args(frame, &sig, heap, &mut field_scratch)
+                else {
+                    let next_deopts = deopts.saturating_add(1);
+                    if next_deopts >= MAX_JIT_DEOPTS {
+                        r.entries.insert(code_key, JitEntryState::Ineligible);
+                    } else {
+                        r.entries.insert(
+                            code_key,
+                            JitEntryState::Compiled {
+                                slot,
+                                sig,
+                                deopts: next_deopts,
+                            },
+                        );
+                    }
+                    return None;
+                };
                 // Drop borrow before invoking external host function (re-entrancy safety).
                 drop(r);
                 let packed = caller(slot, args[0], args[1], args[2], args[3], args[4], args[5]);
                 let status = (packed >> 32) as i32;
                 if status != 0 {
-                    // Safe atomic deoptimization: skip field writeback and let interpreter run.
+                    // Safe atomic deoptimization: skip field writeback, record deopt, and let interpreter run.
+                    let mut r2 = rt.borrow_mut();
+                    if let Some(JitEntryState::Compiled {
+                        deopts: cur_deopts, ..
+                    }) = r2.entries.get_mut(&code_key)
+                    {
+                        let updated = cur_deopts.saturating_add(1);
+                        if updated >= MAX_JIT_DEOPTS {
+                            r2.entries.insert(code_key, JitEntryState::Ineligible);
+                        } else {
+                            *cur_deopts = updated;
+                        }
+                    }
                     return None;
                 }
                 if sig.writes_fields {
@@ -1948,13 +1992,12 @@ mod tests {
 
     #[test]
     fn test_node_int_array_loop_and_bounds_deopt() {
-        // int sumAndDouble(int[] arr, int count) {
+        // Read-only array loop (atomic deopt safe — no in-place array stores):
+        // int sumArray(int[] arr, int count) {
         //   int sum = 0; // local 2
         //   int i = 0;   // local 3
         //   while (i < count) {
-        //     int v = arr[i];
-        //     sum += v;
-        //     arr[i] = v * 2;
+        //     sum += arr[i];
         //     i++;
         //   }
         //   return sum + arr.length;
@@ -1966,36 +2009,28 @@ mod tests {
             Instruction::IStore(3),                  // 3: i = 0
             Instruction::ILoad(3),                   // 4: loop: i
             Instruction::ILoad(1),                   // 5: count
-            Instruction::IfICmpGe(23),               // 6: if i >= count goto 23
-            Instruction::ALoad(0),                   // 7: arr
-            Instruction::ILoad(3),                   // 8: i
-            Instruction::IALoad,                     // 9: v = arr[i]
-            Instruction::IStore(4),                  // 10: local4 = v
-            Instruction::ILoad(2),                   // 11: sum
-            Instruction::ILoad(4),                   // 12: v
-            Instruction::IAdd,                       // 13: sum + v
-            Instruction::IStore(2),                  // 14: sum = sum + v
-            Instruction::ALoad(0),                   // 15: arr
-            Instruction::ILoad(3),                   // 16: i
-            Instruction::ILoad(4),                   // 17: v
-            Instruction::IConst(2),                  // 18: 2
-            Instruction::IMul,                       // 19: v * 2
-            Instruction::IAStore,                    // 20: arr[i] = v * 2
+            Instruction::IfICmpGe(15),               // 6: if i >= count goto 15
+            Instruction::ILoad(2),                   // 7: sum
+            Instruction::ALoad(0),                   // 8: arr
+            Instruction::ILoad(3),                   // 9: i
+            Instruction::IALoad,                     // 10: arr[i]
+            Instruction::IAdd,                       // 11: sum + arr[i]
+            Instruction::IStore(2),                  // 12: sum = sum + arr[i]
             Instruction::IInc {
                 index: 3,
                 const_val: 1,
-            }, // 21: i++
-            Instruction::Goto(4),                    // 22: goto loop
-            Instruction::ILoad(2),                   // 23: sum
-            Instruction::ALoad(0),                   // 24: arr
-            Instruction::ArrayLength,                // 25: arr.length
-            Instruction::IAdd,                       // 26: sum + arr.length
-            Instruction::IReturn,                    // 27: return
+            }, // 13: i++
+            Instruction::Goto(4),                    // 14: goto loop
+            Instruction::ILoad(2),                   // 15: sum
+            Instruction::ALoad(0),                   // 16: arr
+            Instruction::ArrayLength,                // 17: arr.length
+            Instruction::IAdd,                       // 18: sum + arr.length
+            Instruction::IReturn,                    // 19: return
         ];
         let compact = compile_compact(&loop_instrs);
         let sig = parse_jit_signature("([II)I").expect("([II)I should parse");
         assert!(is_jit_eligible(&compact, &sig));
-        let wasm = emit_wasm_module(&compact, &sig).expect("int[] loop should compile");
+        let wasm = emit_wasm_module(&compact, &sig).expect("read-only int[] loop should compile");
         let csv: String = wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
 
         let script = format!(
@@ -2009,7 +2044,8 @@ mod tests {
              const unpack = (p) => [Number(p >> 32n), Number(BigInt.asIntN(32, p))]; \
              let [s, v] = unpack(run(64, 4, 4, 0, 0, 0)); \
              if (s !== 0 || v !== 104) {{ console.error('bad sum', s, v); process.exit(3); }} \
-             if (view[16] !== 20 || view[17] !== 40 || view[18] !== 60 || view[19] !== 80) process.exit(4); \
+             // Array remains untouched (read-only JIT) \
+             if (view[16] !== 10 || view[17] !== 20 || view[18] !== 30 || view[19] !== 40) process.exit(4); \
              // Out-of-bounds count=5 -> safe deopt (status=1), NO trap \
              [s, v] = unpack(run(64, 4, 5, 0, 0, 0)); \
              if (s !== 1) {{ console.error('expected deopt', s, v); process.exit(5); }}",
@@ -2026,6 +2062,235 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn test_jit_rejects_array_stores() {
+        let cases: &[(&str, Instruction)] = &[
+            ("([II)V", Instruction::IAStore),
+            ("([BI)V", Instruction::BAStore),
+            ("([SI)V", Instruction::SAStore),
+        ];
+        for (desc, store_op) in cases {
+            let instrs = vec![
+                Instruction::ALoad(0),
+                Instruction::IConst(0),
+                Instruction::ILoad(1),
+                store_op.clone(),
+                Instruction::Return,
+            ];
+            let compact = compile_compact(&instrs);
+            let sig = parse_jit_signature(desc).expect("signature should parse");
+            assert!(
+                !is_jit_eligible(&compact, &sig),
+                "JIT must reject {:?} to preserve atomic deopt",
+                store_op
+            );
+            assert!(
+                emit_wasm_module(&compact, &sig).is_none(),
+                "emit_wasm_module must return None for {:?}",
+                store_op
+            );
+
+            // Instance method variant must also be rejected
+            let mut inst_sig = parse_jit_signature_with_static(desc, false)
+                .expect("instance signature should parse");
+            assert!(
+                emit_wasm_module_with_loader(&compact, &mut inst_sig, None).is_none(),
+                "instance emit_wasm_module_with_loader must reject {:?}",
+                store_op
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_infinite_loop_fuel_deopt() {
+        // 1. Unconditional Goto back-edge infinite loop:
+        // int spin(int exitEarly) {
+        //   if (exitEarly != 0) return 7;
+        //   int i = 0;
+        //   while (true) { i++; }
+        // }
+        let goto_spin = compile_compact(&[
+            Instruction::ILoad(0),     // 0
+            Instruction::IfEq(4),      // 1: if exitEarly == 0 enter infinite loop
+            Instruction::IConst(7),    // 2
+            Instruction::IReturn,      // 3
+            Instruction::IConst(0),    // 4
+            Instruction::IStore(1),    // 5: i = 0
+            Instruction::IInc {
+                index: 1,
+                const_val: 1,
+            }, // 6: loop header: i++
+            Instruction::Goto(6),      // 7: unconditional back-edge
+        ]);
+        // 2. Conditional IfICmpLt back-edge loop (counts to n):
+        // int countUp(int n) {
+        //   int i = 0;
+        //   do { i++; } while (i < n);
+        //   return i;
+        // }
+        let cond_backedge = compile_compact(&[
+            Instruction::IConst(0),    // 0
+            Instruction::IStore(1),    // 1: i = 0
+            Instruction::IInc {
+                index: 1,
+                const_val: 1,
+            }, // 2: loop header: i++
+            Instruction::ILoad(1),     // 3: i
+            Instruction::ILoad(0),     // 4: n
+            Instruction::IfICmpLt(2),  // 5: conditional back-edge if i < n
+            Instruction::ILoad(1),     // 6
+            Instruction::IReturn,      // 7
+        ]);
+
+        let sig = JitSignature::pure_int(1, true);
+        let spin_wasm = emit_wasm_module(&goto_spin, &sig).expect("goto loop should compile");
+        let cond_wasm =
+            emit_wasm_module(&cond_backedge, &sig).expect("conditional back-edge loop should compile");
+        // Verify fuel constant (262_144) is encoded via i32.const in SLEB128 ([0x41, 0x80, 0x80, 0x10])
+        assert!(spin_wasm.windows(4).any(|w| w == [0x41, 0x80, 0x80, 0x10]));
+        assert!(cond_wasm.windows(4).any(|w| w == [0x41, 0x80, 0x80, 0x10]));
+
+        let spin_csv: String = spin_wasm
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let cond_csv: String = cond_wasm
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let script = format!(
+            "const mem = new WebAssembly.Memory({{ initial: 1 }}); \
+             const bSpin = new Uint8Array([{}]); \
+             const bCond = new Uint8Array([{}]); \
+             if (!WebAssembly.validate(bSpin) || !WebAssembly.validate(bCond)) process.exit(2); \
+             const fSpin = new WebAssembly.Instance(new WebAssembly.Module(bSpin), {{ env: {{ memory: mem }} }}).exports.run; \
+             const fCond = new WebAssembly.Instance(new WebAssembly.Module(bCond), {{ env: {{ memory: mem }} }}).exports.run; \
+             const unpack = (p) => [Number(p >> 32n), Number(BigInt.asIntN(32, p))]; \
+             // Early exit without hitting back-edge -> normal return 7 \
+             let [s, v] = unpack(fSpin(1, 0, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 7) process.exit(3); \
+             // Infinite Goto loop -> deopts once fuel (262144) expires \
+             [s, v] = unpack(fSpin(0, 0, 0, 0, 0, 0)); \
+             if (s !== 1) {{ console.error('expected fuel deopt for Goto loop', s, v); process.exit(4); }} \
+             // Bounded conditional back-edge loop (100 < 262144) -> normal return 100 \
+             [s, v] = unpack(fCond(100, 0, 0, 0, 0, 0)); \
+             if (s !== 0 || v !== 100) {{ console.error('bad cond loop', s, v); process.exit(5); }} \
+             // Ultra-long conditional back-edge loop (300000 > 262144) -> safe fuel deopt \
+             [s, v] = unpack(fCond(300000, 0, 0, 0, 0, 0)); \
+             if (s !== 1) {{ console.error('expected fuel deopt for cond loop', s, v); process.exit(6); }}",
+            spin_csv, cond_csv
+        );
+        if let Ok(status) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .status()
+        {
+            assert!(
+                status.success(),
+                "Node infinite loop fuel deopt test failed with {:?}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_jit_deopt_thrash_marks_ineligible() {
+        use std::sync::atomic::AtomicU32;
+
+        static DEOPT_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn always_deopt_caller(
+            _slot: i32,
+            _a0: i32,
+            _a1: i32,
+            _a2: i32,
+            _a3: i32,
+            _a4: i32,
+            _a5: i32,
+        ) -> i64 {
+            DEOPT_CALLS.fetch_add(1, Ordering::Relaxed);
+            JIT_DEOPT_SENTINEL
+        }
+
+        struct JitTestGuard;
+        impl Drop for JitTestGuard {
+            fn drop(&mut self) {
+                reset_jit_runtime();
+                set_jit_caller(None);
+            }
+        }
+        let _guard = JitTestGuard;
+
+        DEOPT_CALLS.store(0, Ordering::Relaxed);
+        reset_jit_runtime();
+        set_jit_caller(Some(always_deopt_caller));
+
+        let instrs = Arc::new(vec![Instruction::ILoad(0), Instruction::IReturn]);
+        let mut class_loader = ClassLoader::new();
+        class_loader.predecoded_methods.insert(
+            (
+                "com/test/Thrash".to_string(),
+                "work".to_string(),
+                "(I)I".to_string(),
+            ),
+            Arc::new(crate::vm::class_loader::PredecodedMethod {
+                method_id: 1,
+                class_name: "com/test/Thrash".to_string(),
+                name: "work".to_string(),
+                descriptor: "(I)I".to_string(),
+                access_flags: crate::classfile::class_file::ACC_STATIC,
+                max_locals: 1,
+                max_stack: 1,
+                instructions: Arc::clone(&instrs),
+                pc_map: Arc::new(HashMap::new()),
+                exception_table: Vec::new(),
+            }),
+        );
+
+        let mut frame = Frame::new(
+            "com/test/Thrash".to_string(),
+            "work".to_string(),
+            "(I)I".to_string(),
+            Arc::clone(&instrs),
+            1,
+            1,
+            Vec::new(),
+            Arc::new(HashMap::new()),
+        );
+        frame.set_local(0, JavaValue::Int(42));
+        let mut heap = Heap::new();
+
+        // Warm up to JIT_HOT_THRESHOLD to enqueue compilation.
+        for _ in 0..JIT_HOT_THRESHOLD {
+            assert!(try_execute_jit(&frame, &class_loader, &mut heap).is_none());
+        }
+        let (method_id, wasm) = poll_jit_job().expect("hot method should queue JIT job");
+        assert!(!wasm.is_empty());
+        register_jit_slot(method_id, 0);
+
+        // First MAX_JIT_DEOPTS (8) calls hit the compiled slot and deopt; subsequent calls
+        // must bypass the host caller because the slot transitioned to Ineligible.
+        for _ in 0..(MAX_JIT_DEOPTS as usize + 4) {
+            assert!(try_execute_jit(&frame, &class_loader, &mut heap).is_none());
+        }
+        assert_eq!(DEOPT_CALLS.load(Ordering::Relaxed), MAX_JIT_DEOPTS as u32);
+
+        let code_key = Arc::as_ptr(&frame.instructions) as usize;
+        let is_ineligible = JIT_RUNTIME.with(|rt| {
+            matches!(
+                rt.borrow().entries.get(&code_key),
+                Some(JitEntryState::Ineligible)
+            )
+        });
+        assert!(
+            is_ineligible,
+            "method must transition to Ineligible after {} deopts",
+            MAX_JIT_DEOPTS
+        );
     }
 
     #[test]

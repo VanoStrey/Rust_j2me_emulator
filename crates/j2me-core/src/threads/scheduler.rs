@@ -147,8 +147,9 @@ impl Scheduler {
             }
         }
 
-        // 2. Collect timed-waiting threads whose timeout deadline has elapsed OR exceeded 200k instructions,
-        //    plus Thread.join() waiters (saved_recursion == 0, no monitor entry) whose target thread has terminated.
+        // 2. Collect timed-waiting threads whose timeout deadline has elapsed (plus legacy 200k-inst
+        //    anti-hang only when `!strict_mode`), and Thread.join() waiters (saved_recursion == 0,
+        //    no monitor entry) whose target thread has terminated.
         let mut timed_out = Vec::new();
         let mut join_wakes = Vec::new();
         let total_inst = self.total_instructions();
@@ -160,7 +161,8 @@ impl Scheduler {
             } = t.state
             {
                 let is_time_elapsed = timeout_wake_ms.is_some_and(|w| self.current_time_ms >= w);
-                let is_inst_elapsed = total_inst.saturating_sub(t.wait_start_instructions) > 200_000;
+                let is_inst_elapsed = !self.strict_mode
+                    && total_inst.saturating_sub(t.wait_start_instructions) > 200_000;
                 if saved_recursion == 0 && !self.monitors.contains_key(&mon) {
                     let target_alive = self.threads.iter().any(|other| {
                         other.java_thread_obj == Some(mon) && other.state != ThreadState::Terminated
@@ -209,47 +211,67 @@ impl Scheduler {
         }
     }
 
-    /// Deadlock Breaker:
-    /// If no threads are in Ready state, but threads exist in Waiting, Blocked, or Sleeping:
-    /// 1. If any thread is Sleeping, fast-forward virtual time to the earliest wake_time_ms.
-    /// 2. If all threads are Waiting (e.g. Object.wait without notify) or Blocked (deadlock cycle):
-    ///    Spuriously wake the waiting thread back to Ready (Java JLS §17.8.1).
+    /// Returns `true` when no thread has active or time-scheduled work
+    /// (no `Ready`, `Running`, `Sleeping`, or timed `Waiting` threads),
+    /// while at least one live thread is in an untimed `Waiting { timeout_wake_ms: None, .. }`.
+    pub fn has_untimed_waiting_without_active_work(&self) -> bool {
+        let mut has_untimed_waiting = false;
+        for t in &self.threads {
+            if !t.is_alive() {
+                continue;
+            }
+            match t.state {
+                ThreadState::Ready
+                | ThreadState::Running
+                | ThreadState::Sleeping { .. }
+                | ThreadState::Waiting {
+                    timeout_wake_ms: Some(_),
+                    ..
+                } => return false,
+                ThreadState::Waiting {
+                    timeout_wake_ms: None,
+                    ..
+                } => {
+                    has_untimed_waiting = true;
+                }
+                ThreadState::Blocked { .. } | ThreadState::Terminated => {}
+            }
+        }
+        has_untimed_waiting
+    }
+
+    /// Deadlock Breaker (Java JLS §17.8.1 spurious wakeup contract):
+    /// Only acts when there is no `Ready`, `Running`, `Sleeping`, or timed `Waiting` thread.
+    /// Never steals monitors owned by another thread (`Blocked` cycles remain untouched).
+    /// Wakes at most one untimed `Waiting { timeout_wake_ms: None, .. }` thread whose monitor is
+    /// currently unowned (`mon.owner.is_none()`), without converting other waiters to `Blocked`.
     pub fn break_deadlocks(&mut self) -> bool {
-        if self.threads.is_empty() || self.threads.iter().any(|t| t.state == ThreadState::Ready) {
+        if !self.has_untimed_waiting_without_active_work() {
             return false;
         }
 
-        // If any thread is Sleeping, it is voluntarily waiting for virtual time to advance across frames; not a deadlock
-        if self.threads.iter().any(|t| matches!(t.state, ThreadState::Sleeping { .. })) {
-            return false;
-        }
-
-        // 1. Spuriously wake a waiting thread (Java JLS §17.8.1 spurious wakeup contract)
+        // Spuriously wake a single untimed waiting thread whose monitor is unowned
         for t in &mut self.threads {
+            if !t.is_alive() {
+                continue;
+            }
             if let ThreadState::Waiting {
                 monitor,
+                timeout_wake_ms: None,
                 saved_recursion,
-                ..
             } = t.state
             {
                 let tid = t.id;
                 if let Some(mon_id) = monitor {
                     if let Some(mon) = self.monitors.get_mut(&mon_id) {
-                        mon.wait_set.retain(|(id, _)| *id != tid);
                         if mon.owner.is_none() {
+                            mon.wait_set.retain(|(id, _)| *id != tid);
                             mon.owner = Some(tid);
-                            mon.recursion = saved_recursion;
+                            mon.recursion = saved_recursion.max(1);
                             t.state = ThreadState::Ready;
                             return true;
-                        } else {
-                            if !mon.entry_set.iter().any(|(id, _)| *id == tid) {
-                                mon.entry_set.push((tid, saved_recursion));
-                            }
-                            t.state = ThreadState::Blocked {
-                                monitor: mon_id,
-                                pending_recursion: saved_recursion,
-                            };
                         }
+                        // Monitor is owned by another thread: do not steal and do not convert to Blocked
                     } else {
                         t.state = ThreadState::Ready;
                         return true;
@@ -940,5 +962,140 @@ mod tests {
         };
         scheduler.advance_virtual_time(200);
         assert_eq!(scheduler.threads[0].state, ThreadState::Ready);
+    }
+
+    #[test]
+    fn test_strict_wait_timeout_and_join_ignore_instruction_count_heuristic() {
+        let mut scheduler = Scheduler::default();
+        assert!(scheduler.strict_mode);
+
+        let lock_obj = ObjectId(300);
+        let worker_obj = ObjectId(301);
+        let t_waiter = scheduler.spawn("waiter", make_dummy_frame(), None);
+        let _t_joiner = scheduler.spawn("joiner", make_dummy_frame(), None);
+        let _t_worker = scheduler.spawn("worker", make_dummy_frame(), Some(worker_obj));
+
+        // t_waiter calls Object.wait(500)
+        assert!(scheduler.try_acquire_monitor(t_waiter, lock_obj));
+        assert_eq!(scheduler.wait_monitor(t_waiter, lock_obj, Some(500)), Ok(()));
+
+        // t_joiner calls worker.join(500)
+        scheduler.threads[1].wait_start_instructions = 0;
+        scheduler.threads[1].state = ThreadState::Waiting {
+            monitor: Some(worker_obj),
+            timeout_wake_ms: Some(500),
+            saved_recursion: 0,
+        };
+
+        // Simulate 500,000 instructions executed on worker while only 100 ms elapsed
+        scheduler.threads[2].instructions_executed = 500_000;
+        scheduler.advance_virtual_time(100);
+
+        // In strict_mode == true, neither wait(500) nor join(500) may wake prematurely at 100 ms
+        assert!(matches!(
+            scheduler.threads[0].state,
+            ThreadState::Waiting {
+                timeout_wake_ms: Some(500),
+                ..
+            }
+        ));
+        assert!(matches!(
+            scheduler.threads[1].state,
+            ThreadState::Waiting {
+                timeout_wake_ms: Some(500),
+                ..
+            }
+        ));
+
+        // At 500 ms, both wake cleanly
+        scheduler.advance_virtual_time(400);
+        assert_eq!(scheduler.threads[0].state, ThreadState::Ready);
+        assert_eq!(scheduler.threads[1].state, ThreadState::Ready);
+        assert_eq!(scheduler.get_monitor_owner(lock_obj), Some(t_waiter));
+
+        // In non-strict mode, the 200k-instruction heuristic still applies
+        scheduler.strict_mode = false;
+        assert_eq!(
+            scheduler.wait_monitor(t_waiter, lock_obj, Some(50_000)),
+            Ok(())
+        );
+        scheduler.threads[2].instructions_executed += 250_000;
+        scheduler.advance_virtual_time(10);
+        assert_eq!(scheduler.threads[0].state, ThreadState::Ready);
+    }
+
+    #[test]
+    fn test_untimed_break_deadlocks_and_quiescent_helper() {
+        let mut scheduler = Scheduler::default();
+        let lock_owned = ObjectId(400);
+        let lock_free = ObjectId(401);
+        let lock_other = ObjectId(402);
+
+        let t_owner = scheduler.spawn("owner", make_dummy_frame(), None);
+        let t_wait_owned = scheduler.spawn("wait_owned", make_dummy_frame(), None);
+        let t_wait_free = scheduler.spawn("wait_free", make_dummy_frame(), None);
+
+        // While any thread is Ready, quiescent helper is false and break_deadlocks does nothing
+        assert!(!scheduler.has_untimed_waiting_without_active_work());
+        assert!(!scheduler.break_deadlocks());
+
+        // t_wait_owned enters untimed wait on lock_owned, then t_owner acquires lock_owned and blocks on lock_other
+        assert!(scheduler.try_acquire_monitor(t_wait_owned, lock_owned));
+        assert_eq!(scheduler.wait_monitor(t_wait_owned, lock_owned, None), Ok(()));
+        assert!(scheduler.try_acquire_monitor(t_owner, lock_owned));
+        scheduler.block_on_monitor(t_owner, lock_other, 1);
+
+        // t_wait_free first enters a TIMED wait on lock_free -> active scheduled work exists
+        assert!(scheduler.try_acquire_monitor(t_wait_free, lock_free));
+        assert_eq!(
+            scheduler.wait_monitor(t_wait_free, lock_free, Some(1000)),
+            Ok(())
+        );
+        assert!(!scheduler.has_untimed_waiting_without_active_work());
+        assert!(!scheduler.break_deadlocks());
+        // t_wait_owned MUST NOT have been converted to Blocked!
+        assert!(matches!(
+            scheduler.threads[1].state,
+            ThreadState::Waiting {
+                monitor: Some(m),
+                timeout_wake_ms: None,
+                ..
+            } if m == lock_owned
+        ));
+
+        // Now convert t_wait_free to an UNTIMED wait on lock_free (which has owner == None)
+        scheduler.threads[2].state = ThreadState::Waiting {
+            monitor: Some(lock_free),
+            timeout_wake_ms: None,
+            saved_recursion: 2,
+        };
+        assert!(scheduler.has_untimed_waiting_without_active_work());
+
+        // break_deadlocks skips t_wait_owned WITHOUT touching its state/wait_set or stealing lock_owned,
+        // and wakes t_wait_free on unowned lock_free with saved_recursion == 2
+        assert!(scheduler.break_deadlocks());
+        assert_eq!(scheduler.get_monitor_owner(lock_owned), Some(t_owner));
+        assert!(matches!(
+            scheduler.threads[1].state,
+            ThreadState::Waiting {
+                monitor: Some(m),
+                timeout_wake_ms: None,
+                ..
+            } if m == lock_owned
+        ));
+        assert!(
+            scheduler
+                .monitors
+                .get(&lock_owned)
+                .is_some_and(|m| m.wait_set.iter().any(|(id, _)| *id == t_wait_owned)
+                    && m.entry_set.is_empty()),
+            "t_wait_owned must remain untouched in wait_set, not moved to entry_set/Blocked"
+        );
+        assert_eq!(scheduler.threads[2].state, ThreadState::Ready);
+        assert_eq!(scheduler.get_monitor_owner(lock_free), Some(t_wait_free));
+        assert_eq!(
+            scheduler.monitors.get(&lock_free).map(|m| m.recursion),
+            Some(2)
+        );
     }
 }

@@ -10,6 +10,7 @@ use crate::bridge::native_bridge::{
     graphics_target_name, is_builtin_interface, with_graphics_target_mut, with_graphics_target_ref,
     ArrayCopyError, NativeBridge,
 };
+use crate::bridge::stream_helpers::StreamReadError;
 #[allow(unused_imports)]
 use crate::midp::lcdui::font::FontSpec;
 #[allow(unused_imports)]
@@ -228,20 +229,26 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::Long(actual as i64))));
                 }
                 "available" => {
-                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let r_id = receiver
+                        .map(|id| Self::resolve_stream_source(heap, id))
+                        .unwrap_or(ObjectId(0));
                     let pos = heap.get_field(r_id, "pos").as_int().unwrap_or(0);
                     let count = heap.get_field(r_id, "count").as_int().unwrap_or(0);
                     return Some(Ok(Some(JavaValue::Int((count - pos).max(0)))));
                 }
                 "close" => return Some(Ok(None)),
                 "reset" => {
-                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let r_id = receiver
+                        .map(|id| Self::resolve_stream_source(heap, id))
+                        .unwrap_or(ObjectId(0));
                     let mark = heap.get_field(r_id, "mark").as_int().unwrap_or(0);
                     heap.set_field(r_id, "pos", JavaValue::Int(mark));
                     return Some(Ok(None));
                 }
                 "mark" => {
-                    let r_id = receiver.unwrap_or(ObjectId(0));
+                    let r_id = receiver
+                        .map(|id| Self::resolve_stream_source(heap, id))
+                        .unwrap_or(ObjectId(0));
                     let pos = heap.get_field(r_id, "pos").as_int().unwrap_or(0);
                     heap.set_field(r_id, "mark", JavaValue::Int(pos));
                     return Some(Ok(None));
@@ -368,13 +375,12 @@ impl NativeBridge {
                 }
                 "read" => {
                     if args.is_empty() {
-                        let b = Self::data_stream_read_u8(heap, receiver);
-                        match b {
-                            Ok(val) => return Some(Ok(Some(JavaValue::Int(val as i32)))),
-                            Err(e) if e.contains("java/io/EOFException") => {
+                        match Self::data_stream_read_bytes_raw::<1>(heap, receiver) {
+                            Ok([val]) => return Some(Ok(Some(JavaValue::Int(val as i32)))),
+                            Err(StreamReadError::Eof) => {
                                 return Some(Ok(Some(JavaValue::Int(-1))));
                             }
-                            Err(e) => return Some(Err(e)),
+                            Err(err) => return Some(Err(err.into_java_exception(heap))),
                         }
                     } else {
                         let Some(r) = receiver else {
@@ -399,12 +405,12 @@ impl NativeBridge {
                                 .map(|a| a.len())
                                 .unwrap_or(0)
                         };
-                        match Self::stream_read_bytes(heap, s_id, d_id, off, len) {
+                        match Self::stream_read_bytes_raw(heap, s_id, d_id, off, len) {
                             Ok(n) => return Some(Ok(Some(JavaValue::Int(n as i32)))),
-                            Err(e) if e.contains("java/io/EOFException") => {
+                            Err(StreamReadError::Eof) => {
                                 return Some(Ok(Some(JavaValue::Int(-1))));
                             }
-                            Err(e) => return Some(Err(e)),
+                            Err(err) => return Some(Err(err.into_java_exception(heap))),
                         }
                     }
                 }
@@ -450,8 +456,7 @@ impl NativeBridge {
                     return Some(Ok(None));
                 }
                 "reset" => {
-                    let in_stream =
-                        receiver.and_then(|r| heap.get_field(r, "in").as_object().ok().flatten());
+                    let in_stream = receiver.map(|r| Self::resolve_stream_source(heap, r));
                     if let Some(s_id) = in_stream {
                         let mark = heap.get_field(s_id, "mark").as_int().unwrap_or(0);
                         heap.set_field(s_id, "pos", JavaValue::Int(mark));
@@ -1251,5 +1256,104 @@ impl NativeBridge {
 
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_input_stream_reset_resolves_nested_streams() {
+        let mut heap = Heap::new();
+        let mut loader = ClassLoader::new();
+        let mut scheduler = Scheduler::default();
+        let mut context = VmContext::new(240, 320, 44100);
+
+        let buf = heap.alloc_array(ArrayData::Byte(vec![10, 20, 30, 40]));
+        let bais = heap.alloc_instance("java/io/ByteArrayInputStream");
+        heap.set_field(bais, "buf", JavaValue::Object(Some(buf)));
+        heap.set_field(bais, "pos", JavaValue::Int(0));
+        heap.set_field(bais, "mark", JavaValue::Int(0));
+        heap.set_field(bais, "count", JavaValue::Int(4));
+
+        let inner_dis = heap.alloc_instance("java/io/DataInputStream");
+        heap.set_field(inner_dis, "in", JavaValue::Object(Some(bais)));
+        let outer_dis = heap.alloc_instance("java/io/DataInputStream");
+        heap.set_field(outer_dis, "in", JavaValue::Object(Some(inner_dis)));
+
+        // Advance 1 byte, mark at pos=1, read 2 more bytes (pos=3), then reset -> pos=1.
+        let b0 = NativeBridge::dispatch_io(
+            "java/io/DataInputStream",
+            "java/io/DataInputStream",
+            "read",
+            "()I",
+            Some(outer_dis),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(b0, Some(Ok(Some(JavaValue::Int(10)))));
+
+        let _ = NativeBridge::dispatch_io(
+            "java/io/DataInputStream",
+            "java/io/DataInputStream",
+            "mark",
+            "(I)V",
+            Some(outer_dis),
+            &[JavaValue::Int(16)],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        let _ = NativeBridge::dispatch_io(
+            "java/io/DataInputStream",
+            "java/io/DataInputStream",
+            "readShort",
+            "()S",
+            Some(outer_dis),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(bais, "pos").as_int(), Ok(3));
+
+        let _ = NativeBridge::dispatch_io(
+            "java/io/DataInputStream",
+            "java/io/DataInputStream",
+            "reset",
+            "()V",
+            Some(outer_dis),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(heap.get_field(bais, "pos").as_int(), Ok(1));
+
+        let after_reset = NativeBridge::dispatch_io(
+            "java/io/DataInputStream",
+            "java/io/DataInputStream",
+            "read",
+            "()I",
+            Some(outer_dis),
+            &[],
+            &mut heap,
+            &mut loader,
+            &mut scheduler,
+            &mut context,
+            0,
+        );
+        assert_eq!(after_reset, Some(Ok(Some(JavaValue::Int(20)))));
     }
 }

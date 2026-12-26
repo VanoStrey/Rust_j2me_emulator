@@ -12,7 +12,8 @@ const MAX_ABI_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 struct WasmState {
     emulator: Option<J2meEmulator>,
-    export_buffer: Vec<u8>,
+    rms_export_buffer: Vec<u8>,
+    savestate_export_buffer: Vec<u8>,
     profile_buffer: Vec<u8>,
     parity_state_buffer: Vec<u8>,
     auto_healing_sig_buffer: Vec<u8>,
@@ -156,6 +157,8 @@ pub extern "C" fn emu_init(width: u32, height: u32, sample_rate: u32) {
     j2me_core::vm::wasm_jit::set_jit_caller(Some(wasm_jit_trampoline));
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        st.rms_export_buffer.clear();
+        st.savestate_export_buffer.clear();
         st.jit_wasm_buffer.clear();
         st.emulator = Some(J2meEmulator::new(width, height, sample_rate));
     });
@@ -462,8 +465,8 @@ pub extern "C" fn emu_export_rms() -> *const u8 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if let Some(ref emu) = st.emulator {
-            st.export_buffer = emu.export_rms();
-            st.export_buffer.as_ptr()
+            st.rms_export_buffer = emu.export_rms();
+            st.rms_export_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
@@ -472,7 +475,7 @@ pub extern "C" fn emu_export_rms() -> *const u8 {
 
 #[no_mangle]
 pub extern "C" fn emu_export_rms_len() -> usize {
-    STATE.with(|s| s.borrow().export_buffer.len())
+    STATE.with(|s| s.borrow().rms_export_buffer.len())
 }
 
 /// Import RMS stores from binary buffer
@@ -502,8 +505,8 @@ pub extern "C" fn emu_export_savestate() -> *const u8 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if let Some(ref emu) = st.emulator {
-            st.export_buffer = emu.export_savestate();
-            st.export_buffer.as_ptr()
+            st.savestate_export_buffer = emu.export_savestate();
+            st.savestate_export_buffer.as_ptr()
         } else {
             std::ptr::null()
         }
@@ -512,7 +515,7 @@ pub extern "C" fn emu_export_savestate() -> *const u8 {
 
 #[no_mangle]
 pub extern "C" fn emu_export_savestate_len() -> usize {
-    STATE.with(|s| s.borrow().export_buffer.len())
+    STATE.with(|s| s.borrow().savestate_export_buffer.len())
 }
 
 /// Import full compressed VM Save-State (`J2SS` snapshot)
@@ -632,6 +635,7 @@ pub extern "C" fn emu_poll_vibration() -> i32 {
 /// Teardown and reset current emulator instance, releasing all tracked buffers and telemetry vectors
 #[no_mangle]
 pub extern "C" fn emu_destroy() {
+    j2me_core::vm::wasm_jit::reset_jit_runtime();
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.emulator = None;
@@ -643,11 +647,16 @@ pub extern "C" fn emu_destroy() {
             }
         }
         st.allocations.clear();
-        st.export_buffer = Vec::new();
+        st.rms_export_buffer.clear();
+        st.rms_export_buffer.shrink_to_fit();
+        st.savestate_export_buffer.clear();
+        st.savestate_export_buffer.shrink_to_fit();
         st.profile_buffer = Vec::new();
         st.parity_state_buffer = Vec::new();
         st.auto_healing_sig_buffer = Vec::new();
         st.observability_buffer = Vec::new();
+        st.jit_wasm_buffer.clear();
+        st.jit_wasm_buffer.shrink_to_fit();
     });
 }
 
@@ -1427,6 +1436,70 @@ mod tests {
 
         emu_free_buffer(audio_buf, 8 * std::mem::size_of::<f32>());
         emu_free_buffer(stats_buf, 5 * std::mem::size_of::<u32>());
+        emu_destroy();
+    }
+
+    #[test]
+    fn test_wasm_abi_destroy_clears_jit_and_export_buffers() {
+        emu_init(240, 320, 44100);
+
+        let rms_ptr = emu_export_rms();
+        assert!(!rms_ptr.is_null());
+        assert!(emu_export_rms_len() >= 8);
+
+        let ss_ptr = emu_export_savestate();
+        assert!(!ss_ptr.is_null());
+        assert!(emu_export_savestate_len() >= 4);
+
+        STATE.with(|s| {
+            s.borrow_mut().jit_wasm_buffer = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        });
+        assert_eq!(emu_get_jit_wasm_len(), 8);
+        assert!(!emu_get_jit_wasm_ptr().is_null());
+
+        emu_destroy();
+
+        assert_eq!(emu_export_rms_len(), 0);
+        assert_eq!(emu_export_savestate_len(), 0);
+        assert_eq!(emu_get_jit_wasm_len(), 0);
+        assert!(emu_get_jit_wasm_ptr().is_null());
+        assert_eq!(emu_poll_jit_job(), 0);
+        assert!(emu_export_rms().is_null());
+        assert!(emu_export_savestate().is_null());
+    }
+
+    #[test]
+    fn test_wasm_abi_interleaved_rms_and_savestate_exports_do_not_alias() {
+        emu_init(240, 320, 44100);
+
+        let rms_ptr = emu_export_rms();
+        let rms_len = emu_export_rms_len();
+        assert!(!rms_ptr.is_null());
+        assert!(rms_len >= 8);
+        let rms_snapshot = unsafe { std::slice::from_raw_parts(rms_ptr, rms_len) }.to_vec();
+        assert_eq!(&rms_snapshot[..4], b"RMS1");
+
+        // Interleave savestate export and verify RMS buffer & length stay completely intact
+        let ss_ptr = emu_export_savestate();
+        let ss_len = emu_export_savestate_len();
+        assert!(!ss_ptr.is_null());
+        assert!(ss_len >= 4);
+        assert_ne!(rms_ptr, ss_ptr);
+        let ss_snapshot = unsafe { std::slice::from_raw_parts(ss_ptr, ss_len) }.to_vec();
+        assert_eq!(&ss_snapshot[..4], b"J2SS");
+
+        assert_eq!(emu_export_rms_len(), rms_len);
+        let rms_after_savestate = unsafe { std::slice::from_raw_parts(rms_ptr, rms_len) };
+        assert_eq!(rms_after_savestate, rms_snapshot.as_slice());
+
+        // Interleave RMS export again and verify savestate buffer & length stay completely intact
+        let rms_ptr_again = emu_export_rms();
+        assert!(!rms_ptr_again.is_null());
+        assert_eq!(emu_export_rms_len(), rms_len);
+        assert_eq!(emu_export_savestate_len(), ss_len);
+        let ss_after_rms = unsafe { std::slice::from_raw_parts(ss_ptr, ss_len) };
+        assert_eq!(ss_after_rms, ss_snapshot.as_slice());
+
         emu_destroy();
     }
 }

@@ -188,46 +188,98 @@ impl Graphics {
     }
 
     pub fn draw_rect(&self, pixels: &mut [u32], x: i32, y: i32, w: i32, h: i32) {
-        self.draw_line(pixels, x, y, x + w, y);
-        self.draw_line(pixels, x + w, y, x + w, y + h);
-        self.draw_line(pixels, x + w, y + h, x, y + h);
-        self.draw_line(pixels, x, y + h, x, y);
+        if w < 0 || h < 0 {
+            return;
+        }
+        let x0 = x as i64;
+        let y0 = y as i64;
+        let x1 = x0 + w as i64;
+        let y1 = y0 + h as i64;
+        if w == 0 {
+            self.draw_line_i64(pixels, x0, y0, x0, y1);
+            return;
+        }
+        if h == 0 {
+            self.draw_line_i64(pixels, x0, y0, x1, y0);
+            return;
+        }
+        // Top and bottom horizontal edges cover all 4 corners once
+        self.draw_line_i64(pixels, x0, y0, x1, y0);
+        self.draw_line_i64(pixels, x0, y1, x1, y1);
+        // Left and right vertical edges exclude the corners so translucent strokes never double-blend
+        if h >= 2 {
+            self.draw_line_i64(pixels, x0, y0 + 1, x0, y1 - 1);
+            self.draw_line_i64(pixels, x1, y0 + 1, x1, y1 - 1);
+        }
     }
 
     pub fn draw_line(&self, pixels: &mut [u32], x1: i32, y1: i32, x2: i32, y2: i32) {
-        let mut x = x1 + self.trans_x;
-        let mut y = y1 + self.trans_y;
-        let x_end = x2 + self.trans_x;
-        let y_end = y2 + self.trans_y;
+        self.draw_line_i64(pixels, x1 as i64, y1 as i64, x2 as i64, y2 as i64);
+    }
+
+    fn draw_line_i64(&self, pixels: &mut [u32], x1: i64, y1: i64, x2: i64, y2: i64) {
+        if self.width <= 0 || self.height <= 0 || self.clip_w <= 0 || self.clip_h <= 0 {
+            return;
+        }
+        let color = self.current_color;
+        let (_, _, _, a) = unpack_rgba(color);
+        if a == 0 {
+            return;
+        }
+
+        let xmin = self.clip_x.max(0) as i64;
+        let ymin = self.clip_y.max(0) as i64;
+        let xmax_excl = (self.clip_x as i64 + self.clip_w as i64).min(self.width as i64);
+        let ymax_excl = (self.clip_y as i64 + self.clip_h as i64).min(self.height as i64);
+        if xmin >= xmax_excl || ymin >= ymax_excl {
+            return;
+        }
+
+        let ax1 = x1 + self.trans_x as i64;
+        let ay1 = y1 + self.trans_y as i64;
+        let ax2 = x2 + self.trans_x as i64;
+        let ay2 = y2 + self.trans_y as i64;
+
+        let Some((mut x, mut y, x_end, y_end)) = clip_line_liang_barsky(
+            ax1,
+            ay1,
+            ax2,
+            ay2,
+            xmin,
+            ymin,
+            xmax_excl - 1,
+            ymax_excl - 1,
+        ) else {
+            return;
+        };
 
         let dx = (x_end - x).abs();
         let dy = -(y_end - y).abs();
-        let sx = if x < x_end { 1 } else { -1 };
-        let sy = if y < y_end { 1 } else { -1 };
+        let sx: i64 = if x < x_end { 1 } else { -1 };
+        let sy: i64 = if y < y_end { 1 } else { -1 };
         let mut err = dx + dy;
 
-        let color = self.current_color;
-        let (_, _, _, a) = unpack_rgba(color);
         let dotted = self.stroke_style == 1;
-        let mut step = 0usize;
+        let mut step = ((x - ax1).abs().max((y - ay1).abs()) as u64 & 1) as usize;
+        let fb_w = self.width as usize;
 
         loop {
             if (!dotted || (step & 1) == 0)
-                && x >= self.clip_x
-                && x < self.clip_x + self.clip_w
-                && y >= self.clip_y
-                && y < self.clip_y + self.clip_h
+                && x >= xmin
+                && x < xmax_excl
+                && y >= ymin
+                && y < ymax_excl
             {
-                let idx = (y * self.width + x) as usize;
-                if idx < pixels.len() {
-                    pixels[idx] = if a == 255 {
+                let idx = (y as usize) * fb_w + (x as usize);
+                if let Some(slot) = pixels.get_mut(idx) {
+                    *slot = if a == 255 {
                         color
                     } else {
-                        blend_pixels(pixels[idx], color)
+                        blend_pixels(*slot, color)
                     };
                 }
             }
-            step += 1;
+            step = step.wrapping_add(1);
             if x == x_end && y == y_end {
                 break;
             }
@@ -987,13 +1039,105 @@ impl Graphics {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn clip_line_liang_barsky(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    xmin: i64,
+    ymin: i64,
+    xmax: i64,
+    ymax: i64,
+) -> Option<(i64, i64, i64, i64)> {
+    if x0 >= xmin
+        && x0 <= xmax
+        && y0 >= ymin
+        && y0 <= ymax
+        && x1 >= xmin
+        && x1 <= xmax
+        && y1 >= ymin
+        && y1 <= ymax
+    {
+        return Some((x0, y0, x1, y1));
+    }
+
+    // Expand clipping window by 0.5px so Bresenham steps rounding onto the clip edge are never dropped
+    let b_xmin = xmin as f64 - 0.5;
+    let b_xmax = xmax as f64 + 0.5;
+    let b_ymin = ymin as f64 - 0.5;
+    let b_ymax = ymax as f64 + 0.5;
+
+    let fx0 = x0 as f64;
+    let fy0 = y0 as f64;
+    let dx = (x1 - x0) as f64;
+    let dy = (y1 - y0) as f64;
+
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+
+    let edges = [
+        (-dx, fx0 - b_xmin),
+        (dx, b_xmax - fx0),
+        (-dy, fy0 - b_ymin),
+        (dy, b_ymax - fy0),
+    ];
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    let cx0 = if t0 == 0.0 {
+        x0
+    } else {
+        (fx0 + t0 * dx).round() as i64
+    };
+    let cy0 = if t0 == 0.0 {
+        y0
+    } else {
+        (fy0 + t0 * dy).round() as i64
+    };
+    let cx1 = if t1 == 1.0 {
+        x1
+    } else {
+        (fx0 + t1 * dx).round() as i64
+    };
+    let cy1 = if t1 == 1.0 {
+        y1
+    } else {
+        (fy0 + t1 * dy).round() as i64
+    };
+    Some((cx0, cy0, cx1, cy1))
+}
+
 #[inline(always)]
 fn div255_fast(x: u32) -> u8 {
     ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
 #[inline(always)]
-fn blend_pixels(bg: u32, fg: u32) -> u32 {
+pub(crate) fn blend_pixels(bg: u32, fg: u32) -> u32 {
     let alpha = fg >> 24;
     let inv_alpha = 255 - alpha;
 
@@ -1062,5 +1206,52 @@ mod perf_tests {
         assert_eq!(fb[1], 0xFF00_0000);
         assert_eq!(fb[2], p0);
         assert_eq!(fb[3], p1);
+    }
+
+    #[test]
+    fn draw_line_liang_barsky_clips_extreme_coords_and_draw_rect_avoids_double_corners() {
+        let mut g = Graphics::new(16, 16);
+        let bg = make_rgba(10, 20, 30, 255);
+        let mut fb = vec![bg; 16 * 16];
+
+        // Extreme diagonal must pre-clip via Liang-Barsky and finish instantaneously
+        let red = make_rgba(255, 0, 0, 255);
+        g.current_color = red;
+        g.draw_line(&mut fb, i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        for i in 0..16 {
+            assert_eq!(fb[i * 16 + i], red, "diagonal pixel ({i},{i}) must be drawn");
+        }
+        // Completely offscreen extreme line must draw nothing
+        let mut fb_off = vec![bg; 16 * 16];
+        g.draw_line(&mut fb_off, -1_000_000_000, -100, 1_000_000_000, -100);
+        assert!(fb_off.iter().all(|&p| p == bg));
+
+        // draw_rect with negative width/height must draw nothing
+        g.draw_rect(&mut fb_off, 2, 2, -5, 4);
+        g.draw_rect(&mut fb_off, 2, 2, 4, -5);
+        assert!(fb_off.iter().all(|&p| p == bg));
+
+        // Translucent draw_rect must blend corners exactly once (same value as edge pixels)
+        let mut fb_rect = vec![bg; 16 * 16];
+        let semi = make_rgba(200, 100, 50, 128);
+        let expected = blend_pixels(bg, semi);
+        g.current_color = semi;
+        g.draw_rect(&mut fb_rect, 2, 3, 5, 4);
+        // Perimeter covers x in 2..=7, y in 3..=7 -> 2*(6) + 2*(3) = 18 pixels
+        let mut drawn = 0usize;
+        for y in 0..16 {
+            for x in 0..16 {
+                let on_border = (y == 3 || y == 7) && (2..=7).contains(&x)
+                    || (x == 2 || x == 7) && (3..=7).contains(&y);
+                let px = fb_rect[y * 16 + x];
+                if on_border {
+                    assert_eq!(px, expected, "border pixel ({x},{y}) must be blended exactly once");
+                    drawn += 1;
+                } else {
+                    assert_eq!(px, bg, "interior/exterior pixel ({x},{y}) must stay unchanged");
+                }
+            }
+        }
+        assert_eq!(drawn, 18);
     }
 }

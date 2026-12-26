@@ -1711,8 +1711,8 @@ pub fn explore_emulator(
         let horizon = base_horizon.max(1).min(remaining);
 
         let parent_idx = select_frontier_cell(&archive, config.strategy, &mut prng);
-        let parent_snapshot = archive[parent_idx].clone();
         archive[parent_idx].visits = archive[parent_idx].visits.saturating_add(1);
+        let parent_snapshot = archive[parent_idx].clone();
 
         if current_emu_cell_id != Some(parent_snapshot.id) {
             restore_cell(emu, &parent_snapshot, &mut sentinel)?;
@@ -1764,7 +1764,7 @@ pub fn explore_emulator(
             }
 
             if injected_key_this_step {
-                sentinel.note_input_probe(inject_tick, parent_snapshot.key.0);
+                sentinel.note_input_probe(inject_tick, &emu.context.framebuffer);
             }
 
             emu.tick(TICK_STEP_MS);

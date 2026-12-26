@@ -676,20 +676,23 @@ pub fn transform_coords(
     h: i32,
     manipulation: i32,
 ) -> (i32, i32, i32, i32) {
-    let rot = manipulation & 0x1FFF & !(FLIP_HORIZONTAL | FLIP_VERTICAL); // Rotation angle: 0, 90, 180, 270 clockwise
-    let (mut rc, mut rr, target_w, target_h) = match rot {
-        90 => (h - 1 - row, col, h, w),
-        180 => (w - 1 - col, h - 1 - row, w, h),
-        270 => (row, w - 1 - col, h, w),
-        _ => (col, row, w, h),
+    // Nokia UI API 1.1: flip is applied BEFORE counter-clockwise (CCW) rotation.
+    let sc = if manipulation & FLIP_HORIZONTAL != 0 {
+        w - 1 - col
+    } else {
+        col
     };
-    if manipulation & FLIP_HORIZONTAL != 0 {
-        rc = target_w - 1 - rc;
+    let sr = if manipulation & FLIP_VERTICAL != 0 {
+        h - 1 - row
+    } else {
+        row
+    };
+    match manipulation & 0x1FFF {
+        90 => (sr, w - 1 - sc, h, w),
+        180 => (w - 1 - sc, h - 1 - sr, w, h),
+        270 => (h - 1 - sr, sc, h, w),
+        _ => (sc, sr, w, h),
     }
-    if manipulation & FLIP_VERTICAL != 0 {
-        rr = target_h - 1 - rr;
-    }
-    (rc, rr, target_w, target_h)
 }
 
 #[inline(always)]
@@ -872,5 +875,97 @@ pub fn encode_byte_pixel(r: u8, g: u8, b: u8, _a: u8, format: i32) -> u8 {
                 | ((b >> 6) & 0x03)
         }
         _ => ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transform_coords_all_16_combinations_on_4x6_nokia_ui_1_1() {
+        let w = 4i32;
+        let h = 6i32;
+
+        // Reference specification: Nokia UI API 1.1 applies flip BEFORE counter-clockwise rotation.
+        // Given (col, row) in 4x6:
+        //   1. FLIP_HORIZONTAL: c -> w - 1 - c; FLIP_VERTICAL: r -> h - 1 - r
+        //   2. ROTATE_90  (CCW): (c, r) -> (r, w - 1 - c), dims (h, w) = (6, 4)
+        //      ROTATE_180 (CCW): (c, r) -> (w - 1 - c, h - 1 - r), dims (w, h) = (4, 6)
+        //      ROTATE_270 (CCW): (c, r) -> (h - 1 - r, c), dims (h, w) = (6, 4)
+        // Sample point (1, 2) has distinct coordinates from all flipped/reflected values (1 != 2, 2 != 3).
+        type ManipCase = (i32, (i32, i32), (i32, i32), (i32, i32));
+        let cases: [ManipCase; 16] = [
+            // (manipulation, expected_dims, expected_for_(0,0), expected_for_(1,2))
+            (0, (4, 6), (0, 0), (1, 2)),
+            (ROTATE_90, (6, 4), (0, 3), (2, 2)),
+            (ROTATE_180, (4, 6), (3, 5), (2, 3)),
+            (ROTATE_270, (6, 4), (5, 0), (3, 1)),
+            (FLIP_HORIZONTAL, (4, 6), (3, 0), (2, 2)),
+            (FLIP_HORIZONTAL | ROTATE_90, (6, 4), (0, 0), (2, 1)),
+            (FLIP_HORIZONTAL | ROTATE_180, (4, 6), (0, 5), (1, 3)),
+            (FLIP_HORIZONTAL | ROTATE_270, (6, 4), (5, 3), (3, 2)),
+            (FLIP_VERTICAL, (4, 6), (0, 5), (1, 3)),
+            (FLIP_VERTICAL | ROTATE_90, (6, 4), (5, 3), (3, 2)),
+            (FLIP_VERTICAL | ROTATE_180, (4, 6), (3, 0), (2, 2)),
+            (FLIP_VERTICAL | ROTATE_270, (6, 4), (0, 0), (2, 1)),
+            (FLIP_HORIZONTAL | FLIP_VERTICAL, (4, 6), (3, 5), (2, 3)),
+            (
+                FLIP_HORIZONTAL | FLIP_VERTICAL | ROTATE_90,
+                (6, 4),
+                (5, 0),
+                (3, 1),
+            ),
+            (
+                FLIP_HORIZONTAL | FLIP_VERTICAL | ROTATE_180,
+                (4, 6),
+                (0, 0),
+                (1, 2),
+            ),
+            (
+                FLIP_HORIZONTAL | FLIP_VERTICAL | ROTATE_270,
+                (6, 4),
+                (0, 3),
+                (2, 2),
+            ),
+        ];
+
+        for &(manip, (exp_w, exp_h), exp_origin, exp_sample) in &cases {
+            // Check exact expected coordinates for (0, 0) and asymmetric interior point (1, 2)
+            let (ox, oy, ow, oh) = transform_coords(0, 0, w, h, manip);
+            assert_eq!(
+                (ox, oy, ow, oh),
+                (exp_origin.0, exp_origin.1, exp_w, exp_h),
+                "origin mismatch for manip={:#x}",
+                manip
+            );
+            let (sx, sy, sw, sh) = transform_coords(1, 2, w, h, manip);
+            assert_eq!(
+                (sx, sy, sw, sh),
+                (exp_sample.0, exp_sample.1, exp_w, exp_h),
+                "sample (1,2) mismatch for manip={:#x}",
+                manip
+            );
+
+            // Verify bijection across the entire 4x6 grid into [0..exp_w) x [0..exp_h)
+            let mut seen = vec![false; (exp_w * exp_h) as usize];
+            for row in 0..h {
+                for col in 0..w {
+                    let (dc, dr, tw, th) = transform_coords(col, row, w, h, manip);
+                    assert_eq!((tw, th), (exp_w, exp_h));
+                    assert!(
+                        dc >= 0 && dc < tw && dr >= 0 && dr < th,
+                        "out of bounds ({dc}, {dr}) for dims ({tw}, {th}) manip={manip:#x}"
+                    );
+                    let idx = (dr * tw + dc) as usize;
+                    assert!(
+                        !seen[idx],
+                        "duplicate destination ({dc}, {dr}) for manip={manip:#x}"
+                    );
+                    seen[idx] = true;
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
     }
 }

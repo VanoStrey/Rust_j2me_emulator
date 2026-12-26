@@ -91,7 +91,10 @@ for crate in (
     "crates/j2me-cli/src/mcp",
 ):
     for rs in sorted(Path(crate).rglob("*.rs")):
-        prod = rs.read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+        text = rs.read_text(encoding="utf-8")
+        if text.lstrip().startswith("#![cfg(test)]"):
+            continue
+        prod = text.split("#[cfg(test)]")[0]
         for idx, line in enumerate(prod.splitlines(), start=1):
             code = line.split("//")[0]
             if ".unwrap()" in code or ".expect(" in code:
@@ -105,7 +108,35 @@ if panic_sites:
     )
     sys.exit(1)
 
-print("OK: Static guards passed (AGENTS.md paths valid, 0 production .unwrap()/.expect() across core/stdlib/wasm/mcp, 0 unvalidated WASM ptrs, 0 static mut).")
+# 5. Zero hardcoded personal machine paths in tracked code (crates/, scripts/, testing/)
+import subprocess
+forbidden_prefix = "/Users/" + "foolvan"
+tracked_files = subprocess.check_output(
+    ["git", "ls-files", "crates/", "scripts/", "testing/"],
+    text=True,
+).splitlines()
+hardcoded_path_hits = []
+for rel in tracked_files:
+    p = Path(rel)
+    if not p.is_file() or p.suffix == ".pyc" or "__pycache__" in p.parts:
+        continue
+    try:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        continue
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if forbidden_prefix in line:
+            hardcoded_path_hits.append(f"{rel}:{idx}: {line.strip()[:120]}")
+
+if hardcoded_path_hits:
+    print(
+        f"FAIL [G-02]: Hardcoded non-portable user paths found ({len(hardcoded_path_hits)} sites):\n  "
+        + "\n  ".join(hardcoded_path_hits[:10]),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print("OK: Static guards passed (AGENTS.md paths valid, 0 production .unwrap()/.expect() across core/stdlib/wasm/mcp, 0 unvalidated WASM ptrs, 0 static mut, 0 hardcoded user paths).")
 PY
 
 echo "=== [3/5] Gate G-05a: Workspace Clippy & Type Check (-D warnings) ==="
@@ -128,12 +159,18 @@ else
     --test stage3_hotpath_perf \
     --test stage4_media_3d_fonts \
     --test stage4_missing_apis \
+    --test stage5_rewind_and_profiles \
+    --test active_rendering_fixtures \
+    --test observability_adversarial_tests \
+    --test runtime_observability_tests \
+    --test sprite_transform_table_test \
     --test whitebox_perception_tests \
     --test audio_excellence_suite \
     --test m3d_excellence_suite \
     --test rms_adversarial_tests \
     --test host_crash_regressions \
     --test cluster_blocker_regressions \
+    --test wave1_hardening_regressions \
     --quiet
 fi
 

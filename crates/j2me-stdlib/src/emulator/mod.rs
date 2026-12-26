@@ -9,7 +9,10 @@ mod savestate;
 mod tests;
 mod ui_render;
 
-pub use savestate::{DeviceProfile, EmulatorSaveState, RewindBuffer, SavedFrame, SavedThread};
+pub use savestate::{
+    DeviceProfile, EmulatorSaveState, RewindBuffer, SavedFrame, SavedMediaSource, SavedPlayer,
+    SavedThread,
+};
 
 use crate::bridge::context::VmContext;
 use crate::bridge::native_bridge::NativeBridge;
@@ -116,6 +119,8 @@ pub struct J2meEmulator {
     pub next_gc_objects: usize,
     last_gc_check_allocs: u64,
     last_gc_check_native_peers: usize,
+    last_periodic_gc_ms: u64,
+    quiescent_wait_ms: f64,
     pub target_fps: u32,
     pub max_repaints_per_tick: u32,
     pub device_profile: DeviceProfile,
@@ -227,6 +232,8 @@ impl J2meEmulator {
             next_gc_objects: 25_000,
             last_gc_check_allocs: 0,
             last_gc_check_native_peers: 0,
+            last_periodic_gc_ms: 0,
+            quiescent_wait_ms: 0.0,
             target_fps: 30,
             max_repaints_per_tick: 1,
             device_profile: DeviceProfile::default(),
@@ -281,10 +288,16 @@ impl J2meEmulator {
         self.context.scheduler_time_us += t_sched_start.elapsed_micros();
 
         self.context.repaints_this_tick = 0;
+        self.context.fb_published_this_tick = false;
+        let fb_publishes_at_tick_start = self.context.fb_publishes_count;
         self.context.tick_budget_exhausted = false;
         self.context.time_polls_this_tick = 0;
         self.context.call_serially_executed_this_tick.clear();
+        let mut tick_had_activity = false;
+        let mut quiescent_accounted_this_tick = false;
         if !self.context.deferred_call_serially.is_empty() {
+            self.quiescent_wait_ms = 0.0;
+            tick_had_activity = true;
             let deferred = std::mem::take(&mut self.context.deferred_call_serially);
             for r_id in deferred {
                 self.context.ui_queue.post_call_serially(r_id);
@@ -306,8 +319,15 @@ impl J2meEmulator {
             }
             self.last_displayable = self.context.current_displayable;
         }
+        let ui_delivered_before = self.context.ui_queue.delivered;
         self.input.advance(self.scheduler.current_time_ms);
         self.dispatch_ui();
+        if self.context.ui_queue.delivered != ui_delivered_before
+            || !self.context.ui_queue.is_empty()
+        {
+            self.quiescent_wait_ms = 0.0;
+            tick_had_activity = true;
+        }
 
         // Reset per-frame yield count for all active threads
         for t in &mut self.scheduler.threads {
@@ -332,19 +352,38 @@ impl J2meEmulator {
             }
             let t_sched = Timer::start();
             let ready_idx = match self.scheduler.next_ready_thread_index() {
-                Some(idx) => idx,
+                Some(idx) => {
+                    self.quiescent_wait_ms = 0.0;
+                    tick_had_activity = true;
+                    idx
+                }
                 None => {
                     if !self.context.ui_queue.is_empty() {
+                        self.quiescent_wait_ms = 0.0;
+                        tick_had_activity = true;
                         self.dispatch_ui();
                         if let Some(idx) = self.scheduler.next_ready_thread_index() {
                             idx
                         } else {
                             break;
                         }
-                    } else if self.scheduler.threads.iter().filter(|t| t.is_alive()).all(|t| matches!(t.state, ThreadState::Blocked { .. })) && self.scheduler.active_thread_count() > 0 {
-                        if self.scheduler.break_deadlocks() {
-                            if let Some(idx) = self.scheduler.next_ready_thread_index() {
-                                idx
+                    } else if self.scheduler.has_untimed_waiting_without_active_work()
+                        && self.context.ui_queue.is_empty()
+                        && !self.context.timers.has_active()
+                    {
+                        if !tick_had_activity && !quiescent_accounted_this_tick {
+                            self.quiescent_wait_ms += actual_delta;
+                            quiescent_accounted_this_tick = true;
+                        }
+                        if self.quiescent_wait_ms >= 2000.0 {
+                            self.quiescent_wait_ms = 0.0;
+                            if self.scheduler.break_deadlocks() {
+                                if let Some(idx) = self.scheduler.next_ready_thread_index() {
+                                    tick_had_activity = true;
+                                    idx
+                                } else {
+                                    break;
+                                }
                             } else {
                                 break;
                             }
@@ -352,6 +391,7 @@ impl J2meEmulator {
                             break;
                         }
                     } else {
+                        self.quiescent_wait_ms = 0.0;
                         break;
                     }
                 }
@@ -768,6 +808,9 @@ impl J2meEmulator {
 
         // Advance timers and schedule tasks
         let ready_timer_tasks = self.context.timers.advance(self.scheduler.current_time_ms);
+        if !ready_timer_tasks.is_empty() {
+            self.quiescent_wait_ms = 0.0;
+        }
         for task_id in ready_timer_tasks {
             if let Some(ObjectData::Instance(inst)) = self.heap.get(task_id) {
                 let task_cls = inst.class_name.clone();
@@ -809,8 +852,14 @@ impl J2meEmulator {
             }
             self.last_displayable = self.context.current_displayable;
         }
+        let ui_delivered_before_2 = self.context.ui_queue.delivered;
         self.input.advance(self.scheduler.current_time_ms);
         self.dispatch_ui();
+        if self.context.ui_queue.delivered != ui_delivered_before_2
+            || !self.context.ui_queue.is_empty()
+        {
+            self.quiescent_wait_ms = 0.0;
+        }
 
         if std::env::var_os("J2ME_DEBUG_STATE").is_some() {
             let states: Vec<String> = self
@@ -848,7 +897,12 @@ impl J2meEmulator {
         } else {
             false
         };
-        if (self.scheduler.current_time_ms % 4000 < 20 && self.heap.live_objects() > 2000)
+        let periodic_gc_due = self
+            .scheduler
+            .current_time_ms
+            .saturating_sub(self.last_periodic_gc_ms)
+            >= 4000;
+        if (periodic_gc_due && self.heap.live_objects() > 2000)
             || self.heap.live_objects() > self.next_gc_objects
             || bytes_exceeded
         {
@@ -891,7 +945,6 @@ impl J2meEmulator {
             t.is_alive() && t.call_stack.iter().any(|f| f.method_name == "paint")
         });
         if mid_paint {
-            self.maybe_capture_rewind_keyframe();
             return false;
         }
 
@@ -907,7 +960,12 @@ impl J2meEmulator {
                 wb.commit_frame_texts();
                 wb.commit_frame_canvas_events(tick_count);
             }
-            self.context.fb_publishes_count += 1;
+            if !self.context.fb_published_this_tick
+                && self.context.fb_publishes_count == fb_publishes_at_tick_start
+            {
+                self.context.fb_publishes_count += 1;
+                self.context.fb_published_this_tick = true;
+            }
             let new_hash = crate::bridge::context::hash_framebuffer(&self.context.framebuffer);
             if new_hash != self.context.last_framebuffer_hash {
                 self.context.last_framebuffer_hash = new_hash;
@@ -961,5 +1019,59 @@ impl J2meEmulator {
                     });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod orchestrator_tests {
+    use super::*;
+
+    #[test]
+    fn periodic_gc_triggers_at_30fps_and_quiescent_wait_guards_deadlock_breaker() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        emu.is_running = true;
+        // Allocate > 2000 transient objects so periodic GC condition is active
+        for _ in 0..2100 {
+            emu.heap.alloc_instance("java/lang/Object");
+        }
+        let before_gc = emu.gc_count;
+        // Advance 125 frames at 30 FPS (33.333ms -> 4166ms total)
+        for _ in 0..125 {
+            emu.tick(1000.0 / 30.0);
+        }
+        assert!(
+            emu.gc_count > before_gc,
+            "periodic GC must trigger after >= 4000ms at 30 FPS"
+        );
+
+        // Verify quiescent_wait_ms requires >= 2000ms before calling break_deadlocks()
+        let mon = emu.heap.alloc_instance("java/lang/Object");
+        let frame = Frame::new(
+            "Waiter".into(),
+            "run".into(),
+            "()V".into(),
+            Arc::new(vec![j2me_core::vm::instruction::Instruction::Return]),
+            1,
+            1,
+            Vec::new(),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        let tid = emu.scheduler.spawn("waiter", frame, None);
+        assert!(emu.scheduler.try_acquire_monitor(tid, mon));
+        assert!(emu.scheduler.wait_monitor(tid, mon, None).is_ok());
+
+        // 1500ms quiescent: must NOT wake yet
+        for _ in 0..3 {
+            emu.tick(500.0);
+        }
+        assert_eq!(emu.scheduler.active_thread_count(), 1);
+        assert!(matches!(
+            emu.scheduler.threads[0].state,
+            ThreadState::Waiting { .. }
+        ));
+
+        // Crossing 2000ms quiescent triggers break_deadlocks -> thread wakes & executes Return
+        emu.tick(500.0);
+        assert_eq!(emu.scheduler.active_thread_count(), 0);
     }
 }

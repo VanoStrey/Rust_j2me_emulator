@@ -73,10 +73,10 @@ impl Mat4 {
         *self = self.mul(&s);
     }
 
-    pub fn post_rotate(&mut self, angle_deg: f32, ax: f32, ay: f32, az: f32) {
+    pub fn rotation_axis_angle(angle_deg: f32, ax: f32, ay: f32, az: f32) -> Option<Self> {
         let len_sq = ax * ax + ay * ay + az * az;
         if len_sq <= 1e-12 {
-            return;
+            return None;
         }
         let inv_len = 1.0 / len_sq.sqrt();
         let x = ax * inv_len;
@@ -85,7 +85,7 @@ impl Mat4 {
         let rad = angle_deg.to_radians();
         let (s, c) = rad.sin_cos();
         let omc = 1.0 - c;
-        let r = Self {
+        Some(Self {
             m: [
                 x * x * omc + c,
                 x * y * omc - z * s,
@@ -104,8 +104,19 @@ impl Mat4 {
                 0.0,
                 1.0,
             ],
-        };
-        *self = self.mul(&r);
+        })
+    }
+
+    pub fn post_rotate(&mut self, angle_deg: f32, ax: f32, ay: f32, az: f32) {
+        if let Some(r) = Self::rotation_axis_angle(angle_deg, ax, ay, az) {
+            *self = self.mul(&r);
+        }
+    }
+
+    pub fn pre_rotate(&mut self, angle_deg: f32, ax: f32, ay: f32, az: f32) {
+        if let Some(r) = Self::rotation_axis_angle(angle_deg, ax, ay, az) {
+            *self = r.mul(self);
+        }
     }
 
     pub fn post_rotate_quat(&mut self, qx: f32, qy: f32, qz: f32, qw: f32) {
@@ -296,6 +307,106 @@ impl Mat4 {
                 1.0,
             ],
         }
+    }
+}
+
+/// Converts an axis-angle rotation `(angle_deg, ax, ay, az)` into a unit quaternion `[qx, qy, qz, qw]`.
+#[inline]
+pub fn axis_angle_to_quat(angle_deg: f32, ax: f32, ay: f32, az: f32) -> [f32; 4] {
+    let len_sq = ax * ax + ay * ay + az * az;
+    if len_sq <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    let half = (angle_deg * 0.5).to_radians();
+    let (s, c) = half.sin_cos();
+    [ax * inv_len * s, ay * inv_len * s, az * inv_len * s, c]
+}
+
+/// Multiplies two quaternions `a * b` in `[qx, qy, qz, qw]` layout and renormalizes.
+#[inline]
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    let q = [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ];
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if norm > 1e-12 {
+        [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Converts a quaternion `[qx, qy, qz, qw]` into JSR-184 `[angle_deg, ax, ay, az]`.
+#[inline]
+pub fn quat_to_axis_angle(q: [f32; 4]) -> [f32; 4] {
+    let [qx, qy, qz, qw] = q;
+    let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    if norm <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let x = qx / norm;
+    let y = qy / norm;
+    let z = qz / norm;
+    let w = (qw / norm).clamp(-1.0, 1.0);
+    let sin_half = (x * x + y * y + z * z).sqrt();
+    if sin_half <= 1e-6 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let angle_deg = (2.0 * sin_half.atan2(w)).to_degrees();
+        [angle_deg, x / sin_half, y / sin_half, z / sin_half]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_rotate_and_post_rotate_multiply_on_opposite_sides() {
+        let mut post = Mat4::identity();
+        post.post_rotate(90.0, 1.0, 0.0, 0.0);
+        post.post_rotate(90.0, 0.0, 1.0, 0.0);
+
+        let mut pre = Mat4::identity();
+        pre.post_rotate(90.0, 1.0, 0.0, 0.0);
+        pre.pre_rotate(90.0, 0.0, 1.0, 0.0);
+
+        let v_post = post.transform_vec4([1.0, 0.0, 0.0, 1.0]);
+        let v_pre = pre.transform_vec4([1.0, 0.0, 0.0, 1.0]);
+
+        // R_x(90) * R_y(90) * (1,0,0) = R_x(90) * (0,0,-1) = (0,1,0)
+        assert!(v_post[0].abs() < 1e-5);
+        assert!((v_post[1] - 1.0).abs() < 1e-5);
+        assert!(v_post[2].abs() < 1e-5);
+
+        // R_y(90) * R_x(90) * (1,0,0) = R_y(90) * (1,0,0) = (0,0,-1)
+        assert!(v_pre[0].abs() < 1e-5);
+        assert!(v_pre[1].abs() < 1e-5);
+        assert!((v_pre[2] + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn quat_mul_matches_matrix_post_and_pre_rotate() {
+        let qx = axis_angle_to_quat(90.0, 1.0, 0.0, 0.0);
+        let qy = axis_angle_to_quat(90.0, 0.0, 1.0, 0.0);
+
+        let mut m_post = Mat4::identity();
+        let q_post = quat_mul(qx, qy);
+        m_post.post_rotate_quat(q_post[0], q_post[1], q_post[2], q_post[3]);
+        let v_post = m_post.transform_vec4([1.0, 0.0, 0.0, 1.0]);
+        assert!((v_post[1] - 1.0).abs() < 1e-5);
+
+        let mut m_pre = Mat4::identity();
+        let q_pre = quat_mul(qy, qx);
+        m_pre.post_rotate_quat(q_pre[0], q_pre[1], q_pre[2], q_pre[3]);
+        let v_pre = m_pre.transform_vec4([1.0, 0.0, 0.0, 1.0]);
+        assert!((v_pre[2] + 1.0).abs() < 1e-5);
     }
 }
 

@@ -520,12 +520,19 @@ impl ClassLoader {
                 let typed_key = format!("{}:{}", f.name, f.descriptor);
                 if let Some(s) = string_const {
                     self.pending_string_constants
-                        .insert((name.clone(), typed_key.clone()), s.clone());
-                    self.pending_string_constants
-                        .insert((name.clone(), f.name.clone()), s);
+                        .insert((name.clone(), typed_key.clone()), s);
                 }
-                statics.insert(typed_key, initial_val);
-                statics.insert(f.name.clone(), initial_val);
+                if let Some(&slot) = self
+                    .static_slot_map
+                    .get(&name)
+                    .and_then(|m| m.get(&typed_key))
+                {
+                    if let Some(cell) = self.static_slots.get_mut(slot as usize) {
+                        *cell = initial_val;
+                    }
+                } else {
+                    statics.insert(typed_key, initial_val);
+                }
             }
         }
         self.static_fields.insert(name.clone(), statics);
@@ -848,6 +855,86 @@ impl ClassLoader {
         None
     }
 
+    fn has_synthetic_static_field(
+        &self,
+        cls_name: &str,
+        field_name: &str,
+        descriptor: &str,
+        typed_key: &str,
+    ) -> bool {
+        if let Some(slot_map) = self.static_slot_map.get(cls_name) {
+            if !descriptor.is_empty() {
+                if slot_map.contains_key(typed_key) {
+                    return true;
+                }
+            } else if slot_map
+                .keys()
+                .any(|k| k.split_once(':').is_some_and(|(name, _)| name == field_name))
+            {
+                return true;
+            }
+        }
+        if let Some(fields) = self.static_fields.get(cls_name) {
+            if !descriptor.is_empty() {
+                if fields.contains_key(typed_key) {
+                    return true;
+                }
+            } else if fields.contains_key(field_name)
+                || fields
+                    .keys()
+                    .any(|k| k.split_once(':').is_some_and(|(name, _)| name == field_name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_field_in_interfaces(
+        &self,
+        interfaces: &[String],
+        field_name: &str,
+        descriptor: &str,
+        typed_key: &str,
+        visited: &mut HashSet<String>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 64 {
+            return None;
+        }
+        for iface in interfaces {
+            let norm_iface = normalize_class_name(iface);
+            if !visited.insert(norm_iface.to_string()) {
+                continue;
+            }
+            if let Some(iface_cls) = self.get_class(norm_iface.as_ref()) {
+                if iface_cls.find_field(field_name, descriptor).is_some() {
+                    return Some(norm_iface.into_owned());
+                }
+                if !iface_cls.interfaces.is_empty() {
+                    if let Some(found) = self.resolve_field_in_interfaces(
+                        &iface_cls.interfaces,
+                        field_name,
+                        descriptor,
+                        typed_key,
+                        visited,
+                        depth + 1,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            } else if self.has_synthetic_static_field(
+                norm_iface.as_ref(),
+                field_name,
+                descriptor,
+                typed_key,
+            ) {
+                return Some(norm_iface.into_owned());
+            }
+        }
+        None
+    }
+
     pub fn resolve_field_owner(
         &self,
         class_name: &str,
@@ -868,10 +955,12 @@ impl ClassLoader {
 
         let typed_key = format!("{}:{}", field_name, descriptor);
         let mut curr_name = Some(normalized.to_string());
+        let mut visited_classes = HashSet::new();
+        let mut visited_interfaces = HashSet::new();
         let mut depth = 0usize;
         while let Some(cls_name) = curr_name {
             depth += 1;
-            if depth > 64 {
+            if depth > 64 || !visited_classes.insert(cls_name.clone()) {
                 break;
             }
             if let Some(cls) = self.get_class(&cls_name) {
@@ -887,23 +976,41 @@ impl ClassLoader {
                     );
                     return cls_name;
                 }
-                curr_name = cls.super_class.clone();
-            } else {
-                if let Some(fields) = self.static_fields.get(&cls_name) {
-                    if fields.contains_key(&typed_key)
-                        || (descriptor.is_empty() && fields.contains_key(field_name))
-                    {
+                // JVMS §5.4.3.2: recursively search direct superinterfaces before superclass.
+                if !cls.interfaces.is_empty() {
+                    if let Some(iface_owner) = self.resolve_field_in_interfaces(
+                        &cls.interfaces,
+                        field_name,
+                        descriptor,
+                        &typed_key,
+                        &mut visited_interfaces,
+                        depth,
+                    ) {
                         self.field_owner_cache.borrow_mut().insert(
                             h,
                             (
                                 normalized.to_string(),
                                 field_name.to_string(),
                                 descriptor.to_string(),
-                                cls_name.clone(),
+                                iface_owner.clone(),
                             ),
                         );
-                        return cls_name;
+                        return iface_owner;
                     }
+                }
+                curr_name = cls.super_class.clone();
+            } else {
+                if self.has_synthetic_static_field(&cls_name, field_name, descriptor, &typed_key) {
+                    self.field_owner_cache.borrow_mut().insert(
+                        h,
+                        (
+                            normalized.to_string(),
+                            field_name.to_string(),
+                            descriptor.to_string(),
+                            cls_name.clone(),
+                        ),
+                    );
+                    return cls_name;
                 }
                 curr_name = builtin_super(&cls_name).map(|s| s.to_string());
             }
@@ -975,16 +1082,16 @@ impl ClassLoader {
     }
 
     /// Resolve a static field to a flat O(1) slot index once its declaring class is initialized.
+    ///
+    /// Maintains the disjoint storage invariant (`static_slots ∩ static_fields = ∅`):
+    /// migrating a field into `static_slots` moves its value out of `static_fields`.
     pub fn resolve_static_slot(
         &mut self,
         class_name: &str,
         field_name: &str,
         descriptor: &str,
     ) -> Option<u32> {
-        if descriptor.is_empty()
-            || field_name == "SELECT_COMMAND"
-            || (descriptor == "Ljava/lang/String;" && !self.pending_string_constants.is_empty())
-        {
+        if descriptor.is_empty() || field_name == "SELECT_COMMAND" {
             return None;
         }
         let owner = self.resolve_field_owner(class_name, field_name, descriptor);
@@ -992,6 +1099,13 @@ impl ClassLoader {
             return None;
         }
         let typed_key = format!("{}:{}", field_name, descriptor);
+        if descriptor == "Ljava/lang/String;"
+            && self
+                .pending_string_constants
+                .contains_key(&(owner.clone(), typed_key.clone()))
+        {
+            return None;
+        }
         if let Some(&slot) = self
             .static_slot_map
             .get(&owner)
@@ -1001,8 +1115,8 @@ impl ClassLoader {
         }
         let init_val = self
             .static_fields
-            .get(&owner)
-            .and_then(|f| f.get(&typed_key).copied())
+            .get_mut(&owner)
+            .and_then(|f| f.remove(&typed_key))
             .unwrap_or_else(|| JavaValue::default_for_descriptor(descriptor));
         let slot = u32::try_from(self.static_slots.len()).ok()?;
         self.static_slots.push(init_val);
@@ -1015,7 +1129,7 @@ impl ClassLoader {
         Some(slot)
     }
 
-    /// Build a complete `static_fields` snapshot with all `static_slots` overlaid (for savestates).
+    /// Build a complete `static_fields` snapshot with all `static_slots` overlaid (for J2SS v1 savestates).
     pub fn static_fields_snapshot(&self) -> HashMap<String, HashMap<String, JavaValue>> {
         let mut out = self.static_fields.clone();
         for (idx, (owner, typed_key, field_name)) in self.static_slot_keys.iter().enumerate() {
@@ -1028,48 +1142,119 @@ impl ClassLoader {
         out
     }
 
-    /// Refresh all existing `static_slots` from `static_fields` after restoring a savestate.
+    #[inline]
+    fn value_matches_descriptor(val: JavaValue, desc: &str) -> bool {
+        match desc.as_bytes().first().copied() {
+            Some(b'Z' | b'B' | b'C' | b'S' | b'I') => matches!(val, JavaValue::Int(_)),
+            Some(b'J') => matches!(val, JavaValue::Long(_)),
+            Some(b'F') => matches!(val, JavaValue::Float(_)),
+            Some(b'D') => matches!(val, JavaValue::Double(_)),
+            Some(b'L' | b'[') => matches!(val, JavaValue::Object(_)),
+            _ => true,
+        }
+    }
+
+    /// Refresh all existing `static_slots` from `static_fields` after restoring a savestate,
+    /// preserving the disjoint invariant (`static_slots ∩ static_fields = ∅`) and stripping
+    /// legacy bare `field_name` aliases from older v1 savestates whenever a typed key exists.
     pub fn sync_static_fields_to_slots(&mut self) {
+        let mut slotted_aliases_to_remove: Vec<(String, String)> = Vec::new();
         for (idx, (owner, typed_key, field_name)) in self.static_slot_keys.iter().enumerate() {
-            let val = self
-                .static_fields
-                .get(owner)
-                .and_then(|f| f.get(typed_key).or_else(|| f.get(field_name)).copied())
-                .unwrap_or(JavaValue::Int(0));
+            let desc = typed_key.split_once(':').map(|(_, d)| d).unwrap_or("");
+            let val = if let Some(fields) = self.static_fields.get_mut(owner) {
+                if let Some(v) = fields.remove(typed_key) {
+                    slotted_aliases_to_remove.push((owner.clone(), field_name.clone()));
+                    v
+                } else if fields
+                    .get(field_name)
+                    .copied()
+                    .is_some_and(|v| Self::value_matches_descriptor(v, desc))
+                {
+                    fields
+                        .remove(field_name)
+                        .unwrap_or_else(|| JavaValue::default_for_descriptor(desc))
+                } else {
+                    JavaValue::default_for_descriptor(desc)
+                }
+            } else {
+                JavaValue::default_for_descriptor(desc)
+            };
             if let Some(cell) = self.static_slots.get_mut(idx) {
                 *cell = val;
             }
         }
+        for (owner, field_name) in slotted_aliases_to_remove {
+            if let Some(fields) = self.static_fields.get_mut(&owner) {
+                fields.remove(&field_name);
+            }
+        }
+        // Clean legacy bare `field_name` aliases for unslotted fields whenever a `name:desc` key exists.
+        for fields in self.static_fields.values_mut() {
+            let legacy_names: Vec<String> = fields
+                .keys()
+                .filter_map(|k| k.split_once(':').map(|(name, _)| name.to_string()))
+                .filter(|name| fields.contains_key(name))
+                .collect();
+            for name in legacy_names {
+                fields.remove(&name);
+            }
+        }
     }
 
-    pub fn get_static(&self, class_name: &str, field_name: &str, descriptor: &str) -> JavaValue {
-        self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
-            if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
-                if let Some(slot_map) = self.static_slot_map.get(owner) {
-                    let slot_hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+    fn lookup_static_on_owner(
+        &self,
+        owner: &str,
+        field_name: &str,
+        descriptor: &str,
+    ) -> Option<JavaValue> {
+        if !self.static_slot_map.is_empty() {
+            if let Some(slot_map) = self.static_slot_map.get(owner) {
+                let slot_hit = if !descriptor.is_empty() {
+                    Self::with_typed_key(field_name, descriptor, |typed_key| {
                         slot_map.get(typed_key).copied()
-                    });
-                    if let Some(slot) = slot_hit {
-                        if let Some(&val) = self.static_slots.get(slot as usize) {
-                            return val;
-                        }
+                    })
+                } else {
+                    slot_map
+                        .iter()
+                        .find(|(k, _)| {
+                            k.split_once(':').is_some_and(|(name, _)| name == field_name)
+                        })
+                        .map(|(_, &slot)| slot)
+                };
+                if let Some(slot) = slot_hit {
+                    if let Some(&val) = self.static_slots.get(slot as usize) {
+                        return Some(val);
                     }
                 }
             }
-            if let Some(fields) = self.static_fields.get(owner) {
+        }
+        if let Some(fields) = self.static_fields.get(owner) {
+            if !descriptor.is_empty() {
                 let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
                     fields.get(typed_key).copied()
                 });
                 if let Some(val) = hit {
-                    return val;
+                    return Some(val);
                 }
-                if descriptor.is_empty() {
-                    if let Some(val) = fields.get(field_name) {
-                        return *val;
-                    }
+            } else {
+                if let Some((_, &val)) = fields
+                    .iter()
+                    .find(|(k, _)| k.split_once(':').is_some_and(|(name, _)| name == field_name))
+                {
+                    return Some(val);
+                }
+                if let Some(&val) = fields.get(field_name) {
+                    return Some(val);
                 }
             }
-            JavaValue::default_for_descriptor(descriptor)
+        }
+        None
+    }
+
+    pub fn get_static(&self, class_name: &str, field_name: &str, descriptor: &str) -> JavaValue {
+        self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
+            self.lookup_static_on_owner(owner, field_name, descriptor)
+                .unwrap_or_else(|| JavaValue::default_for_descriptor(descriptor))
         })
     }
 
@@ -1091,40 +1276,24 @@ impl ClassLoader {
                     .remove(&(owner.clone(), field_name.to_string()));
                 let str_id = heap.intern_string(&s);
                 let val = JavaValue::Object(Some(str_id));
-                let entry = self.static_fields.entry(owner).or_default();
-                entry.insert(typed_key, val);
-                entry.insert(field_name.to_string(), val);
+                if let Some(&slot) = self
+                    .static_slot_map
+                    .get(&owner)
+                    .and_then(|m| m.get(&typed_key))
+                {
+                    if let Some(cell) = self.static_slots.get_mut(slot as usize) {
+                        *cell = val;
+                    }
+                } else {
+                    let entry = self.static_fields.entry(owner).or_default();
+                    entry.insert(typed_key, val);
+                }
                 self.static_version = self.static_version.wrapping_add(1).max(1);
                 return val;
             }
         }
         let fast_val = self.with_resolved_field_owner(class_name, field_name, descriptor, |owner| {
-            if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
-                if let Some(slot_map) = self.static_slot_map.get(owner) {
-                    let slot_hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
-                        slot_map.get(typed_key).copied()
-                    });
-                    if let Some(slot) = slot_hit {
-                        if let Some(&val) = self.static_slots.get(slot as usize) {
-                            return Some(val);
-                        }
-                    }
-                }
-            }
-            if let Some(fields) = self.static_fields.get(owner) {
-                let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
-                    fields.get(typed_key).copied()
-                });
-                if let Some(val) = hit {
-                    return Some(val);
-                }
-                if descriptor.is_empty() {
-                    if let Some(val) = fields.get(field_name) {
-                        return Some(*val);
-                    }
-                }
-            }
-            None
+            self.lookup_static_on_owner(owner, field_name, descriptor)
         });
         if let Some(v) = fast_val {
             return v;
@@ -1151,7 +1320,6 @@ impl ClassLoader {
                 let val = JavaValue::Object(Some(cmd));
                 let entry = self.static_fields.entry(LIST_CLS.to_string()).or_default();
                 entry.insert(CMD_KEY.to_string(), val);
-                entry.insert("SELECT_COMMAND".to_string(), val);
                 self.static_version = self.static_version.wrapping_add(1).max(1);
                 return val;
             }
@@ -1168,45 +1336,40 @@ impl ClassLoader {
     ) {
         let is_string_pending =
             descriptor == "Ljava/lang/String;" && !self.pending_string_constants.is_empty();
-        if !is_string_pending {
-            // Zero-allocation hot path: resolve owner from cache and update existing static slot in-place.
+        if !is_string_pending && !descriptor.is_empty() {
+            // Zero-allocation hot path: resolve owner from cache and update existing slot or map entry in-place.
             let normalized = normalize_class_name(class_name);
             let h = fast_hash3(normalized.as_ref(), field_name, descriptor);
             let updated_in_place = {
                 let cache = self.field_owner_cache.borrow();
                 if let Some((c, f, d, owner)) = cache.get(&h) {
                     if c == normalized.as_ref() && f == field_name && d == descriptor {
-                        if let Some(entry) = self.static_fields.get_mut(owner.as_str()) {
-                            let hit = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                        // 1. Check `static_slot_map` FIRST -> write ONLY to `static_slots[slot]`.
+                        let slot_opt = if !self.static_slot_map.is_empty() {
+                            self.static_slot_map.get(owner.as_str()).and_then(|slot_map| {
+                                Self::with_typed_key(field_name, descriptor, |typed_key| {
+                                    slot_map.get(typed_key).copied()
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(s) = slot_opt {
+                            if let Some(cell) = self.static_slots.get_mut(s as usize) {
+                                *cell = val;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if let Some(entry) = self.static_fields.get_mut(owner.as_str()) {
+                            Self::with_typed_key(field_name, descriptor, |typed_key| {
                                 if let Some(slot) = entry.get_mut(typed_key) {
                                     *slot = val;
                                     true
                                 } else {
                                     false
                                 }
-                            });
-                            if hit {
-                                if let Some(slot) = entry.get_mut(field_name) {
-                                    *slot = val;
-                                } else {
-                                    entry.insert(field_name.to_string(), val);
-                                }
-                                if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
-                                    if let Some(slot_map) = self.static_slot_map.get(owner.as_str()) {
-                                        let slot_opt = Self::with_typed_key(field_name, descriptor, |typed_key| {
-                                            slot_map.get(typed_key).copied()
-                                        });
-                                        if let Some(s) = slot_opt {
-                                            if let Some(cell) = self.static_slots.get_mut(s as usize) {
-                                                *cell = val;
-                                            }
-                                        }
-                                    }
-                                }
-                                true
-                            } else {
-                                false
-                            }
+                            })
                         } else {
                             false
                         }
@@ -1231,50 +1394,65 @@ impl ClassLoader {
             self.pending_string_constants
                 .remove(&(owner.clone(), field_name.to_string()));
         }
-        if let Some(entry) = self.static_fields.get_mut(&owner) {
-            let updated_existing = Self::with_typed_key(field_name, descriptor, |typed_key| {
-                if let Some(slot) = entry.get_mut(typed_key) {
-                    *slot = val;
-                    true
+
+        // 1. Check `static_slot_map` FIRST -> write ONLY to `static_slots[slot]` and return
+        // (never re-insert migrated fields back into `static_fields`).
+        if !self.static_slot_map.is_empty() {
+            let slot_opt = self.static_slot_map.get(&owner).and_then(|slot_map| {
+                if !descriptor.is_empty() {
+                    Self::with_typed_key(field_name, descriptor, |typed_key| {
+                        slot_map.get(typed_key).copied()
+                    })
                 } else {
-                    false
+                    slot_map
+                        .iter()
+                        .find(|(k, _)| {
+                            k.split_once(':').is_some_and(|(name, _)| name == field_name)
+                        })
+                        .map(|(_, &slot)| slot)
                 }
             });
-            if updated_existing {
-                if let Some(slot) = entry.get_mut(field_name) {
-                    *slot = val;
-                } else {
-                    entry.insert(field_name.to_string(), val);
+            if let Some(slot) = slot_opt {
+                if let Some(cell) = self.static_slots.get_mut(slot as usize) {
+                    *cell = val;
+                    self.static_version = self.static_version.wrapping_add(1).max(1);
+                    return;
                 }
-                if !self.static_slot_map.is_empty() && !descriptor.is_empty() {
-                    if let Some(slot_map) = self.static_slot_map.get(&owner) {
-                        let slot_opt = Self::with_typed_key(field_name, descriptor, |typed_key| {
-                            slot_map.get(typed_key).copied()
-                        });
-                        if let Some(s) = slot_opt {
-                            if let Some(cell) = self.static_slots.get_mut(s as usize) {
-                                *cell = val;
-                            }
-                        }
+            }
+        }
+
+        // 2. Not in `static_slots`: update or insert ONLY `typed_key` in `static_fields`.
+        if !descriptor.is_empty() {
+            if let Some(entry) = self.static_fields.get_mut(&owner) {
+                let updated_existing = Self::with_typed_key(field_name, descriptor, |typed_key| {
+                    if let Some(slot) = entry.get_mut(typed_key) {
+                        *slot = val;
+                        true
+                    } else {
+                        false
                     }
+                });
+                if updated_existing {
+                    self.static_version = self.static_version.wrapping_add(1).max(1);
+                    return;
                 }
-                self.static_version = self.static_version.wrapping_add(1).max(1);
-                return;
+            }
+            let typed_key = format!("{}:{}", field_name, descriptor);
+            let entry = self.static_fields.entry(owner).or_default();
+            entry.insert(typed_key, val);
+        } else {
+            let entry = self.static_fields.entry(owner).or_default();
+            if let Some((_, slot)) = entry
+                .iter_mut()
+                .find(|(k, _)| k.split_once(':').is_some_and(|(name, _)| name == field_name))
+            {
+                *slot = val;
+            } else if let Some(slot) = entry.get_mut(field_name) {
+                *slot = val;
+            } else {
+                entry.insert(format!("{}:", field_name), val);
             }
         }
-        let typed_key = format!("{}:{}", field_name, descriptor);
-        if let Some(&slot) = self
-            .static_slot_map
-            .get(&owner)
-            .and_then(|m| m.get(&typed_key))
-        {
-            if let Some(cell) = self.static_slots.get_mut(slot as usize) {
-                *cell = val;
-            }
-        }
-        let entry = self.static_fields.entry(owner).or_default();
-        entry.insert(typed_key, val);
-        entry.insert(field_name.to_string(), val);
         self.static_version = self.static_version.wrapping_add(1).max(1);
     }
 
@@ -1743,5 +1921,316 @@ mod static_fields_resolution_tests {
         loader.mark_initialized("com.test.ClinitCls");
         assert!(loader.is_initialized("com/test/ClinitCls"));
         assert!(loader.is_initialized("com.test.ClinitCls"));
+    }
+
+    #[test]
+    fn disjoint_partition_put_static_leaves_no_stale_entry_in_static_fields() {
+        let mut loader = ClassLoader::new();
+        let cls = make_test_class(
+            "com/test/Disjoint",
+            Some("java/lang/Object"),
+            &[("REF", "Ljava/lang/Object;"), ("COUNT", "I")],
+        );
+        loader.define_class(cls);
+        loader.mark_initialized("com/test/Disjoint");
+
+        // define_class must store only typed_key, never bare field_name
+        {
+            let map = loader.static_fields.get("com/test/Disjoint").expect("class map");
+            assert!(map.contains_key("REF:Ljava/lang/Object;"));
+            assert!(!map.contains_key("REF"));
+            assert!(map.contains_key("COUNT:I"));
+            assert!(!map.contains_key("COUNT"));
+        }
+
+        // Write initial value before slot migration
+        let obj1 = JavaValue::Object(Some(ObjectId(11)));
+        loader.set_static("com/test/Disjoint", "REF", "Ljava/lang/Object;", obj1);
+        assert!(
+            !loader
+                .static_fields
+                .get("com/test/Disjoint")
+                .is_some_and(|m| m.contains_key("REF"))
+        );
+
+        // Migrate REF to static_slots: value must MOVE out of static_fields
+        let slot = loader
+            .resolve_static_slot("com/test/Disjoint", "REF", "Ljava/lang/Object;")
+            .expect("slot allocated");
+        assert_eq!(loader.get_static_slot(slot), Some(obj1));
+        {
+            let map = loader.static_fields.get("com/test/Disjoint").expect("class map");
+            assert!(!map.contains_key("REF:Ljava/lang/Object;"));
+            assert!(!map.contains_key("REF"));
+            assert!(map.contains_key("COUNT:I"));
+        }
+
+        // set_static on migrated field must update static_slots ONLY without re-inserting into static_fields
+        let obj2 = JavaValue::Object(Some(ObjectId(22)));
+        loader.set_static("com/test/Disjoint", "REF", "Ljava/lang/Object;", obj2);
+        assert_eq!(loader.get_static_slot(slot), Some(obj2));
+        assert_eq!(
+            loader.get_static("com/test/Disjoint", "REF", "Ljava/lang/Object;"),
+            obj2
+        );
+        {
+            let map = loader.static_fields.get("com/test/Disjoint").expect("class map");
+            assert!(!map.contains_key("REF:Ljava/lang/Object;"));
+            assert!(!map.contains_key("REF"));
+        }
+
+        // Fast-path PutStatic clearing to NULL leaves zero stale refs in static_fields
+        assert!(loader.set_static_slot(slot, JavaValue::NULL));
+        assert_eq!(
+            loader.get_static("com/test/Disjoint", "REF", "Ljava/lang/Object;"),
+            JavaValue::NULL
+        );
+        assert!(
+            !loader
+                .static_fields
+                .get("com/test/Disjoint")
+                .is_some_and(|m| m.contains_key("REF:Ljava/lang/Object;") || m.contains_key("REF"))
+        );
+    }
+
+    #[test]
+    fn get_static_empty_descriptor_reads_live_static_slot() {
+        let mut loader = ClassLoader::new();
+        let cls = make_test_class("com/test/EmptyDesc", Some("java/lang/Object"), &[("VAL", "I")]);
+        loader.define_class(cls);
+        loader.mark_initialized("com/test/EmptyDesc");
+
+        let slot = loader
+            .resolve_static_slot("com/test/EmptyDesc", "VAL", "I")
+            .expect("slot allocated");
+        assert!(loader.set_static_slot(slot, JavaValue::Int(999)));
+
+        assert_eq!(
+            loader.get_static("com/test/EmptyDesc", "VAL", ""),
+            JavaValue::Int(999)
+        );
+        let mut heap = Heap::new();
+        assert_eq!(
+            loader.get_static_with_heap(&mut heap, "com/test/EmptyDesc", "VAL", ""),
+            JavaValue::Int(999)
+        );
+
+        // Synthetic class (not in self.classes) migrated to static_slots must still resolve & read via ""
+        loader.set_static("com/test/Synth", "FLAG", "I", JavaValue::Int(77));
+        loader.mark_initialized("com/test/Synth");
+        let synth_slot = loader
+            .resolve_static_slot("com/test/Synth", "FLAG", "I")
+            .expect("synth slot");
+        assert!(loader.set_static_slot(synth_slot, JavaValue::Int(88)));
+        assert_eq!(
+            loader.resolve_field_owner("com/test/Synth", "FLAG", ""),
+            "com/test/Synth"
+        );
+        assert_eq!(
+            loader.get_static("com/test/Synth", "FLAG", ""),
+            JavaValue::Int(88)
+        );
+    }
+
+    #[test]
+    fn interface_static_constant_resolution_jvms_5_4_3_2() {
+        let mut loader = ClassLoader::new();
+        let super_iface = make_test_class(
+            "com/test/SuperIface",
+            Some("java/lang/Object"),
+            &[("SUPER_CONST", "I")],
+        );
+        let mut sub_iface = make_test_class(
+            "com/test/SubIface",
+            Some("java/lang/Object"),
+            &[("SUB_CONST", "I"), ("SHADOW", "I")],
+        );
+        sub_iface.interfaces.push("com/test/SuperIface".to_string());
+
+        let base_cls = make_test_class(
+            "com/test/BaseCls",
+            Some("java/lang/Object"),
+            &[("SHADOW", "I"), ("BASE_ONLY", "I")],
+        );
+        let mut impl_cls = make_test_class("com/test/ImplCls", Some("com/test/BaseCls"), &[]);
+        impl_cls.interfaces.push("com/test/SubIface".to_string());
+
+        loader.define_class(super_iface);
+        loader.define_class(sub_iface);
+        loader.define_class(base_cls);
+        loader.define_class(impl_cls);
+
+        loader.set_static("com/test/SuperIface", "SUPER_CONST", "I", JavaValue::Int(1234));
+        loader.set_static("com/test/SubIface", "SUB_CONST", "I", JavaValue::Int(5678));
+        loader.set_static("com/test/SubIface", "SHADOW", "I", JavaValue::Int(1));
+        loader.set_static("com/test/BaseCls", "SHADOW", "I", JavaValue::Int(2));
+
+        // Direct superinterface & transitive superinterface constants resolve properly
+        assert_eq!(
+            loader.resolve_field_owner("com/test/ImplCls", "SUB_CONST", "I"),
+            "com/test/SubIface"
+        );
+        assert_eq!(
+            loader.resolve_field_owner("com/test/ImplCls", "SUPER_CONST", "I"),
+            "com/test/SuperIface"
+        );
+        assert_eq!(
+            loader.get_static("com/test/ImplCls", "SUPER_CONST", "I"),
+            JavaValue::Int(1234)
+        );
+        // JVMS §5.4.3.2 step 2: direct superinterfaces searched before superclass
+        assert_eq!(
+            loader.resolve_field_owner("com/test/ImplCls", "SHADOW", "I"),
+            "com/test/SubIface"
+        );
+        assert_eq!(
+            loader.get_static("com/test/ImplCls", "SHADOW", "I"),
+            JavaValue::Int(1)
+        );
+        assert_eq!(
+            loader.resolve_field_owner("com/test/ImplCls", "BASE_ONLY", "I"),
+            "com/test/BaseCls"
+        );
+
+        // Cycle protection on malformed cyclic interfaces
+        let mut cyc_a = make_test_class("com/test/CycA", Some("java/lang/Object"), &[]);
+        cyc_a.interfaces.push("com/test/CycB".to_string());
+        let mut cyc_b = make_test_class("com/test/CycB", Some("java/lang/Object"), &[]);
+        cyc_b.interfaces.push("com/test/CycA".to_string());
+        loader.define_class(cyc_a);
+        loader.define_class(cyc_b);
+        assert_eq!(
+            loader.resolve_field_owner("com/test/CycA", "MISSING", "I"),
+            "com/test/CycA"
+        );
+    }
+
+    #[test]
+    fn sync_static_fields_to_slots_preserves_object_default_and_cleans_legacy_aliases() {
+        let mut loader = ClassLoader::new();
+        let cls = make_test_class(
+            "com/test/RestoreCls",
+            Some("java/lang/Object"),
+            &[
+                ("OBJ", "Ljava/lang/Object;"),
+                ("CNT", "I"),
+                ("LNG", "J"),
+                ("UNSLOTTED", "I"),
+            ],
+        );
+        loader.define_class(cls);
+        loader.mark_initialized("com/test/RestoreCls");
+
+        let obj_slot = loader
+            .resolve_static_slot("com/test/RestoreCls", "OBJ", "Ljava/lang/Object;")
+            .expect("obj slot");
+        let cnt_slot = loader
+            .resolve_static_slot("com/test/RestoreCls", "CNT", "I")
+            .expect("cnt slot");
+        let lng_slot = loader
+            .resolve_static_slot("com/test/RestoreCls", "LNG", "J")
+            .expect("lng slot");
+
+        assert!(loader.set_static_slot(obj_slot, JavaValue::Object(Some(ObjectId(9)))));
+        assert!(loader.set_static_slot(cnt_slot, JavaValue::Int(55)));
+
+        // Snapshot merges static_slots + static_fields in J2SS v1 format
+        let snap = loader.static_fields_snapshot();
+        assert_eq!(
+            snap.get("com/test/RestoreCls").and_then(|m| m.get("OBJ:Ljava/lang/Object;")),
+            Some(&JavaValue::Object(Some(ObjectId(9))))
+        );
+        assert_eq!(
+            snap.get("com/test/RestoreCls").and_then(|m| m.get("CNT:I")),
+            Some(&JavaValue::Int(55))
+        );
+
+        // Simulate loading an old v1 savestate where OBJ and LNG are missing, CNT and UNSLOTTED
+        // have legacy bare aliases, and TestClass has a standalone bare entry "marker".
+        let mut restored = HashMap::new();
+        let mut cls_map = HashMap::new();
+        cls_map.insert("CNT:I".to_string(), JavaValue::Int(77));
+        cls_map.insert("CNT".to_string(), JavaValue::Int(77));
+        cls_map.insert("UNSLOTTED:I".to_string(), JavaValue::Int(12));
+        cls_map.insert("UNSLOTTED".to_string(), JavaValue::Int(12));
+        restored.insert("com/test/RestoreCls".to_string(), cls_map);
+
+        let mut bare_cls = HashMap::new();
+        bare_cls.insert("marker".to_string(), JavaValue::Object(Some(ObjectId(42))));
+        restored.insert("TestClass".to_string(), bare_cls);
+
+        loader.static_fields = restored;
+        loader.sync_static_fields_to_slots();
+
+        // Missing Object / Long slots must get descriptor defaults (NULL / Long(0)), NOT Int(0)
+        assert_eq!(loader.get_static_slot(obj_slot), Some(JavaValue::NULL));
+        assert_eq!(loader.get_static_slot(lng_slot), Some(JavaValue::Long(0)));
+        assert_eq!(loader.get_static_slot(cnt_slot), Some(JavaValue::Int(77)));
+
+        // Migrated CNT and legacy aliases CNT / UNSLOTTED must be removed; UNSLOTTED:I kept
+        let cls_after = loader
+            .static_fields
+            .get("com/test/RestoreCls")
+            .expect("class map");
+        assert!(!cls_after.contains_key("CNT:I"));
+        assert!(!cls_after.contains_key("CNT"));
+        assert!(!cls_after.contains_key("UNSLOTTED"));
+        assert_eq!(cls_after.get("UNSLOTTED:I"), Some(&JavaValue::Int(12)));
+
+        // Standalone bare entry without typed_key must be preserved
+        assert_eq!(
+            loader
+                .static_fields
+                .get("TestClass")
+                .and_then(|m| m.get("marker")),
+            Some(&JavaValue::Object(Some(ObjectId(42))))
+        );
+    }
+
+    #[test]
+    fn resolve_static_slot_pending_string_guard_is_per_field() {
+        let mut loader = ClassLoader::new();
+        let cls = make_test_class(
+            "com/test/StrConsts",
+            Some("java/lang/Object"),
+            &[
+                ("CONST_S", "Ljava/lang/String;"),
+                ("OTHER_S", "Ljava/lang/String;"),
+            ],
+        );
+        loader.define_class(cls);
+        loader.pending_string_constants.insert(
+            (
+                "com/test/StrConsts".to_string(),
+                "CONST_S:Ljava/lang/String;".to_string(),
+            ),
+            "hello".to_string(),
+        );
+        loader.mark_initialized("com/test/StrConsts");
+
+        // CONST_S has a pending constant -> blocked until interned via heap
+        assert_eq!(
+            loader.resolve_static_slot("com/test/StrConsts", "CONST_S", "Ljava/lang/String;"),
+            None
+        );
+        // OTHER_S has no pending constant -> must NOT be blocked by CONST_S
+        assert!(
+            loader
+                .resolve_static_slot("com/test/StrConsts", "OTHER_S", "Ljava/lang/String;")
+                .is_some()
+        );
+
+        // Once interned via get_static_with_heap, CONST_S can be promoted to a slot
+        let mut heap = Heap::new();
+        let val = loader.get_static_with_heap(
+            &mut heap,
+            "com/test/StrConsts",
+            "CONST_S",
+            "Ljava/lang/String;",
+        );
+        let slot = loader
+            .resolve_static_slot("com/test/StrConsts", "CONST_S", "Ljava/lang/String;")
+            .expect("CONST_S slot after interning");
+        assert_eq!(loader.get_static_slot(slot), Some(val));
     }
 }

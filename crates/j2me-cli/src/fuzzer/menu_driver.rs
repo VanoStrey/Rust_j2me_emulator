@@ -118,11 +118,11 @@ impl WhiteBoxMenuDriver {
             .unwrap_or_default();
 
         let (key, hold_ticks) = self.choose_action(tick, &ui, &texts);
+        sentinel.note_input_probe(tick, &emu.context.framebuffer);
         emu.key_event(key, true);
         if let Some(rec) = recorder {
             rec.record_key(tick, key, true);
         }
-        sentinel.note_input_probe(tick, fb_hash);
         self.active_key = Some(key);
         self.hold_remaining = hold_ticks;
     }

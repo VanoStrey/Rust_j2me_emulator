@@ -10,6 +10,7 @@
   <div id="status" style="margin-top: 10px; color: #0f0;">Starting tests...</div>
   <pre id="log" style="background: #222; padding: 10px; max-height: 400px; overflow: auto;"></pre>
 
+  <script src="wasm_imports.js"></script>
   <script type="module">
     const logEl = document.getElementById("log");
     const statusEl = document.getElementById("status");
@@ -37,7 +38,7 @@
         const resp = await fetch("./j2me_wasm.wasm");
         if (!resp.ok) throw new Error("Failed to fetch j2me_wasm.wasm");
         const wasmBytes = await resp.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+        const { instance } = await WebAssembly.instantiate(wasmBytes, window.createJ2meWasmImports());
         const wasm = instance.exports;
         const memory = wasm.memory;
         const loadTimeMs = performance.now() - t0;

@@ -158,6 +158,12 @@ fn classify_texts(texts: &[String], tick: usize, fb_changes: usize) -> FrameKind
     FrameKind::Other
 }
 
+/// Unpacks an RGBA8888 (little-endian `0xAABBGGRR`) framebuffer pixel into `(r, g, b)`.
+#[inline]
+fn unpack_rgb(px: u32) -> (u32, u32, u32) {
+    (px & 0xFF, (px >> 8) & 0xFF, (px >> 16) & 0xFF)
+}
+
 /// Detects if a small game (e.g. 128x128 or 176x208) is drawing into the top-left corner
 /// of a larger canvas (e.g. 240x320) and returns a snapped standard J2ME crop `(cw, ch)`.
 fn detect_active_viewport(fb: &[u32], w: usize, h: usize) -> (usize, usize) {
@@ -176,9 +182,7 @@ fn detect_active_viewport(fb: &[u32], w: usize, h: usize) -> (usize, usize) {
         let row = y * w;
         for x in (0..w).step_by(2) {
             let px = fb[row + x];
-            let r = (px >> 16) & 0xFF;
-            let g = (px >> 8) & 0xFF;
-            let b = px & 0xFF;
+            let (r, g, b) = unpack_rgb(px);
             if r + g + b > 15 {
                 any_non_black = true;
                 if x > max_x {
@@ -227,8 +231,8 @@ fn detect_active_viewport(fb: &[u32], w: usize, h: usize) -> (usize, usize) {
                 for x in (0..w).step_by(4) {
                     if x >= sw || y >= sh {
                         outside_total += 1;
-                        let px = fb[row + x];
-                        if ((px >> 16) & 0xFF) + ((px >> 8) & 0xFF) + (px & 0xFF) > 18 {
+                        let (r, g, b) = unpack_rgb(fb[row + x]);
+                        if r + g + b > 18 {
                             outside_lit += 1;
                         }
                     }
@@ -272,9 +276,8 @@ fn compute_pixel_metrics(fb: &[u32], w: usize, h: usize) -> PixelMetrics {
     let mut color_counts: HashMap<u16, usize> = HashMap::with_capacity(256);
 
     for &px in fb.iter().take(total) {
-        let r = ((px >> 16) & 0xFF) as usize;
-        let g = ((px >> 8) & 0xFF) as usize;
-        let b = (px & 0xFF) as usize;
+        let (r, g, b) = unpack_rgb(px);
+        let (r, g, b) = (r as usize, g as usize, b as usize);
         if r + g + b > 24 {
             non_black += 1;
         }
@@ -296,9 +299,7 @@ fn compute_pixel_metrics(fb: &[u32], w: usize, h: usize) -> PixelMetrics {
     let mut wl = 0usize;
     let mut wr = 0usize;
     let is_near_white = |px: u32| -> bool {
-        let r = (px >> 16) & 0xFF;
-        let g = (px >> 8) & 0xFF;
-        let b = px & 0xFF;
+        let (r, g, b) = unpack_rgb(px);
         r >= 240 && g >= 240 && b >= 240
     };
     if w > 0 && h > 0 && fb.len() >= w * h {
@@ -331,15 +332,15 @@ fn compute_pixel_metrics(fb: &[u32], w: usize, h: usize) -> PixelMetrics {
             let row = y * w;
             let next_row = (y + 1) * w;
             for x in (0..(w - 1)).step_by(2) {
-                let c = fb[row + x];
-                let r_px = fb[row + x + 1];
-                let d_px = fb[next_row + x];
-                let dr = (((c >> 16) & 0xFF) as i32 - ((r_px >> 16) & 0xFF) as i32).abs()
-                    + (((c >> 8) & 0xFF) as i32 - ((r_px >> 8) & 0xFF) as i32).abs()
-                    + ((c & 0xFF) as i32 - (r_px & 0xFF) as i32).abs();
-                let dd = (((c >> 16) & 0xFF) as i32 - ((d_px >> 16) & 0xFF) as i32).abs()
-                    + (((c >> 8) & 0xFF) as i32 - ((d_px >> 8) & 0xFF) as i32).abs()
-                    + ((c & 0xFF) as i32 - (d_px & 0xFF) as i32).abs();
+                let (cr, cg, cb) = unpack_rgb(fb[row + x]);
+                let (rr, rg, rb) = unpack_rgb(fb[row + x + 1]);
+                let (dr_c, dg_c, db_c) = unpack_rgb(fb[next_row + x]);
+                let dr = (cr as i32 - rr as i32).abs()
+                    + (cg as i32 - rg as i32).abs()
+                    + (cb as i32 - rb as i32).abs();
+                let dd = (cr as i32 - dr_c as i32).abs()
+                    + (cg as i32 - dg_c as i32).abs()
+                    + (cb as i32 - db_c as i32).abs();
                 edge_sum += (dr + dd) as u64;
                 edge_cnt += 2;
             }
@@ -366,10 +367,10 @@ fn compute_pixel_metrics(fb: &[u32], w: usize, h: usize) -> PixelMetrics {
                 for y in (y0..y1).step_by(2) {
                     let row = y * w;
                     for x in (x0..x1).step_by(2) {
-                        let px = fb[row + x];
-                        sr += ((px >> 16) & 0xFF) as u64;
-                        sg += ((px >> 8) & 0xFF) as u64;
-                        sb += (px & 0xFF) as u64;
+                        let (r, g, b) = unpack_rgb(fb[row + x]);
+                        sr += r as u64;
+                        sg += g as u64;
+                        sb += b as u64;
                         cnt += 1;
                     }
                 }

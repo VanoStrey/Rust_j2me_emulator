@@ -1,6 +1,6 @@
 use super::value::JavaValue;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
@@ -118,7 +118,7 @@ impl ObjectData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heap {
     slots: Vec<Option<ObjectData>>,
-    free_list: Vec<u32>,
+    pub free_list: VecDeque<u32>,
     string_pool: HashMap<String, ObjectId>,
     array_types: HashMap<ObjectId, String>,
     pub total_allocations: u64,
@@ -135,7 +135,7 @@ impl Heap {
         // Reserve index 0 as sentinel
         Self {
             slots: vec![None],
-            free_list: Vec::new(),
+            free_list: VecDeque::new(),
             string_pool: HashMap::new(),
             array_types: HashMap::new(),
             total_allocations: 0,
@@ -155,7 +155,7 @@ impl Heap {
 
     pub fn alloc(&mut self, data: ObjectData) -> ObjectId {
         self.total_allocations += 1;
-        if let Some(idx) = self.free_list.pop() {
+        if let Some(idx) = self.free_list.pop_front() {
             self.slots[idx as usize] = Some(data);
             ObjectId(idx)
         } else {
@@ -273,10 +273,12 @@ impl Heap {
         self.array_types.get(&id).map(|s| s.as_str())
     }
 
+    #[inline(always)]
     pub fn get(&self, id: ObjectId) -> Option<&ObjectData> {
         self.slots.get(id.0 as usize).and_then(|slot| slot.as_ref())
     }
 
+    #[inline(always)]
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut ObjectData> {
         self.slots
             .get_mut(id.0 as usize)
@@ -305,12 +307,13 @@ impl Heap {
         }
     }
 
+    #[doc(hidden)]
     pub fn free(&mut self, id: ObjectId) {
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
             if slot.is_some() {
                 *slot = None;
                 self.array_types.remove(&id);
-                self.free_list.push(id.0);
+                self.free_list.push_back(id.0);
             }
         }
     }
@@ -590,11 +593,50 @@ impl Heap {
                 let id = ObjectId(i as u32);
                 self.slots[i] = None;
                 self.array_types.remove(&id);
-                self.free_list.push(id.0);
+                self.free_list.push_back(id.0);
                 collected += 1;
             }
         }
 
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_list_uses_fifo_quarantine_order() {
+        let mut heap = Heap::new();
+        let a = heap.alloc_instance("A");
+        let b = heap.alloc_instance("B");
+        let c = heap.alloc_instance("C");
+
+        heap.free(a);
+        heap.free(b);
+        heap.free(c);
+
+        // FIFO order: oldest freed slot (`a`) is reused first, not most recently freed (`c`)
+        assert_eq!(heap.alloc_instance("A2"), a);
+        assert_eq!(heap.alloc_instance("B2"), b);
+        assert_eq!(heap.alloc_instance("C2"), c);
+    }
+
+    #[test]
+    fn gc_sweep_enqueues_fifo_and_reuses_oldest_slot_first() {
+        let mut heap = Heap::new();
+        let kept = heap.alloc_instance("Root");
+        let g1 = heap.alloc_instance("G1");
+        let g2 = heap.alloc_instance("G2");
+        let g3 = heap.alloc_instance("G3");
+
+        let collected = heap.collect_garbage(&[kept]);
+        assert_eq!(collected, 3);
+        assert_eq!(heap.free_list.len(), 3);
+
+        assert_eq!(heap.alloc_instance("N1"), g1);
+        assert_eq!(heap.alloc_instance("N2"), g2);
+        assert_eq!(heap.alloc_instance("N3"), g3);
     }
 }

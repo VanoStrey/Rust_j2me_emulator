@@ -12,6 +12,7 @@ impl J2meEmulator {
         let valid_fps = match fps {
             15 => 15,
             20 => 20,
+            25 => 25,
             60 => 60,
             _ => 30,
         };
@@ -230,10 +231,7 @@ impl J2meEmulator {
         };
         self.context.audio.set_sample_rate(sr);
         for player in self.context.players.values_mut() {
-            player.sample_rate = sr;
-            if let Some(ref mut synth) = player.midi_synth {
-                synth.sample_rate = sr;
-            }
+            player.set_sample_rate(sr);
         }
     }
 

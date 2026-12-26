@@ -2,9 +2,9 @@ import os
 import subprocess
 
 def main():
-    jar_path = "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar"
-    jad_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/heroes_lore.jad"
-    dump_dir = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/step2_dump"
+    jar_path = "../j2me_market/roms/raw/heroes_lore.jar"
+    jad_path = "experiments/heroes_lore/heroes_lore.jad"
+    dump_dir = "experiments/heroes_lore/step2_dump"
     os.makedirs(dump_dir, exist_ok=True)
 
     # 1. Splash at tick 200 -> press 53 (FIRE)
@@ -19,7 +19,7 @@ def main():
     #    Tick 720: press 53 (FIRE) -> confirms spirit!
     # 5. Game begins!
 
-    script_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/input_step2.txt"
+    script_path = "experiments/heroes_lore/input_step2.txt"
     lines = [
         "200:KEY_PRESS:53",
         "220:KEY_RELEASE:53",

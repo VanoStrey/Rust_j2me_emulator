@@ -4,8 +4,9 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 8080;
-const WEB_DIR = path.join(__dirname, '../web');
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT) || 8080;
+const WEB_DIR = path.resolve(__dirname, '../web');
 
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -23,11 +24,32 @@ const mimeTypes = {
 };
 
 const server = http.createServer((req, res) => {
-  let reqPath = req.url.split('?')[0];
+  const rawPath = (req.url || '/').split('?')[0];
+  let reqPath;
+  try {
+    reqPath = decodeURIComponent(rawPath);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('400 Bad Request');
+    return;
+  }
+
+  if (reqPath.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('400 Bad Request');
+    return;
+  }
+
   if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
 
-  const safePath = path.normalize(reqPath).replace(/^(\.\.[\/\\])+/, '');
-  const filePath = path.join(WEB_DIR, safePath);
+  const resolved = path.resolve(WEB_DIR, '.' + reqPath);
+  if (!resolved.startsWith(WEB_DIR + path.sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('403 Forbidden');
+    return;
+  }
+
+  const filePath = resolved;
 
   fs.stat(filePath, (err, stats) => {
     if (err || !stats.isFile()) {
@@ -50,7 +72,6 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[J2ME Web Player] Server running at: http://localhost:${PORT}/`);
-  console.log(`[J2ME Web Player] Also available at: http://127.0.0.1:${PORT}/`);
+server.listen(PORT, HOST, () => {
+  console.log(`[J2ME Web Player] Server running at: http://${HOST}:${PORT}/`);
 });

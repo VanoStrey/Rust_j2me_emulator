@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from collections import defaultdict
@@ -433,7 +434,7 @@ def main() -> int:
     parser.add_argument("--bench", required=True, help="Path to bench JSONL output")
     parser.add_argument(
         "--archive-index",
-        default="/Users/foolvan/Desktop/j2me_market/catalog/archive_index.json",
+        default=str(Path(os.environ.get("J2ME_MARKET_DIR", "../j2me_market")) / "catalog" / "archive_index.json"),
         help="Path to j2me_market archive_index.json",
     )
     parser.add_argument(

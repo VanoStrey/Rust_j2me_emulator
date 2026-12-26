@@ -183,8 +183,8 @@ impl J2meEmulator {
                 commands.push(build_cmd(cid));
             }
         }
-        let soft1 = soft1_id.map(&build_cmd);
-        let soft2 = soft2_id.map(&build_cmd);
+        let soft1 = soft1_id.map(build_cmd);
+        let soft2 = soft2_id.map(build_cmd);
 
         let mut title = self
             .heap
@@ -532,7 +532,12 @@ impl J2meEmulator {
 
         let guest_call_stack = if let Some(ref exc) = self.context.exception_telemetry.last_uncaught {
             exc.stack_trace.clone()
-        } else if let Some(main_t) = self.scheduler.threads.iter().find(|t| t.name == "main" || t.name == "UI-Dispatcher") {
+        } else if let Some(main_t) = self
+            .scheduler
+            .threads
+            .iter()
+            .find(|t| t.name == "main" || t.name == crate::ui::UI_DISPATCHER_THREAD)
+        {
             main_t.call_stack.iter().map(|f| format!("{}.{}{}:{}", f.class_name, f.method_name, f.descriptor, f.pc)).collect()
         } else {
             Vec::new()

@@ -121,9 +121,28 @@ fn save_ppm(path: &str, fb: &[u32], w: usize, h: usize) {
     f.write_all(&bytes).unwrap();
 }
 
+fn resolve_castlevania_jar() -> std::path::PathBuf {
+    if let Ok(roms_dir) = std::env::var("J2ME_ROMS_DIR") {
+        let p = std::path::PathBuf::from(&roms_dir).join("Games/CastlevaniaAoS.jar");
+        if p.is_file() {
+            return p;
+        }
+        let p2 = std::path::PathBuf::from(&roms_dir).join("CastlevaniaAoS.jar");
+        if p2.is_file() {
+            return p2;
+        }
+    }
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sibling = repo_root.join("../j2me_market/roms/Games/CastlevaniaAoS.jar");
+    if sibling.is_file() {
+        return sibling;
+    }
+    repo_root.join("web/castlevania.jar")
+}
+
 fn boot_castlevania_to_gameplay() -> J2meEmulator {
-    let jar_path = "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaAoS.jar";
-    let jar_bytes = fs::read(jar_path).expect("Castlevania JAR must exist");
+    let jar_path = resolve_castlevania_jar();
+    let jar_bytes = fs::read(&jar_path).expect("Castlevania JAR must exist");
     let mut emu = J2meEmulator::new(240, 320, 44100);
     emu.load_jar(&jar_bytes)
         .expect("Castlevania JAR should load");
@@ -201,9 +220,9 @@ fn boot_castlevania_to_gameplay() -> J2meEmulator {
 #[test]
 #[ignore]
 fn test_castlevania_drive_to_gameplay() {
-    let jar_path = "/Users/foolvan/Desktop/j2me_market/roms/Games/CastlevaniaAoS.jar";
-    if !std::path::Path::new(jar_path).exists() {
-        eprintln!("Castlevania JAR not found, skipping");
+    let jar_path = resolve_castlevania_jar();
+    if !jar_path.exists() {
+        eprintln!("Castlevania JAR not found at {:?}, skipping", jar_path);
         return;
     }
 

@@ -2,8 +2,8 @@
 
 #[allow(unused_imports)]
 use crate::bridge::context::{
-    FormState, GraphicsTarget, ListElement, ListState, StringItemState, TextBoxState,
-    TiledLayerState, VmContext,
+    FormState, GraphicsTarget, LayerManagerState, ListElement, ListState, StringItemState,
+    TextBoxState, TiledLayerState, VmContext,
 };
 #[allow(unused_imports)]
 use crate::bridge::native_bridge::{
@@ -12,6 +12,11 @@ use crate::bridge::native_bridge::{
 };
 #[allow(unused_imports)]
 use crate::midp::lcdui::font::FontSpec;
+use crate::midp::lcdui::game::sprite::{
+    inverse_transform_pixel, ref_pixel_displacement, transform_collision_rect,
+    transformed_dimensions,
+};
+use crate::midp::lcdui::graphics::Graphics;
 #[allow(unused_imports)]
 use crate::midp::lcdui::image::{make_rgba, unpack_rgba, Image};
 #[allow(unused_imports)]
@@ -131,11 +136,7 @@ impl NativeBridge {
                             let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                             let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                             let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
-                            if matches!(transform, 4..=7) {
-                                fh
-                            } else {
-                                fw
-                            }
+                            transformed_dimensions(fw, fh, transform).0
                         })
                         .unwrap_or(16);
                     return Some(Ok(Some(JavaValue::Int(w))));
@@ -146,11 +147,7 @@ impl NativeBridge {
                             let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                             let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                             let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
-                            if matches!(transform, 4..=7) {
-                                fw
-                            } else {
-                                fh
-                            }
+                            transformed_dimensions(fw, fh, transform).1
                         })
                         .unwrap_or(16);
                     return Some(Ok(Some(JavaValue::Int(h))));
@@ -243,17 +240,7 @@ impl NativeBridge {
                         let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                         let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
 
-                        let (dx, dy) = match transform {
-                            0 /* TRANS_NONE */ => (ref_x, ref_y),
-                            1 /* TRANS_MIRROR_ROT180 */ => (ref_x, fh - 1 - ref_y),
-                            2 /* TRANS_MIRROR */ => (fw - 1 - ref_x, ref_y),
-                            3 /* TRANS_ROT180 */ => (fw - 1 - ref_x, fh - 1 - ref_y),
-                            4 /* TRANS_MIRROR_ROT270 */ => (ref_y, ref_x),
-                            5 /* TRANS_ROT90 */ => (fh - 1 - ref_y, ref_x),
-                            6 /* TRANS_ROT270 */ => (ref_y, fw - 1 - ref_x),
-                            7 /* TRANS_MIRROR_ROT90 */ => (fh - 1 - ref_y, fw - 1 - ref_x),
-                            _ => (ref_x, ref_y),
-                        };
+                        let (dx, dy) = ref_pixel_displacement(ref_x, ref_y, fw, fh, transform);
 
                         let new_x = target_x - dx;
                         let new_y = target_y - dy;
@@ -269,20 +256,8 @@ impl NativeBridge {
                         let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                         let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
                         let spr = context.sprites.entry(r).or_default();
-                        let ref_x = spr.ref_x;
-                        let ref_y = spr.ref_y;
-
-                        let dx = match transform {
-                            0 => ref_x,
-                            1 => ref_x,
-                            2 => fw - 1 - ref_x,
-                            3 => fw - 1 - ref_x,
-                            4 => ref_y,
-                            5 => fh - 1 - ref_y,
-                            6 => ref_y,
-                            7 => fh - 1 - ref_y,
-                            _ => ref_x,
-                        };
+                        let (dx, _) =
+                            ref_pixel_displacement(spr.ref_x, spr.ref_y, fw, fh, transform);
                         return Some(Ok(Some(JavaValue::Int(sx + dx))));
                     }
                     return Some(Ok(Some(JavaValue::Int(0))));
@@ -294,20 +269,8 @@ impl NativeBridge {
                         let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                         let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
                         let spr = context.sprites.entry(r).or_default();
-                        let ref_x = spr.ref_x;
-                        let ref_y = spr.ref_y;
-
-                        let dy = match transform {
-                            0 => ref_y,
-                            1 => fh - 1 - ref_y,
-                            2 => ref_y,
-                            3 => fh - 1 - ref_y,
-                            4 => ref_x,
-                            5 => ref_x,
-                            6 => fw - 1 - ref_x,
-                            7 => fw - 1 - ref_x,
-                            _ => ref_y,
-                        };
+                        let (_, dy) =
+                            ref_pixel_displacement(spr.ref_x, spr.ref_y, fw, fh, transform);
                         return Some(Ok(Some(JavaValue::Int(sy + dy))));
                     }
                     return Some(Ok(Some(JavaValue::Int(0))));
@@ -512,19 +475,74 @@ impl NativeBridge {
                     return Some(Ok(Some(JavaValue::Int(total.max(1)))));
                 }
                 "setImage" => {
-                    let img_id = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    let fw = args
-                        .get(1)
-                        .and_then(|v| v.as_int().ok())
-                        .unwrap_or(16)
-                        .max(1);
-                    let fh = args
-                        .get(2)
-                        .and_then(|v| v.as_int().ok())
-                        .unwrap_or(16)
-                        .max(1);
+                    let Some(img_obj_id) =
+                        args.first().and_then(|v| v.as_object().ok()).flatten()
+                    else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/NullPointerException:{}",
+                            exc.0
+                        )));
+                    };
+                    let fw = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let fh = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    if fw < 1 || fh < 1 {
+                        let exc = heap.alloc_instance("java/lang/IllegalArgumentException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/IllegalArgumentException:{}",
+                            exc.0
+                        )));
+                    }
                     if let Some(r) = receiver {
-                        heap.set_field(r, "image", JavaValue::Object(img_id));
+                        let old_fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
+                        let old_fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
+                        let old_img_id = heap.get_field(r, "image").as_object().ok().flatten();
+                        let old_raw_frames = old_img_id
+                            .and_then(|id| context.images.get(&id))
+                            .map(|im| ((im.width / old_fw) * (im.height / old_fh)).max(1))
+                            .unwrap_or(1);
+                        let new_raw_frames = context
+                            .images
+                            .get(&img_obj_id)
+                            .map(|im| ((im.width / fw) * (im.height / fh)).max(1))
+                            .unwrap_or(1);
+
+                        let transform = heap.get_field(r, "transform").as_int().unwrap_or(0);
+                        let spr = context.sprites.entry(r).or_default();
+
+                        if fw != old_fw || fh != old_fh {
+                            let (dx_old, dy_old) = ref_pixel_displacement(
+                                spr.ref_x, spr.ref_y, old_fw, old_fh, transform,
+                            );
+                            let (dx_new, dy_new) =
+                                ref_pixel_displacement(spr.ref_x, spr.ref_y, fw, fh, transform);
+                            let cur_x = heap.get_field(r, "x").as_int().unwrap_or(0);
+                            let cur_y = heap.get_field(r, "y").as_int().unwrap_or(0);
+                            heap.set_field(r, "x", JavaValue::Int(cur_x + dx_old - dx_new));
+                            heap.set_field(r, "y", JavaValue::Int(cur_y + dy_old - dy_new));
+
+                            // Reset collision rectangle to default frame bounds on size change
+                            spr.col_x = 0;
+                            spr.col_y = 0;
+                            spr.col_w = None;
+                            spr.col_h = None;
+                        }
+
+                        // MIDP 2.0: reset frame sequence & frame index when frame count shrinks
+                        // or any referenced frame exceeds the new raw frame count
+                        let seq_invalid = new_raw_frames < old_raw_frames
+                            || spr.frame_sequence.as_ref().is_some_and(|seq| {
+                                seq.iter().any(|&f| f < 0 || f >= new_raw_frames)
+                            })
+                            || (spr.frame_sequence.is_none()
+                                && spr.sequence_index >= new_raw_frames as usize);
+                        if seq_invalid {
+                            spr.frame_sequence = None;
+                            spr.sequence_index = 0;
+                            heap.set_field(r, "frame", JavaValue::Int(0));
+                        }
+
+                        heap.set_field(r, "image", JavaValue::Object(Some(img_obj_id)));
                         heap.set_field(r, "frameWidth", JavaValue::Int(fw));
                         heap.set_field(r, "frameHeight", JavaValue::Int(fh));
                     }
@@ -538,25 +556,10 @@ impl NativeBridge {
                             let fw = heap.get_field(r, "frameWidth").as_int().unwrap_or(16).max(1);
                             let fh = heap.get_field(r, "frameHeight").as_int().unwrap_or(16).max(1);
                             let spr = context.sprites.entry(r).or_default();
-                            let ref_x = spr.ref_x;
-                            let ref_y = spr.ref_y;
-
-                            let calc_d = |t: i32| -> (i32, i32) {
-                                match t {
-                                    0 /* TRANS_NONE */ => (ref_x, ref_y),
-                                    1 /* TRANS_MIRROR_ROT180 */ => (ref_x, fh - 1 - ref_y),
-                                    2 /* TRANS_MIRROR */ => (fw - 1 - ref_x, ref_y),
-                                    3 /* TRANS_ROT180 */ => (fw - 1 - ref_x, fh - 1 - ref_y),
-                                    4 /* TRANS_MIRROR_ROT270 */ => (ref_y, ref_x),
-                                    5 /* TRANS_ROT90 */ => (fh - 1 - ref_y, ref_x),
-                                    6 /* TRANS_ROT270 */ => (ref_y, fw - 1 - ref_x),
-                                    7 /* TRANS_MIRROR_ROT90 */ => (fh - 1 - ref_y, fw - 1 - ref_x),
-                                    _ => (ref_x, ref_y),
-                                }
-                            };
-
-                            let (dx_old, dy_old) = calc_d(old_t);
-                            let (dx_new, dy_new) = calc_d(new_t);
+                            let (dx_old, dy_old) =
+                                ref_pixel_displacement(spr.ref_x, spr.ref_y, fw, fh, old_t);
+                            let (dx_new, dy_new) =
+                                ref_pixel_displacement(spr.ref_x, spr.ref_y, fw, fh, new_t);
 
                             let cur_x = heap.get_field(r, "x").as_int().unwrap_or(0);
                             let cur_y = heap.get_field(r, "y").as_int().unwrap_or(0);
@@ -676,17 +679,8 @@ impl NativeBridge {
                         } else {
                             (0, 0, fw, fh)
                         };
-                        let (tx, ty, tw, th) = match transform {
-                            0 /* TRANS_NONE */ => (cx, cy, cw, ch),
-                            1 /* TRANS_MIRROR_ROT180 */ => (cx, fh - cy - ch, cw, ch),
-                            2 /* TRANS_MIRROR */ => (fw - cx - cw, cy, cw, ch),
-                            3 /* TRANS_ROT180 */ => (fw - cx - cw, fh - cy - ch, cw, ch),
-                            4 /* TRANS_MIRROR_ROT270 */ => (cy, cx, ch, cw),
-                            5 /* TRANS_ROT90 */ => (fh - cy - ch, cx, ch, cw),
-                            6 /* TRANS_ROT270 */ => (cy, fw - cx - cw, ch, cw),
-                            7 /* TRANS_MIRROR_ROT90 */ => (fh - cy - ch, fw - cx - cw, ch, cw),
-                            _ => (cx, cy, cw, ch),
-                        };
+                        let (tx, ty, tw, th) =
+                            transform_collision_rect(cx, cy, cw, ch, fw, fh, transform);
                         (sx + tx, sy + ty, tw, th, sx, sy, fw, fh, img)
                     };
 
@@ -706,32 +700,22 @@ impl NativeBridge {
                         };
                         let frame = heap.get_field(spr_id, "frame").as_int().unwrap_or(0);
                         let transform = heap.get_field(spr_id, "transform").as_int().unwrap_or(0);
-                        let (bw, bh) = if matches!(transform, 4..=7) {
-                            (fh, fw)
-                        } else {
-                            (fw, fh)
-                        };
+                        let (bw, bh) = transformed_dimensions(fw, fh, transform);
                         let lx = screen_x - sx;
                         let ly = screen_y - sy;
                         if lx < 0 || lx >= bw || ly < 0 || ly >= bh {
                             return 0;
                         }
-                        let (ux, uy) = match transform {
-                            0 => (lx, ly),
-                            1 => (lx, fh - 1 - ly),
-                            2 => (fw - 1 - lx, ly),
-                            3 => (fw - 1 - lx, fh - 1 - ly),
-                            4 => (ly, lx),
-                            5 => (ly, fh - 1 - lx),
-                            6 => (fw - 1 - ly, lx),
-                            7 => (fw - 1 - ly, fh - 1 - lx),
-                            _ => (lx, ly),
-                        };
+                        let (ux, uy) = inverse_transform_pixel(lx, ly, fw, fh, transform);
                         let cols = (img.width / fw).max(1);
                         let src_x = (frame % cols) * fw + ux;
                         let src_y = (frame / cols) * fh + uy;
                         if src_x >= 0 && src_x < img.width && src_y >= 0 && src_y < img.height {
-                            ((img.pixels[(src_y * img.width + src_x) as usize] >> 24) & 0xFF) as u8
+                            let idx = (src_y * img.width + src_x) as usize;
+                            img.pixels
+                                .get(idx)
+                                .map(|&px| ((px >> 24) & 0xFF) as u8)
+                                .unwrap_or(0)
                         } else {
                             0
                         }
@@ -949,14 +933,32 @@ impl NativeBridge {
                     return Some(Ok(None));
                 }
                 "insert" => {
-                    let layer_id = args.first().and_then(|v| v.as_object().ok()).flatten();
+                    let Some(lid) = args.first().and_then(|v| v.as_object().ok()).flatten() else {
+                        let exc = heap.alloc_instance("java/lang/NullPointerException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/NullPointerException:{}",
+                            exc.0
+                        )));
+                    };
                     let idx = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
-                    if let Some(lid) = layer_id {
-                        let lm = context.layer_managers.entry(lm_id).or_default();
-                        lm.layers.retain(|&id| id != lid);
-                        let pos = (idx as usize).min(lm.layers.len());
-                        lm.layers.insert(pos, lid);
+                    let lm = context.layer_managers.entry(lm_id).or_default();
+                    let already_present = lm.layers.contains(&lid);
+                    let effective_len = if already_present {
+                        lm.layers.len().saturating_sub(1)
+                    } else {
+                        lm.layers.len()
+                    };
+                    if idx < 0 || (idx as usize) > effective_len {
+                        let exc = heap.alloc_instance("java/lang/IndexOutOfBoundsException");
+                        return Some(Err(format!(
+                            "EXC:java/lang/IndexOutOfBoundsException:{}",
+                            exc.0
+                        )));
                     }
+                    if already_present {
+                        lm.layers.retain(|&id| id != lid);
+                    }
+                    lm.layers.insert(idx as usize, lid);
                     return Some(Ok(None));
                 }
                 "getLayerAt" => {
@@ -999,160 +1001,129 @@ impl NativeBridge {
                     let py = args.get(2).and_then(|v| v.as_int().ok()).unwrap_or(0);
 
                     if let Some(gid) = g_id {
-                        let lm_state = context.layer_managers.entry(lm_id).or_default().clone();
-                        let layers_to_paint: Vec<ObjectId> =
-                            lm_state.layers.into_iter().rev().collect();
+                        // Split-borrow VmContext fields to avoid cloning LayerManagerState / TiledLayerState every frame
+                        let layer_managers = &context.layer_managers;
+                        let tiled_layers = &context.tiled_layers;
+                        let graphics_contexts = &context.graphics_contexts;
 
-                        for layer_id in layers_to_paint {
-                            let visible =
-                                heap.get_field(layer_id, "visible").as_int().unwrap_or(1) != 0;
-                            if !visible {
-                                continue;
+                        if let (Some(lm), Some(gc)) =
+                            (layer_managers.get(&lm_id), graphics_contexts.get(&gid))
+                        {
+                            let mut g_paint = gc.graphics.clone();
+                            if lm.view_w > 0 && lm.view_h > 0 {
+                                g_paint.clip_rect(px, py, lm.view_w, lm.view_h);
                             }
-                            let lx = heap.get_field(layer_id, "x").as_int().unwrap_or(0);
-                            let ly = heap.get_field(layer_id, "y").as_int().unwrap_or(0);
-                            let draw_x = px + (lx - lm_state.view_x);
-                            let draw_y = py + (ly - lm_state.view_y);
 
-                            // Check if this layer is a TiledLayer
-                            if let Some(tl) = context.tiled_layers.get(&layer_id).cloned() {
-                                if let Some(iid) = tl.image_id {
-                                    if let Some(img) = context.images.get(&iid).cloned() {
-                                        let tiles_per_row = (img.width / tl.tile_width).max(1);
-                                        if let Some(gc) = context.graphics_contexts.get_mut(&gid) {
-                                            let target = gc.target;
-                                            let orig_clip_x = gc.graphics.clip_x;
-                                            let orig_clip_y = gc.graphics.clip_y;
-                                            let orig_clip_w = gc.graphics.clip_w;
-                                            let orig_clip_h = gc.graphics.clip_h;
+                            match gc.target {
+                                GraphicsTarget::Display => {
+                                    paint_layer_manager_into(
+                                        &g_paint,
+                                        &mut context.framebuffer,
+                                        lm,
+                                        tiled_layers,
+                                        &context.images,
+                                        heap,
+                                        px,
+                                        py,
+                                    );
+                                    if !lm.layers.is_empty() {
+                                        context.screen_dirty = true;
+                                    }
+                                }
+                                GraphicsTarget::GameCanvas(c_id) => {
+                                    if let Some(buf) = context.game_canvas_buffers.get_mut(&c_id) {
+                                        paint_layer_manager_into(
+                                            &g_paint,
+                                            buf,
+                                            lm,
+                                            tiled_layers,
+                                            &context.images,
+                                            heap,
+                                            px,
+                                            py,
+                                        );
+                                    }
+                                }
+                                GraphicsTarget::Image(t_id) => {
+                                    for &layer_id in lm.layers.iter().rev() {
+                                        let visible = heap
+                                            .get_field(layer_id, "visible")
+                                            .as_int()
+                                            .unwrap_or(1)
+                                            != 0;
+                                        if !visible {
+                                            continue;
+                                        }
+                                        let lx = heap.get_field(layer_id, "x").as_int().unwrap_or(0);
+                                        let ly = heap.get_field(layer_id, "y").as_int().unwrap_or(0);
+                                        let draw_x = px + (lx - lm.view_x);
+                                        let draw_y = py + (ly - lm.view_y);
 
-                                            if lm_state.view_w > 0 && lm_state.view_h > 0 {
-                                                gc.graphics.clip_rect(
-                                                    px,
-                                                    py,
-                                                    lm_state.view_w,
-                                                    lm_state.view_h,
-                                                );
-                                            }
-
-                                            let g_clone = gc.graphics.clone();
-                                            with_graphics_target_mut(context, target, |buf| {
-                                                for r in 0..tl.rows {
-                                                    for c in 0..tl.columns {
-                                                        let cell_val =
-                                                            tl.cells[(r * tl.columns + c) as usize];
-                                                        let static_idx = if cell_val < 0 {
-                                                            let anim_slot =
-                                                                (-cell_val - 1) as usize;
-                                                            tl.animated_tiles
-                                                                .get(anim_slot)
-                                                                .copied()
-                                                                .unwrap_or(0)
-                                                        } else {
-                                                            cell_val
-                                                        };
-                                                        if static_idx <= 0 {
-                                                            continue;
-                                                        }
-                                                        let src_col =
-                                                            (static_idx - 1) % tiles_per_row;
-                                                        let src_row =
-                                                            (static_idx - 1) / tiles_per_row;
-                                                        let src_x = src_col * tl.tile_width;
-                                                        let src_y = src_row * tl.tile_height;
-                                                        let dest_x = draw_x + c * tl.tile_width;
-                                                        let dest_y = draw_y + r * tl.tile_height;
-
-                                                        g_clone.draw_region(
-                                                            buf,
+                                        if let Some(tl) = tiled_layers.get(&layer_id) {
+                                            if let Some(iid) = tl.image_id {
+                                                if let Some(img) = context.images.get(&iid).cloned()
+                                                {
+                                                    if let Some(dst_img) =
+                                                        context.images.get_mut(&t_id)
+                                                    {
+                                                        paint_tiled_layer_region(
+                                                            &g_paint,
+                                                            &mut dst_img.pixels,
+                                                            tl,
                                                             &img,
-                                                            src_x,
-                                                            src_y,
-                                                            tl.tile_width,
-                                                            tl.tile_height,
-                                                            0,
-                                                            dest_x,
-                                                            dest_y,
-                                                            0,
+                                                            draw_x,
+                                                            draw_y,
                                                         );
                                                     }
                                                 }
-                                            });
-
-                                            if let Some(gc_rest) =
-                                                context.graphics_contexts.get_mut(&gid)
-                                            {
-                                                gc_rest.graphics.clip_x = orig_clip_x;
-                                                gc_rest.graphics.clip_y = orig_clip_y;
-                                                gc_rest.graphics.clip_w = orig_clip_w;
-                                                gc_rest.graphics.clip_h = orig_clip_h;
                                             }
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-
-                            let img_id =
-                                heap.get_field(layer_id, "image").as_object().ok().flatten();
-                            if let Some(iid) = img_id {
-                                let fw = heap
-                                    .get_field(layer_id, "frameWidth")
-                                    .as_int()
-                                    .ok()
-                                    .unwrap_or(16)
-                                    .max(1);
-                                let fh = heap
-                                    .get_field(layer_id, "frameHeight")
-                                    .as_int()
-                                    .ok()
-                                    .unwrap_or(16)
-                                    .max(1);
-                                let frame =
-                                    heap.get_field(layer_id, "frame").as_int().unwrap_or(0);
-                                let transform = heap
-                                    .get_field(layer_id, "transform")
-                                    .as_int()
-                                    .unwrap_or(0);
-
-                                if let Some(img) = context.images.get(&iid).cloned() {
-                                    let cols = (img.width / fw).max(1);
-                                    let col = frame % cols;
-                                    let row = frame / cols;
-                                    let src_x = col * fw;
-                                    let src_y = row * fh;
-
-                                    if let Some(gc) = context.graphics_contexts.get_mut(&gid) {
-                                        let target = gc.target;
-                                        let orig_clip_x = gc.graphics.clip_x;
-                                        let orig_clip_y = gc.graphics.clip_y;
-                                        let orig_clip_w = gc.graphics.clip_w;
-                                        let orig_clip_h = gc.graphics.clip_h;
-
-                                        if lm_state.view_w > 0 && lm_state.view_h > 0 {
-                                            gc.graphics.clip_rect(
-                                                px,
-                                                py,
-                                                lm_state.view_w,
-                                                lm_state.view_h,
-                                            );
+                                            continue;
                                         }
 
-                                        let g_clone = gc.graphics.clone();
-                                        with_graphics_target_mut(context, target, |buf| {
-                                            g_clone.draw_region(
-                                                buf, &img, src_x, src_y, fw, fh, transform,
-                                                draw_x, draw_y, 0,
-                                            );
-                                        });
-
-                                        if let Some(gc_rest) =
-                                            context.graphics_contexts.get_mut(&gid)
+                                        if let Some(iid) = heap
+                                            .get_field(layer_id, "image")
+                                            .as_object()
+                                            .ok()
+                                            .flatten()
                                         {
-                                            gc_rest.graphics.clip_x = orig_clip_x;
-                                            gc_rest.graphics.clip_y = orig_clip_y;
-                                            gc_rest.graphics.clip_w = orig_clip_w;
-                                            gc_rest.graphics.clip_h = orig_clip_h;
+                                            let fw = heap
+                                                .get_field(layer_id, "frameWidth")
+                                                .as_int()
+                                                .unwrap_or(16)
+                                                .max(1);
+                                            let fh = heap
+                                                .get_field(layer_id, "frameHeight")
+                                                .as_int()
+                                                .unwrap_or(16)
+                                                .max(1);
+                                            let frame = heap
+                                                .get_field(layer_id, "frame")
+                                                .as_int()
+                                                .unwrap_or(0);
+                                            let transform = heap
+                                                .get_field(layer_id, "transform")
+                                                .as_int()
+                                                .unwrap_or(0);
+                                            if let Some(img) = context.images.get(&iid).cloned() {
+                                                let cols = (img.width / fw).max(1);
+                                                let src_x = (frame % cols) * fw;
+                                                let src_y = (frame / cols) * fh;
+                                                if let Some(dst_img) = context.images.get_mut(&t_id)
+                                                {
+                                                    g_paint.draw_region(
+                                                        &mut dst_img.pixels,
+                                                        &img,
+                                                        src_x,
+                                                        src_y,
+                                                        fw,
+                                                        fh,
+                                                        transform,
+                                                        draw_x,
+                                                        draw_y,
+                                                        0,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1578,9 +1549,7 @@ impl NativeBridge {
                 }
                 "paint" => {
                     let g_id = args.first().and_then(|v| v.as_object().ok()).flatten();
-                    if let (Some(gid), Some(tl)) =
-                        (g_id, context.tiled_layers.get(&tl_id).cloned())
-                    {
+                    if let Some(gid) = g_id {
                         let visible = heap.get_field(tl_id, "visible").as_int().unwrap_or(1) != 0;
                         if !visible {
                             return Some(Ok(None));
@@ -1588,55 +1557,56 @@ impl NativeBridge {
                         let lx = heap.get_field(tl_id, "x").as_int().unwrap_or(0);
                         let ly = heap.get_field(tl_id, "y").as_int().unwrap_or(0);
 
-                        if let Some(iid) = tl.image_id {
-                            if let Some(img) = context.images.get(&iid).cloned() {
-                                let tiles_per_row = (img.width / tl.tile_width).max(1);
-                                if let Some(gc) = context.graphics_contexts.get(&gid) {
-                                    let target = gc.target;
-                                    let g_clone = gc.graphics.clone();
-
-                                    with_graphics_target_mut(context, target, |target_pixels| {
-                                        for r in 0..tl.rows {
-                                            for c in 0..tl.columns {
-                                                let cell_val =
-                                                    tl.cells[(r * tl.columns + c) as usize];
-                                                let static_idx = if cell_val < 0 {
-                                                    let anim_slot =
-                                                        (-cell_val - 1) as usize;
-                                                    tl.animated_tiles
-                                                        .get(anim_slot)
-                                                        .copied()
-                                                        .unwrap_or(0)
-                                                } else {
-                                                    cell_val
-                                                };
-                                                if static_idx <= 0 {
-                                                    continue;
-                                                }
-                                                let src_col =
-                                                    (static_idx - 1) % tiles_per_row;
-                                                let src_row =
-                                                    (static_idx - 1) / tiles_per_row;
-                                                let src_x = src_col * tl.tile_width;
-                                                let src_y = src_row * tl.tile_height;
-                                                let dest_x = lx + c * tl.tile_width;
-                                                let dest_y = ly + r * tl.tile_height;
-
-                                                g_clone.draw_region(
-                                                    target_pixels,
+                        // Split-borrow VmContext fields to avoid cloning TiledLayerState every frame
+                        let tiled_layers = &context.tiled_layers;
+                        let graphics_contexts = &context.graphics_contexts;
+                        if let (Some(tl), Some(gc)) =
+                            (tiled_layers.get(&tl_id), graphics_contexts.get(&gid))
+                        {
+                            if let Some(iid) = tl.image_id {
+                                match gc.target {
+                                    GraphicsTarget::Display => {
+                                        if let Some(img) = context.images.get(&iid) {
+                                            paint_tiled_layer_region(
+                                                &gc.graphics,
+                                                &mut context.framebuffer,
+                                                tl,
+                                                img,
+                                                lx,
+                                                ly,
+                                            );
+                                            context.screen_dirty = true;
+                                        }
+                                    }
+                                    GraphicsTarget::GameCanvas(c_id) => {
+                                        if let (Some(img), Some(buf)) = (
+                                            context.images.get(&iid),
+                                            context.game_canvas_buffers.get_mut(&c_id),
+                                        ) {
+                                            paint_tiled_layer_region(
+                                                &gc.graphics,
+                                                buf,
+                                                tl,
+                                                img,
+                                                lx,
+                                                ly,
+                                            );
+                                        }
+                                    }
+                                    GraphicsTarget::Image(t_id) => {
+                                        if let Some(img) = context.images.get(&iid).cloned() {
+                                            if let Some(dst_img) = context.images.get_mut(&t_id) {
+                                                paint_tiled_layer_region(
+                                                    &gc.graphics,
+                                                    &mut dst_img.pixels,
+                                                    tl,
                                                     &img,
-                                                    src_x,
-                                                    src_y,
-                                                    tl.tile_width,
-                                                    tl.tile_height,
-                                                    0,
-                                                    dest_x,
-                                                    dest_y,
-                                                    0,
+                                                    lx,
+                                                    ly,
                                                 );
                                             }
                                         }
-                                    });
+                                    }
                                 }
                             }
                         }
@@ -2152,6 +2122,8 @@ impl NativeBridge {
                         if let Some(gc) = context.graphics_contexts.get_mut(&g_id) {
                             gc.graphics.font = FontSpec::new(face, style, size);
                         }
+                    } else if let Some(gc) = context.graphics_contexts.get_mut(&g_id) {
+                        gc.graphics.font = FontSpec::default();
                     }
                     return Some(Ok(None));
                 }
@@ -2269,5 +2241,421 @@ impl NativeBridge {
 
 
         None
+    }
+}
+
+/// Paints only the visible tiles of a `TiledLayerState` intersecting `g`'s clip rectangle.
+fn paint_tiled_layer_region(
+    g: &Graphics,
+    buf: &mut [u32],
+    tl: &TiledLayerState,
+    img: &Image,
+    draw_x: i32,
+    draw_y: i32,
+) {
+    let tw = tl.tile_width;
+    let th = tl.tile_height;
+    if tw <= 0 || th <= 0 || tl.columns <= 0 || tl.rows <= 0 || g.width <= 0 || g.height <= 0 {
+        return;
+    }
+    let cx1 = g.clip_x.max(0) as i64;
+    let cy1 = g.clip_y.max(0) as i64;
+    let cx2 = (g.clip_x as i64 + g.clip_w as i64).min(g.width as i64);
+    let cy2 = (g.clip_y as i64 + g.clip_h as i64).min(g.height as i64);
+    if cx1 >= cx2 || cy1 >= cy2 {
+        return;
+    }
+
+    let origin_x = draw_x as i64 + g.trans_x as i64;
+    let origin_y = draw_y as i64 + g.trans_y as i64;
+    let tw64 = tw as i64;
+    let th64 = th as i64;
+    let cols64 = tl.columns as i64;
+    let rows64 = tl.rows as i64;
+
+    let c0 = (cx1 - origin_x).div_euclid(tw64).clamp(0, cols64) as i32;
+    let c1 = ((cx2 - 1 - origin_x).div_euclid(tw64) + 1).clamp(0, cols64) as i32;
+    let r0 = (cy1 - origin_y).div_euclid(th64).clamp(0, rows64) as i32;
+    let r1 = ((cy2 - 1 - origin_y).div_euclid(th64) + 1).clamp(0, rows64) as i32;
+    if c0 >= c1 || r0 >= r1 {
+        return;
+    }
+
+    let tiles_per_row = (img.width / tw).max(1);
+    for r in r0..r1 {
+        let row_base = (r * tl.columns) as usize;
+        let dest_y = draw_y + r * th;
+        for c in c0..c1 {
+            let Some(&cell_val) = tl.cells.get(row_base + c as usize) else {
+                continue;
+            };
+            let static_idx = if cell_val < 0 {
+                let anim_slot = (-cell_val - 1) as usize;
+                tl.animated_tiles.get(anim_slot).copied().unwrap_or(0)
+            } else {
+                cell_val
+            };
+            if static_idx <= 0 {
+                continue;
+            }
+            let src_col = (static_idx - 1) % tiles_per_row;
+            let src_row = (static_idx - 1) / tiles_per_row;
+            let src_x = src_col * tw;
+            let src_y = src_row * th;
+            let dest_x = draw_x + c * tw;
+            g.draw_region(buf, img, src_x, src_y, tw, th, 0, dest_x, dest_y, 0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_layer_manager_into(
+    g_paint: &Graphics,
+    buf: &mut [u32],
+    lm: &LayerManagerState,
+    tiled_layers: &std::collections::HashMap<ObjectId, TiledLayerState>,
+    images: &std::collections::HashMap<ObjectId, Image>,
+    heap: &Heap,
+    px: i32,
+    py: i32,
+) {
+    for &layer_id in lm.layers.iter().rev() {
+        let visible = heap.get_field(layer_id, "visible").as_int().unwrap_or(1) != 0;
+        if !visible {
+            continue;
+        }
+        let lx = heap.get_field(layer_id, "x").as_int().unwrap_or(0);
+        let ly = heap.get_field(layer_id, "y").as_int().unwrap_or(0);
+        let draw_x = px + (lx - lm.view_x);
+        let draw_y = py + (ly - lm.view_y);
+
+        if let Some(tl) = tiled_layers.get(&layer_id) {
+            if let Some(iid) = tl.image_id {
+                if let Some(img) = images.get(&iid) {
+                    paint_tiled_layer_region(g_paint, buf, tl, img, draw_x, draw_y);
+                }
+            }
+            continue;
+        }
+
+        if let Some(iid) = heap.get_field(layer_id, "image").as_object().ok().flatten() {
+            let fw = heap.get_field(layer_id, "frameWidth").as_int().unwrap_or(16).max(1);
+            let fh = heap.get_field(layer_id, "frameHeight").as_int().unwrap_or(16).max(1);
+            let frame = heap.get_field(layer_id, "frame").as_int().unwrap_or(0);
+            let transform = heap.get_field(layer_id, "transform").as_int().unwrap_or(0);
+            if let Some(img) = images.get(&iid) {
+                let cols = (img.width / fw).max(1);
+                let src_x = (frame % cols) * fw;
+                let src_y = (frame / cols) * fh;
+                g_paint.draw_region(buf, img, src_x, src_y, fw, fh, transform, draw_x, draw_y, 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midp::lcdui::font::{FACE_MONOSPACE, SIZE_LARGE, STYLE_BOLD};
+
+    #[test]
+    fn sprite_set_image_resets_sequence_frame_and_collision_rect() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut ctx = VmContext::new(64, 64, 44100);
+
+        let img4_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+        ctx.images.insert(img4_id, Image::new_mutable(32, 8)); // 4 frames of 8x8
+
+        let img2_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+        ctx.images.insert(img2_id, Image::new_mutable(32, 16)); // 2 frames of 16x16
+
+        let spr = heap.alloc_instance("javax/microedition/lcdui/game/Sprite");
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/Sprite",
+            "javax/microedition/lcdui/game/Sprite",
+            "<init>",
+            "(Ljavax/microedition/lcdui/Image;II)V",
+            Some(spr),
+            &[
+                JavaValue::Object(Some(img4_id)),
+                JavaValue::Int(8),
+                JavaValue::Int(8),
+            ],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        let seq = heap.alloc_array(ArrayData::Int(vec![3, 2, 1]));
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/Sprite",
+            "javax/microedition/lcdui/game/Sprite",
+            "setFrameSequence",
+            "([I)V",
+            Some(spr),
+            &[JavaValue::Object(Some(seq))],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/Sprite",
+            "javax/microedition/lcdui/game/Sprite",
+            "defineCollisionRectangle",
+            "(IIII)V",
+            Some(spr),
+            &[
+                JavaValue::Int(1),
+                JavaValue::Int(2),
+                JavaValue::Int(4),
+                JavaValue::Int(4),
+            ],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Switch to fewer raw frames AND larger frame dimensions (16x16)
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/Sprite",
+            "javax/microedition/lcdui/game/Sprite",
+            "setImage",
+            "(Ljavax/microedition/lcdui/Image;II)V",
+            Some(spr),
+            &[
+                JavaValue::Object(Some(img2_id)),
+                JavaValue::Int(16),
+                JavaValue::Int(16),
+            ],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        let st = ctx.sprites.get(&spr).expect("sprite state must exist");
+        assert!(st.frame_sequence.is_none());
+        assert_eq!(st.sequence_index, 0);
+        assert_eq!(st.col_x, 0);
+        assert_eq!(st.col_y, 0);
+        assert_eq!(st.col_w, None);
+        assert_eq!(st.col_h, None);
+        assert_eq!(heap.get_field(spr, "frame").as_int().unwrap(), 0);
+    }
+
+    #[test]
+    fn graphics_set_font_null_resets_default_and_layer_manager_insert_checks_bounds() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut ctx = VmContext::new(32, 32, 44100);
+
+        let g_id = heap.alloc_instance("javax/microedition/lcdui/Graphics");
+        ctx.get_or_create_graphics(g_id, GraphicsTarget::Display);
+
+        let custom_font = heap.alloc_instance("javax/microedition/lcdui/Font");
+        heap.set_field(custom_font, "face", JavaValue::Int(FACE_MONOSPACE));
+        heap.set_field(custom_font, "style", JavaValue::Int(STYLE_BOLD));
+        heap.set_field(custom_font, "size", JavaValue::Int(SIZE_LARGE));
+
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/Graphics",
+            "javax/microedition/lcdui/Graphics",
+            "setFont",
+            "(Ljavax/microedition/lcdui/Font;)V",
+            Some(g_id),
+            &[JavaValue::Object(Some(custom_font))],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ctx.graphics_contexts.get(&g_id).unwrap().graphics.font,
+            FontSpec::new(FACE_MONOSPACE, STYLE_BOLD, SIZE_LARGE)
+        );
+
+        // setFont(null) must reset to FontSpec::default()
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/Graphics",
+            "javax/microedition/lcdui/Graphics",
+            "setFont",
+            "(Ljavax/microedition/lcdui/Font;)V",
+            Some(g_id),
+            &[JavaValue::Object(None)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ctx.graphics_contexts.get(&g_id).unwrap().graphics.font,
+            FontSpec::default()
+        );
+
+        // LayerManager.insert bounds checks
+        let lm_id = heap.alloc_instance("javax/microedition/lcdui/game/LayerManager");
+        let layer_a = heap.alloc_instance("javax/microedition/lcdui/game/Sprite");
+        let err_neg = NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/LayerManager",
+            "javax/microedition/lcdui/game/LayerManager",
+            "insert",
+            "(Ljavax/microedition/lcdui/game/Layer;I)V",
+            Some(lm_id),
+            &[JavaValue::Object(Some(layer_a)), JavaValue::Int(-1)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(err_neg.starts_with("EXC:java/lang/IndexOutOfBoundsException:"));
+
+        let err_hi = NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/LayerManager",
+            "javax/microedition/lcdui/game/LayerManager",
+            "insert",
+            "(Ljavax/microedition/lcdui/game/Layer;I)V",
+            Some(lm_id),
+            &[JavaValue::Object(Some(layer_a)), JavaValue::Int(1)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(err_hi.starts_with("EXC:java/lang/IndexOutOfBoundsException:"));
+
+        // Valid insert at 0 succeeds
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/LayerManager",
+            "javax/microedition/lcdui/game/LayerManager",
+            "insert",
+            "(Ljavax/microedition/lcdui/game/Layer;I)V",
+            Some(lm_id),
+            &[JavaValue::Object(Some(layer_a)), JavaValue::Int(0)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ctx.layer_managers.get(&lm_id).unwrap().layers.len(), 1);
+    }
+
+    #[test]
+    fn tiled_layer_viewport_culling_handles_negative_scroll_offsets() {
+        let mut heap = Heap::new();
+        let mut cl = ClassLoader::new();
+        let mut ctx = VmContext::new(16, 16, 44100);
+        ctx.framebuffer.fill(0xFF00_0000);
+
+        // 2 tiles of 8x8: tile 1 = red, tile 2 = green
+        let red = make_rgba(255, 0, 0, 255);
+        let green = make_rgba(0, 255, 0, 255);
+        let mut tile_pixels = vec![0u32; 16 * 8];
+        for y in 0..8 {
+            for x in 0..8 {
+                tile_pixels[y * 16 + x] = red;
+                tile_pixels[y * 16 + 8 + x] = green;
+            }
+        }
+        let tileset_id = heap.alloc_instance("javax/microedition/lcdui/Image");
+        ctx.images
+            .insert(tileset_id, Image::new_immutable(16, 8, tile_pixels));
+
+        // 10x10 tiled layer scrolled to (-12, -8): tile (1, 1) covers x=[-4..4), y=[0..8), tile (2, 1) covers x=[4..12), y=[0..8)
+        let tl_id = heap.alloc_instance("javax/microedition/lcdui/game/TiledLayer");
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/TiledLayer",
+            "javax/microedition/lcdui/game/TiledLayer",
+            "<init>",
+            "(IILjavax/microedition/lcdui/Image;II)V",
+            Some(tl_id),
+            &[
+                JavaValue::Int(10),
+                JavaValue::Int(10),
+                JavaValue::Object(Some(tileset_id)),
+                JavaValue::Int(8),
+                JavaValue::Int(8),
+            ],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/TiledLayer",
+            "javax/microedition/lcdui/game/TiledLayer",
+            "setCell",
+            "(III)V",
+            Some(tl_id),
+            &[JavaValue::Int(1), JavaValue::Int(1), JavaValue::Int(1)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/TiledLayer",
+            "javax/microedition/lcdui/game/TiledLayer",
+            "setCell",
+            "(III)V",
+            Some(tl_id),
+            &[JavaValue::Int(2), JavaValue::Int(1), JavaValue::Int(2)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/TiledLayer",
+            "javax/microedition/lcdui/game/TiledLayer",
+            "setPosition",
+            "(II)V",
+            Some(tl_id),
+            &[JavaValue::Int(-12), JavaValue::Int(-8)],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        let g_id = heap.alloc_instance("javax/microedition/lcdui/Graphics");
+        ctx.get_or_create_graphics(g_id, GraphicsTarget::Display);
+        NativeBridge::dispatch_lcdui_graphics(
+            "javax/microedition/lcdui/game/TiledLayer",
+            "javax/microedition/lcdui/game/TiledLayer",
+            "paint",
+            "(Ljavax/microedition/lcdui/Graphics;)V",
+            Some(tl_id),
+            &[JavaValue::Object(Some(g_id))],
+            &mut heap,
+            &mut cl,
+            &mut ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(ctx.framebuffer[0], red, "tile (1,1) right half must land at x=0..4");
+        assert_eq!(ctx.framebuffer[3], red);
+        assert_eq!(ctx.framebuffer[4], green, "tile (2,1) must land at x=4..12");
+        assert_eq!(ctx.framebuffer[11], green);
+        assert_eq!(ctx.framebuffer[12], 0xFF00_0000);
     }
 }

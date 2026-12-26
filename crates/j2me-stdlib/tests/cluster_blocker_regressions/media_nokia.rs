@@ -42,6 +42,7 @@ fn test_cyberpunk_audio_and_menu_trace() {
     emu.load_jar(&jar_bytes).expect("load cyberpunk jar");
 
     let mut total_samples = 0usize;
+    let mut audio_energy = 0.0f64;
     let mut audio_buf = vec![0.0f32; 1024];
 
     for frame in 0..2200 {
@@ -56,10 +57,27 @@ fn test_cyberpunk_audio_and_menu_trace() {
         emu.tick(16.6);
         let read = emu.read_audio_samples(&mut audio_buf);
         total_samples += read;
+        for &s in &audio_buf[..read] {
+            assert!(s.is_finite(), "Audio sample must be finite (no NaN/Inf)");
+            audio_energy += (s as f64) * (s as f64);
+        }
     }
 
+    let total_instructions: u64 = emu
+        .scheduler
+        .threads
+        .iter()
+        .map(|t| t.instructions_executed)
+        .sum();
+    let non_black_pixels = emu
+        .context
+        .framebuffer
+        .iter()
+        .filter(|&&p| (p & 0x00FFFFFF) != 0)
+        .count();
+
     println!(
-        "Cyberpunk trace: players count = {}, active players = {}, total_samples = {}, inst_count = {}, threads: {:?}",
+        "Cyberpunk trace: players count = {}, active players = {}, total_samples = {}, audio_energy = {:.4}, non_black = {}, inst_count = {}, threads: {:?}",
         emu.context.players.len(),
         emu.context
             .players
@@ -67,16 +85,43 @@ fn test_cyberpunk_audio_and_menu_trace() {
             .filter(|p| p.state == j2me_stdlib::media::manager::STATE_STARTED)
             .count(),
         total_samples,
-        emu.scheduler
-            .threads
-            .iter()
-            .map(|t| t.instructions_executed)
-            .sum::<u64>(),
+        audio_energy,
+        non_black_pixels,
+        total_instructions,
         emu.scheduler
             .threads
             .iter()
             .map(|t| (&t.name, format!("{:?}", t.state)))
             .collect::<Vec<_>>()
+    );
+
+    assert!(
+        total_instructions > 100_000,
+        "Cyberpunk must execute substantial guest bytecode, got {total_instructions}"
+    );
+    assert!(
+        emu.context.current_displayable.is_some(),
+        "Cyberpunk must install an active Displayable"
+    );
+    assert!(
+        emu.context.paint_calls_count > 0 && non_black_pixels > 500,
+        "Cyberpunk must render visible graphics (paint_calls={}, non_black_pixels={})",
+        emu.context.paint_calls_count,
+        non_black_pixels
+    );
+    assert!(
+        emu.context.framebuffer_changes_count >= 2,
+        "Cyberpunk must advance frames/menus during trace (fb_changes={})",
+        emu.context.framebuffer_changes_count
+    );
+    assert!(
+        emu.scheduler.active_thread_count() > 0,
+        "Cyberpunk main loop thread must remain alive without deadlocking"
+    );
+    assert!(
+        emu.context.exception_telemetry.fatal_guest_exception.is_none(),
+        "Cyberpunk trace must not hit a fatal uncaught guest exception: {:?}",
+        emu.context.exception_telemetry.fatal_guest_exception
     );
 }
 

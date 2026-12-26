@@ -59,21 +59,23 @@ impl MidiSequence {
         let num_tracks = u16::from_be_bytes([data[10], data[11]]) as usize;
         let division = u16::from_be_bytes([data[12], data[13]]);
 
-        let mut offset = 8 + header_len;
+        let mut offset = 8usize.saturating_add(header_len);
         let mut all_events = Vec::new();
         let mut total_ticks = 0;
 
         for _ in 0..num_tracks {
-            if offset + 8 > data.len() {
+            if offset.checked_add(8).is_none_or(|end| end > data.len()) {
                 break;
             }
             if &data[offset..offset + 4] != b"MTrk" {
                 // Seek to next chunk
-                offset += 1;
-                while offset + 8 <= data.len() && &data[offset..offset + 4] != b"MTrk" {
-                    offset += 1;
+                offset = offset.saturating_add(1);
+                while offset.checked_add(8).is_some_and(|end| end <= data.len())
+                    && &data[offset..offset + 4] != b"MTrk"
+                {
+                    offset = offset.saturating_add(1);
                 }
-                if offset + 8 > data.len() {
+                if offset.checked_add(8).is_none_or(|end| end > data.len()) {
                     break;
                 }
             }
@@ -84,9 +86,9 @@ impl MidiSequence {
                 data[offset + 6],
                 data[offset + 7],
             ]) as usize;
-            offset += 8;
+            offset = offset.saturating_add(8);
 
-            let track_end = (offset + track_len).min(data.len());
+            let track_end = offset.saturating_add(track_len).min(data.len());
             let track_data = &data[offset..track_end];
             offset = track_end;
 
@@ -95,7 +97,7 @@ impl MidiSequence {
 
             while !track_reader.is_eof() {
                 let delta = track_reader.read_vlq();
-                current_tick += delta as u64;
+                current_tick = current_tick.saturating_add(delta as u64);
 
                 if let Some(event) = track_reader.read_event() {
                     all_events.push(MidiTimedEvent {
@@ -146,7 +148,7 @@ impl<'a> TrackReader<'a> {
     fn read_byte(&mut self) -> u8 {
         if self.pos < self.data.len() {
             let b = self.data[self.pos];
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             b
         } else {
             0
@@ -174,7 +176,7 @@ impl<'a> TrackReader<'a> {
         if (status & 0x80) == 0 {
             // Running status applies
             if self.running_status != 0 {
-                self.pos -= 1; // Unread data byte
+                self.pos = self.pos.saturating_sub(1); // Unread data byte
                 status = self.running_status;
             } else {
                 return None;
@@ -260,13 +262,13 @@ impl<'a> TrackReader<'a> {
                         })
                     } else {
                         // Skip unhandled meta payload
-                        self.pos = (self.pos + len).min(self.data.len());
+                        self.pos = self.pos.saturating_add(len).min(self.data.len());
                         None
                     }
                 } else {
                     // SysEx
                     let len = self.read_vlq() as usize;
-                    self.pos = (self.pos + len).min(self.data.len());
+                    self.pos = self.pos.saturating_add(len).min(self.data.len());
                     None
                 }
             }
@@ -788,6 +790,101 @@ impl MidiSynthesizer {
         }
     }
 
+    #[inline]
+    fn compute_ticks_per_sample(&self) -> f64 {
+        let tempo = self.tempo_us_per_quarter.max(1) as f64;
+        let div = self.sequence.division.max(1) as f64;
+        let sr = self.sample_rate.max(1) as f64;
+        let seconds_per_tick = (tempo / 1_000_000.0) / div;
+        1.0 / (seconds_per_tick * sr)
+    }
+
+    /// Elapsed position in microseconds (JSR-135 MMAPI time unit), derived from
+    /// the current tick and sub-tick accumulator.
+    pub fn media_time_us(&self) -> i64 {
+        let us_per_tick = self.tempo_us_per_quarter.max(1) as f64 / self.sequence.division.max(1) as f64;
+        ((self.current_tick as f64 + self.tick_accum) * us_per_tick) as i64
+    }
+
+    /// Seeks to `us` microseconds by rewinding and replaying non-note state events
+    /// up to that position. Voices are cleared first so no note from the skipped
+    /// region keeps sounding. Returns the position actually reached in microseconds.
+    pub fn seek_us(&mut self, us: i64) -> i64 {
+        self.reset();
+        let target = us.max(0) as f64;
+
+        let mut elapsed_us = 0.0f64;
+        while self.event_idx < self.sequence.events.len() {
+            if elapsed_us >= target {
+                break;
+            }
+            let ev = &self.sequence.events[self.event_idx];
+            let next_tick = ev.absolute_tick;
+            if next_tick > self.current_tick {
+                let us_per_tick = self.tempo_us_per_quarter.max(1) as f64
+                    / self.sequence.division.max(1) as f64;
+                let delta_ticks = (next_tick - self.current_tick) as f64;
+                let delta_us = delta_ticks * us_per_tick;
+                if elapsed_us + delta_us > target {
+                    let rem_ticks = ((target - elapsed_us) / us_per_tick).max(0.0);
+                    let whole = rem_ticks.floor() as u64;
+                    self.current_tick = self.current_tick.saturating_add(whole);
+                    self.tick_accum = (rem_ticks - whole as f64).clamp(0.0, 0.999_999);
+                    break;
+                }
+                elapsed_us += delta_us;
+                self.current_tick = next_tick;
+            }
+            match ev.event {
+                MidiEventType::SetTempo { us_per_quarter } => {
+                    if us_per_quarter > 0 {
+                        self.tempo_us_per_quarter = us_per_quarter;
+                    }
+                }
+                MidiEventType::ProgramChange { channel, program } => {
+                    if (channel as usize) < self.programs.len() {
+                        self.programs[channel as usize] = program;
+                    }
+                }
+                MidiEventType::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                } => {
+                    let ch_idx = channel as usize;
+                    if ch_idx < self.channel_volumes.len() {
+                        match controller {
+                            1 => self.channel_modulation[ch_idx] = value as f32 / 127.0,
+                            7 => self.channel_volumes[ch_idx] = value as f32 / 127.0,
+                            11 => self.channel_expressions[ch_idx] = value as f32 / 127.0,
+                            64 => self.sustain_pedal[ch_idx] = value >= 64,
+                            120 | 123 => self.sustain_pedal[ch_idx] = false,
+                            121 => {
+                                self.channel_volumes[ch_idx] = 1.0;
+                                self.channel_expressions[ch_idx] = 1.0;
+                                self.channel_modulation[ch_idx] = 0.0;
+                                self.sustain_pedal[ch_idx] = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                MidiEventType::PitchBend { channel, value } => {
+                    let ch_idx = channel as usize;
+                    if ch_idx < self.pitch_bends.len() {
+                        self.pitch_bends[ch_idx] = (value as f32 / 8192.0) * 2.0;
+                    }
+                }
+                MidiEventType::NoteOn { .. }
+                | MidiEventType::NoteOff { .. }
+                | MidiEventType::EndOfTrack => {}
+            }
+            self.event_idx += 1;
+        }
+
+        self.media_time_us()
+    }
+
     /// Elapsed position in milliseconds, derived from the current tick so it
     /// stays correct across tempo changes.
     pub fn media_time_ms(&self) -> i64 {
@@ -905,9 +1002,7 @@ impl MidiSynthesizer {
         }
         let mut remaining_samples = count as f64;
         while remaining_samples > 0.0 && self.is_playing {
-            let seconds_per_tick =
-                (self.tempo_us_per_quarter as f64 / 1_000_000.0) / (self.sequence.division as f64);
-            let ticks_per_sample = 1.0 / (seconds_per_tick * self.sample_rate as f64);
+            let ticks_per_sample = self.compute_ticks_per_sample();
             let total_ticks_step = self.tick_accum + remaining_samples * ticks_per_sample;
             if total_ticks_step < 1.0 {
                 self.tick_accum = total_ticks_step;
@@ -1025,9 +1120,7 @@ impl MidiSynthesizer {
             return;
         }
 
-        let seconds_per_tick =
-            (self.tempo_us_per_quarter as f64 / 1_000_000.0) / (self.sequence.division as f64);
-        let ticks_per_sample = 1.0 / (seconds_per_tick * self.sample_rate as f64);
+        let mut ticks_per_sample = self.compute_ticks_per_sample();
         let vol_scale = (self.volume.clamp(0, 100) as f32 / 100.0) * 0.70;
 
         dest.reserve(count);
@@ -1160,6 +1253,7 @@ impl MidiSynthesizer {
                         MidiEventType::SetTempo { us_per_quarter } => {
                             if us_per_quarter > 0 {
                                 self.tempo_us_per_quarter = us_per_quarter;
+                                ticks_per_sample = self.compute_ticks_per_sample();
                             }
                         }
                         MidiEventType::EndOfTrack => {}
@@ -1180,6 +1274,7 @@ impl MidiSynthesizer {
                         // so CC7/CC11 fade-outs or sustain/tempo changes never silence subsequent loops.
                         self.all_notes_off();
                         self.reset_controllers();
+                        ticks_per_sample = self.compute_ticks_per_sample();
                         self.current_tick = 0;
                         self.event_idx = 0;
                         self.tick_accum = 0.0;
@@ -1504,5 +1599,62 @@ mod tests {
         synth.render_samples(2000, &mut second);
         let peak = second.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
         assert!(peak > 0.01, "Second loop must remain audible after CC7=0 fadeout, got peak={peak}");
+    }
+
+    #[test]
+    fn parse_handles_huge_u32_lengths_without_overflow() {
+        // Huge header_len
+        let mut huge_hdr = Vec::new();
+        huge_hdr.extend_from_slice(b"MThd");
+        huge_hdr.extend_from_slice(&u32::MAX.to_be_bytes());
+        huge_hdr.extend_from_slice(&[0, 0, 0, 1, 0, 96]);
+        let seq = MidiSequence::parse(&huge_hdr).expect("must not panic on huge header_len");
+        assert!(seq.events.is_empty());
+
+        // Huge track_len + huge meta/sysex VLQ length
+        let track = vec![
+            0x00, 0xFF, 0x01, 0xFF, 0xFF, 0xFF, 0x7F, // huge meta skip
+            0x00, 0xF0, 0xFF, 0xFF, 0xFF, 0x7F, // huge sysex skip
+        ];
+        let mut huge_trk = Vec::new();
+        huge_trk.extend_from_slice(b"MThd");
+        huge_trk.extend_from_slice(&6u32.to_be_bytes());
+        huge_trk.extend_from_slice(&0u16.to_be_bytes());
+        huge_trk.extend_from_slice(&1u16.to_be_bytes());
+        huge_trk.extend_from_slice(&96u16.to_be_bytes());
+        huge_trk.extend_from_slice(b"MTrk");
+        huge_trk.extend_from_slice(&u32::MAX.to_be_bytes());
+        huge_trk.extend_from_slice(&track);
+        let _ = MidiSequence::parse(&huge_trk).expect("must not panic on huge track/meta lengths");
+    }
+
+    #[test]
+    fn mid_chunk_set_tempo_updates_rate_immediately_and_seek_us_works() {
+        // Track with fast SetTempo (250_000 us/qn = 240 BPM = 2x speed) at tick 0, 96 ticks total = 0.25s = 2000 samples @ 8000 Hz.
+        // Without mid-chunk ticks_per_sample recomputation, 2500 samples at default 120 BPM (0.5s = 4000 samples) would NOT finish!
+        let track = vec![
+            0x00, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90, // 250_000 us/qn
+            0x00, 0x90, 0x3C, 0x64,
+            0x60, 0x80, 0x3C, 0x00, // tick 96
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let seq = MidiSequence::parse(&smf(96, &[track])).expect("valid SMF");
+        let mut synth = MidiSynthesizer::new(seq, 8000);
+        synth.loop_count = 1;
+        synth.start();
+
+        let mut out = Vec::new();
+        synth.render_samples(2500, &mut out);
+        assert!(
+            !synth.is_playing,
+            "Mid-chunk SetTempo=250000us must double playback speed so 96 ticks finishes within 2500 samples @ 8kHz"
+        );
+
+        let landed_us = synth.seek_us(125_000);
+        assert!(
+            (landed_us - 125_000).abs() < 6_000,
+            "seek_us(125_000) should land near 125ms, got {landed_us} us"
+        );
+        assert_eq!(synth.media_time_us(), landed_us);
     }
 }

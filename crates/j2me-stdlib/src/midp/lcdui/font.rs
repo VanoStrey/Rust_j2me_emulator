@@ -98,18 +98,51 @@ impl FontSpec {
         y: i32,
         color: u32,
     ) {
+        let alpha = (color >> 24) & 0xFF;
+        if alpha == 0 || fb_w <= 0 || fb_h <= 0 {
+            return;
+        }
         let (cx, cy, cw, ch) = clip;
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+        let clip_x_min = cx.max(0);
+        let clip_y_min = cy.max(0);
+        let clip_x_max = cx.saturating_add(cw).min(fb_w);
+        let clip_y_max = cy.saturating_add(ch).min(fb_h);
+        if clip_x_min >= clip_x_max || clip_y_min >= clip_y_max {
+            return;
+        }
+
         let font_h = self.get_height();
         let is_bold = self.style & STYLE_BOLD != 0;
         let is_italic = self.style & STYLE_ITALIC != 0;
         let is_underline = self.style & STYLE_UNDERLINED != 0;
+        let fb_w_u = fb_w as usize;
+
+        let write_pixel = |pixels: &mut [u32], px: i32, py: i32| {
+            let idx = (py as usize)
+                .checked_mul(fb_w_u)
+                .and_then(|row| row.checked_add(px as usize));
+            if let Some(idx) = idx {
+                if let Some(slot) = pixels.get_mut(idx) {
+                    *slot = if alpha == 255 {
+                        color
+                    } else {
+                        crate::midp::lcdui::graphics::blend_pixels(*slot, color)
+                    };
+                }
+            }
+        };
 
         for char_glyph in text.chars() {
             let char_w = self.char_width(char_glyph).max(1);
             let glyph = get_glyph_8x8(char_glyph);
             for dy in 0..font_h {
-                let py = y + dy;
-                if py < cy || py >= cy + ch || py < 0 || py >= fb_h {
+                let Some(py) = y.checked_add(dy) else {
+                    continue;
+                };
+                if py < clip_y_min || py >= clip_y_max {
                     continue;
                 }
                 let src_row = ((dy * 8) / font_h).min(7) as usize;
@@ -119,15 +152,27 @@ impl FontSpec {
                 } else {
                     0
                 };
+                let mut last_px: Option<i32> = None;
 
                 for dx in 0..char_w {
                     let src_col = ((dx * 8) / char_w).min(7) as usize;
                     if (bit_row & (1 << (7 - src_col))) != 0 {
-                        let px = x + dx + italic_slant;
-                        if px >= cx && px < cx + cw && px >= 0 && px < fb_w {
-                            pixels[(py * fb_w + px) as usize] = color;
-                            if is_bold && px + 1 < cx + cw && px + 1 < fb_w {
-                                pixels[(py * fb_w + px + 1) as usize] = color;
+                        let Some(px) = x.checked_add(dx).and_then(|v| v.checked_add(italic_slant))
+                        else {
+                            continue;
+                        };
+                        if px >= clip_x_min && px < clip_x_max {
+                            if last_px != Some(px) {
+                                write_pixel(pixels, px, py);
+                                last_px = Some(px);
+                            }
+                            if is_bold {
+                                if let Some(px_bold) = px.checked_add(1) {
+                                    if px_bold < clip_x_max {
+                                        write_pixel(pixels, px_bold, py);
+                                        last_px = Some(px_bold);
+                                    }
+                                }
                             }
                         }
                     }
@@ -135,17 +180,22 @@ impl FontSpec {
             }
 
             if is_underline {
-                let py = y + self.get_baseline_position() + 1;
-                if py >= cy && py < cy + ch && py >= 0 && py < fb_h {
-                    for px in x..x + char_w {
-                        if px >= cx && px < cx + cw && px >= 0 && px < fb_w {
-                            pixels[(py * fb_w + px) as usize] = color;
+                if let Some(py) = y
+                    .checked_add(self.get_baseline_position())
+                    .and_then(|v| v.checked_add(1))
+                {
+                    if py >= clip_y_min && py < clip_y_max {
+                        let end_x = x.saturating_add(char_w);
+                        let ux0 = x.max(clip_x_min);
+                        let ux1 = end_x.min(clip_x_max);
+                        for px in ux0..ux1 {
+                            write_pixel(pixels, px, py);
                         }
                     }
                 }
             }
 
-            x += char_w;
+            x = x.saturating_add(char_w);
         }
     }
 }
@@ -305,5 +355,67 @@ pub fn get_glyph_8x8(c: char) -> [u8; 8] {
         '—' | '–' => [0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00],
         '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0x00],
         _ => [0x7E, 0x42, 0x5A, 0x5A, 0x5A, 0x42, 0x7E, 0x00], // fallback box
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midp::lcdui::graphics::blend_pixels;
+    use crate::midp::lcdui::image::make_rgba;
+
+    #[test]
+    fn render_string_alpha_blends_and_handles_oob_safely() {
+        let bg = make_rgba(20, 40, 60, 255);
+        let fg = make_rgba(200, 100, 50, 128);
+        let expected_blend = blend_pixels(bg, fg);
+
+        // Semi-transparent plain and bold glyphs must alpha-blend once per covered pixel
+        for &style in &[STYLE_PLAIN, STYLE_BOLD] {
+            let font = FontSpec::new(FACE_SYSTEM, style, SIZE_MEDIUM);
+            let mut fb = vec![bg; 32 * 32];
+            font.render_string(&mut fb, 32, 32, (0, 0, 32, 32), "H", 2, 2, fg);
+
+            let mut blended_count = 0usize;
+            for &px in &fb {
+                if px != bg {
+                    assert_eq!(
+                        px, expected_blend,
+                        "Semi-transparent glyph pixel must alpha-blend once (not overwrite or double-blend)"
+                    );
+                    blended_count += 1;
+                }
+            }
+            assert!(blended_count > 0, "Expected glyph pixels to be rendered");
+        }
+
+        // Semi-transparent underlined space must alpha-blend the underline stroke
+        {
+            let font = FontSpec::new(FACE_SYSTEM, STYLE_UNDERLINED, SIZE_MEDIUM);
+            let mut fb = vec![bg; 32 * 32];
+            font.render_string(&mut fb, 32, 32, (0, 0, 32, 32), " ", 2, 2, fg);
+            let blended: usize = fb.iter().filter(|&&px| px == expected_blend).count();
+            assert_eq!(blended as i32, font.char_width(' '));
+        }
+
+        // Undersized pixel slice & extreme coordinates must not panic
+        let font = FontSpec::new(
+            FACE_SYSTEM,
+            STYLE_BOLD | STYLE_ITALIC | STYLE_UNDERLINED,
+            SIZE_LARGE,
+        );
+        let mut tiny = vec![bg; 4];
+        font.render_string(&mut tiny, 240, 320, (0, 0, 240, 320), "ABC", 0, 0, fg);
+        font.render_string(
+            &mut tiny,
+            240,
+            320,
+            (0, 0, 240, 320),
+            "XYZ",
+            i32::MAX - 2,
+            i32::MAX - 2,
+            fg,
+        );
+        font.render_string(&mut tiny, 240, 320, (0, 0, 240, 320), "XYZ", i32::MIN, i32::MIN, fg);
     }
 }

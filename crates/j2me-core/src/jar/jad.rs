@@ -17,15 +17,19 @@ impl Jad {
         let mut current_val = String::new();
 
         for line in clean_text.lines() {
-            let trimmed_end = line.trim_end();
-            if trimmed_end.is_empty() {
+            let line = line.trim_end_matches('\r');
+            if line.trim_end().is_empty() {
+                if let Some(key) = current_key.take() {
+                    properties.insert(key, current_val.trim().to_string());
+                    current_val.clear();
+                }
                 continue;
             }
 
-            if line.starts_with(' ') || line.starts_with('\t') {
-                // Continuation line
+            if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
+                // Continuation line: strip single leading whitespace per JAD/manifest folding rules
                 if current_key.is_some() {
-                    current_val.push_str(line.trim_start());
+                    current_val.push_str(rest);
                 }
             } else {
                 if let Some(key) = current_key.take() {
@@ -34,7 +38,8 @@ impl Jad {
                 }
                 if let Some((k, v)) = line.split_once(':') {
                     current_key = Some(k.trim().to_string());
-                    current_val.push_str(v.trim());
+                    // Strip leading whitespace after ':' while preserving trailing space before continuation
+                    current_val.push_str(v.trim_start());
                 }
             }
         }
@@ -47,7 +52,13 @@ impl Jad {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.properties.get(key).map(|s| s.as_str())
+        if let Some(v) = self.properties.get(key) {
+            return Some(v.as_str());
+        }
+        self.properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
     }
 
     /// Resolves an application property following MIDP specification:
@@ -62,24 +73,10 @@ impl Jad {
             if let Some(val) = j.get(clean_key) {
                 return Some(val);
             }
-            if let Some((_, val)) = j
-                .properties
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(clean_key))
-            {
-                return Some(val.as_str());
-            }
         }
         if let Some(m) = manifest {
             if let Some(val) = m.get(clean_key) {
                 return Some(val);
-            }
-            if let Some((_, val)) = m
-                .properties
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(clean_key))
-            {
-                return Some(val.as_str());
             }
         }
         None
@@ -103,12 +100,14 @@ mod tests {
 
         let jad = Jad::parse(jad_text);
         assert_eq!(jad.get("MIDlet-Name"), Some("Super Game"));
+        assert_eq!(jad.get("midlet-name"), Some("Super Game"));
         assert_eq!(jad.get("MIDlet-Version"), Some("2.0.1"));
         assert_eq!(jad.get("MIDlet-Vendor"), Some("Gameloft"));
         assert_eq!(
             jad.get("Custom-Property"),
-            Some("Very LongValue Continued Here")
+            Some("Very Long Value Continued Here")
         );
+        assert_eq!(jad.get("custom-property"), Some("Very Long Value Continued Here"));
         assert_eq!(jad.get("MIDlet-Jar-URL"), Some("game.jar"));
     }
 

@@ -1,6 +1,7 @@
 //! Zero-allocation inline fast paths for `java/io/*` stream reads.
 
 use crate::bridge::native_bridge::NativeBridge;
+use crate::bridge::stream_helpers::StreamReadError;
 use j2me_core::heap::object::{ArrayData, Heap, ObjectData, ObjectId};
 use j2me_core::heap::value::JavaValue;
 
@@ -16,12 +17,10 @@ impl NativeBridge {
         if class_name == "java/io/DataInputStream" {
             match method_name {
                 "read" if args.is_empty() => {
-                    return match Self::data_stream_read_bytes::<1>(heap, receiver) {
+                    return match Self::data_stream_read_bytes_raw::<1>(heap, receiver) {
                         Ok([val]) => Some(Ok(Some(JavaValue::Int(val as i32)))),
-                        Err(e) if e.contains("java/io/EOFException") => {
-                            Some(Ok(Some(JavaValue::Int(-1))))
-                        }
-                        Err(e) => Some(Err(e)),
+                        Err(StreamReadError::Eof) => Some(Ok(Some(JavaValue::Int(-1)))),
+                        Err(err) => Some(Err(err.into_java_exception(heap))),
                     };
                 }
                 "readByte" if args.is_empty() => {
@@ -98,5 +97,56 @@ impl NativeBridge {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_data_input_stream_read_eof_is_zero_alloc_and_read_byte_throws() {
+        let mut heap = Heap::new();
+        let buf = heap.alloc_array(ArrayData::Byte(vec![42]));
+        let bais = heap.alloc_instance("java/io/ByteArrayInputStream");
+        heap.set_field(bais, "buf", JavaValue::Object(Some(buf)));
+        heap.set_field(bais, "pos", JavaValue::Int(0));
+        heap.set_field(bais, "count", JavaValue::Int(1));
+
+        let dis = heap.alloc_instance("java/io/DataInputStream");
+        heap.set_field(dis, "in", JavaValue::Object(Some(bais)));
+
+        let first = NativeBridge::dispatch_inline_io(
+            "java/io/DataInputStream",
+            "read",
+            Some(dis),
+            &[],
+            &mut heap,
+        );
+        assert_eq!(first, Some(Ok(Some(JavaValue::Int(42)))));
+
+        let allocs_before = heap.total_allocations;
+        let eof = NativeBridge::dispatch_inline_io(
+            "java/io/DataInputStream",
+            "read",
+            Some(dis),
+            &[],
+            &mut heap,
+        );
+        assert_eq!(eof, Some(Ok(Some(JavaValue::Int(-1)))));
+        assert_eq!(
+            heap.total_allocations, allocs_before,
+            "DataInputStream.read() at EOF must not allocate EOFException"
+        );
+
+        let err = NativeBridge::dispatch_inline_io(
+            "java/io/DataInputStream",
+            "readByte",
+            Some(dis),
+            &[],
+            &mut heap,
+        );
+        assert!(matches!(err, Some(Err(ref s)) if s.starts_with("EXC:java/io/EOFException:")));
+        assert_eq!(heap.total_allocations, allocs_before + 1);
     }
 }

@@ -10,6 +10,88 @@ pub const TRANS_ROT90: i32 = 5;
 pub const TRANS_ROT270: i32 = 6;
 pub const TRANS_MIRROR_ROT90: i32 = 7;
 
+/// Computes the transformed displacement `(dx, dy)` of a reference pixel `(ref_x, ref_y)`
+/// inside a sprite frame of size `frame_w × frame_h` under MIDP 2.0 `Sprite` `transform`.
+#[inline]
+pub fn ref_pixel_displacement(
+    ref_x: i32,
+    ref_y: i32,
+    frame_w: i32,
+    frame_h: i32,
+    transform: i32,
+) -> (i32, i32) {
+    match transform {
+        TRANS_NONE => (ref_x, ref_y),
+        TRANS_MIRROR_ROT180 => (ref_x, frame_h - 1 - ref_y),
+        TRANS_MIRROR => (frame_w - 1 - ref_x, ref_y),
+        TRANS_ROT180 => (frame_w - 1 - ref_x, frame_h - 1 - ref_y),
+        TRANS_MIRROR_ROT270 => (ref_y, ref_x),
+        TRANS_ROT90 => (frame_h - 1 - ref_y, ref_x),
+        TRANS_ROT270 => (ref_y, frame_w - 1 - ref_x),
+        TRANS_MIRROR_ROT90 => (frame_h - 1 - ref_y, frame_w - 1 - ref_x),
+        _ => (ref_x, ref_y),
+    }
+}
+
+/// Returns `(width, height)` of a `frame_w × frame_h` sprite after applying `transform`.
+#[inline]
+pub fn transformed_dimensions(frame_w: i32, frame_h: i32, transform: i32) -> (i32, i32) {
+    match transform {
+        TRANS_MIRROR_ROT270 | TRANS_ROT90 | TRANS_ROT270 | TRANS_MIRROR_ROT90 => {
+            (frame_h, frame_w)
+        }
+        _ => (frame_w, frame_h),
+    }
+}
+
+/// Transforms a sprite-local collision rectangle `(cx, cy, cw, ch)` defined in untransformed
+/// `frame_w × frame_h` coordinates into transformed sprite-local coordinates `(tx, ty, tw, th)`.
+#[inline]
+pub fn transform_collision_rect(
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+    frame_w: i32,
+    frame_h: i32,
+    transform: i32,
+) -> (i32, i32, i32, i32) {
+    match transform {
+        TRANS_NONE => (cx, cy, cw, ch),
+        TRANS_MIRROR_ROT180 => (cx, frame_h - cy - ch, cw, ch),
+        TRANS_MIRROR => (frame_w - cx - cw, cy, cw, ch),
+        TRANS_ROT180 => (frame_w - cx - cw, frame_h - cy - ch, cw, ch),
+        TRANS_MIRROR_ROT270 => (cy, cx, ch, cw),
+        TRANS_ROT90 => (frame_h - cy - ch, cx, ch, cw),
+        TRANS_ROT270 => (cy, frame_w - cx - cw, ch, cw),
+        TRANS_MIRROR_ROT90 => (frame_h - cy - ch, frame_w - cx - cw, ch, cw),
+        _ => (cx, cy, cw, ch),
+    }
+}
+
+/// Maps a pixel `(local_x, local_y)` in the transformed sprite bounding box back to
+/// `(u_x, u_y)` in untransformed `frame_w × frame_h` coordinates.
+#[inline]
+pub fn inverse_transform_pixel(
+    local_x: i32,
+    local_y: i32,
+    frame_w: i32,
+    frame_h: i32,
+    transform: i32,
+) -> (i32, i32) {
+    match transform {
+        TRANS_NONE => (local_x, local_y),
+        TRANS_MIRROR_ROT180 => (local_x, frame_h - 1 - local_y),
+        TRANS_MIRROR => (frame_w - 1 - local_x, local_y),
+        TRANS_ROT180 => (frame_w - 1 - local_x, frame_h - 1 - local_y),
+        TRANS_MIRROR_ROT270 => (local_y, local_x),
+        TRANS_ROT90 => (local_y, frame_h - 1 - local_x),
+        TRANS_ROT270 => (frame_w - 1 - local_y, local_x),
+        TRANS_MIRROR_ROT90 => (frame_w - 1 - local_y, frame_h - 1 - local_x),
+        _ => (local_x, local_y),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Sprite {
     pub image: Image,
@@ -77,22 +159,13 @@ impl Sprite {
     }
 
     pub fn set_ref_pixel_position(&mut self, target_x: i32, target_y: i32) {
-        let fw = self.frame_w;
-        let fh = self.frame_h;
-        let ref_x = self.ref_x;
-        let ref_y = self.ref_y;
-
-        let (dx, dy) = match self.transform {
-            TRANS_NONE => (ref_x, ref_y),
-            TRANS_MIRROR_ROT180 => (ref_x, fh - 1 - ref_y),
-            TRANS_MIRROR => (fw - 1 - ref_x, ref_y),
-            TRANS_ROT180 => (fw - 1 - ref_x, fh - 1 - ref_y),
-            TRANS_MIRROR_ROT270 => (ref_y, ref_x),
-            TRANS_ROT90 => (fh - 1 - ref_y, ref_x),
-            TRANS_ROT270 => (ref_y, fw - 1 - ref_x),
-            TRANS_MIRROR_ROT90 => (fh - 1 - ref_y, fw - 1 - ref_x),
-            _ => (ref_x, ref_y),
-        };
+        let (dx, dy) = ref_pixel_displacement(
+            self.ref_x,
+            self.ref_y,
+            self.frame_w,
+            self.frame_h,
+            self.transform,
+        );
 
         self.x = target_x - dx;
         self.y = target_y - dy;
@@ -102,27 +175,20 @@ impl Sprite {
         if self.transform == new_transform {
             return;
         }
-        let fw = self.frame_w;
-        let fh = self.frame_h;
-        let ref_x = self.ref_x;
-        let ref_y = self.ref_y;
-
-        let calc_d = |t: i32| -> (i32, i32) {
-            match t {
-                TRANS_NONE => (ref_x, ref_y),
-                TRANS_MIRROR_ROT180 => (ref_x, fh - 1 - ref_y),
-                TRANS_MIRROR => (fw - 1 - ref_x, ref_y),
-                TRANS_ROT180 => (fw - 1 - ref_x, fh - 1 - ref_y),
-                TRANS_MIRROR_ROT270 => (ref_y, ref_x),
-                TRANS_ROT90 => (fh - 1 - ref_y, ref_x),
-                TRANS_ROT270 => (ref_y, fw - 1 - ref_x),
-                TRANS_MIRROR_ROT90 => (fh - 1 - ref_y, fw - 1 - ref_x),
-                _ => (ref_x, ref_y),
-            }
-        };
-
-        let (dx_old, dy_old) = calc_d(self.transform);
-        let (dx_new, dy_new) = calc_d(new_transform);
+        let (dx_old, dy_old) = ref_pixel_displacement(
+            self.ref_x,
+            self.ref_y,
+            self.frame_w,
+            self.frame_h,
+            self.transform,
+        );
+        let (dx_new, dy_new) = ref_pixel_displacement(
+            self.ref_x,
+            self.ref_y,
+            self.frame_w,
+            self.frame_h,
+            new_transform,
+        );
 
         self.x += dx_old - dx_new;
         self.y += dy_old - dy_new;
@@ -135,12 +201,7 @@ impl Sprite {
     }
 
     pub fn get_transformed_bounds(&self) -> (i32, i32, i32, i32) {
-        let (w, h) = match self.transform {
-            TRANS_ROT90 | TRANS_ROT270 | TRANS_MIRROR_ROT90 | TRANS_MIRROR_ROT270 => {
-                (self.frame_h, self.frame_w)
-            }
-            _ => (self.frame_w, self.frame_h),
-        };
+        let (w, h) = transformed_dimensions(self.frame_w, self.frame_h, self.transform);
         (self.x, self.y, w, h)
     }
 
@@ -189,18 +250,13 @@ impl Sprite {
             return 0;
         }
 
-        // Map (local_x, local_y) in transformed bounding box back to (u_x, u_y) in untransformed frame coordinates
-        let (u_x, u_y) = match self.transform {
-            TRANS_NONE => (local_x, local_y),
-            TRANS_MIRROR_ROT180 => (local_x, self.frame_h - 1 - local_y),
-            TRANS_MIRROR => (self.frame_w - 1 - local_x, local_y),
-            TRANS_ROT180 => (self.frame_w - 1 - local_x, self.frame_h - 1 - local_y),
-            TRANS_MIRROR_ROT270 => (local_y, local_x),
-            TRANS_ROT90 => (local_y, self.frame_h - 1 - local_x),
-            TRANS_ROT270 => (self.frame_w - 1 - local_y, local_x),
-            TRANS_MIRROR_ROT90 => (self.frame_w - 1 - local_y, self.frame_h - 1 - local_x),
-            _ => (local_x, local_y),
-        };
+        let (u_x, u_y) = inverse_transform_pixel(
+            local_x,
+            local_y,
+            self.frame_w,
+            self.frame_h,
+            self.transform,
+        );
 
         let frame_num = self.get_raw_frame();
         let frame_col = (frame_num as i32) % self.cols;
@@ -241,5 +297,55 @@ impl Sprite {
             self.y,
             0,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sprite_transform_math_roundtrips_and_matches_collision_rect_all_8_transforms() {
+        let fw = 4;
+        let fh = 6;
+        for t in 0..=7 {
+            let (tw, th) = transformed_dimensions(fw, fh, t);
+            if matches!(t, 4..=7) {
+                assert_eq!((tw, th), (fh, fw));
+            } else {
+                assert_eq!((tw, th), (fw, fh));
+            }
+
+            for y in 0..fh {
+                for x in 0..fw {
+                    let (dx, dy) = ref_pixel_displacement(x, y, fw, fh, t);
+                    assert!(dx >= 0 && dx < tw && dy >= 0 && dy < th);
+                    let (ux, uy) = inverse_transform_pixel(dx, dy, fw, fh, t);
+                    assert_eq!((ux, uy), (x, y), "roundtrip failed for transform {t}");
+                }
+            }
+
+            // Collision sub-rect (1, 2, 2, 3) must match bounding box of transformed points
+            let (cx, cy, cw, ch) = (1, 2, 2, 3);
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for y in cy..cy + ch {
+                for x in cx..cx + cw {
+                    let (tx, ty) = ref_pixel_displacement(x, y, fw, fh, t);
+                    min_x = min_x.min(tx);
+                    min_y = min_y.min(ty);
+                    max_x = max_x.max(tx);
+                    max_y = max_y.max(ty);
+                }
+            }
+            let rect = transform_collision_rect(cx, cy, cw, ch, fw, fh, t);
+            assert_eq!(
+                rect,
+                (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1),
+                "collision rect mismatch for transform {t}"
+            );
+        }
     }
 }

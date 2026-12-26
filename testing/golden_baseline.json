@@ -7,7 +7,7 @@
   "total_roms": 36,
   "baselines": {
     "bounce_tales": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/bounce_tales.jar",
+      "jar_path": "web/bounce_tales.jar",
       "category": "2d_platformer",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -22,7 +22,7 @@
       "final_frame_hash": 2647946503737696983
     },
     "prince_sands": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/prince_sands.jar",
+      "jar_path": "web/prince_sands.jar",
       "category": "2d_action",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -37,7 +37,7 @@
       "final_frame_hash": 18311497321878158984
     },
     "castlevania": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/castlevania.jar",
+      "jar_path": "web/castlevania.jar",
       "category": "2d_action",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",
@@ -52,7 +52,7 @@
       "final_frame_hash": 4840875830176308005
     },
     "gravity_defied": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/gravity_defied.jar",
+      "jar_path": "web/gravity_defied.jar",
       "category": "2d_physics",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",
@@ -67,7 +67,7 @@
       "final_frame_hash": 3973647557353523906
     },
     "cyberpunk": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/cyberpunk.jar",
+      "jar_path": "web/cyberpunk.jar",
       "category": "nokia_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -82,7 +82,7 @@
       "final_frame_hash": 12774179855431259574
     },
     "doom_rpg": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/doom_rpg.jar",
+      "jar_path": "web/doom_rpg.jar",
       "category": "3d_raycast_rms",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -97,7 +97,7 @@
       "final_frame_hash": 7896061867387180449
     },
     "heroes_lore": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/heroes_lore.jar",
+      "jar_path": "web/heroes_lore.jar",
       "category": "rpg_rms",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "SilentAudio",
@@ -112,7 +112,7 @@
       "final_frame_hash": 7528108667373080337
     },
     "allods": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/allods.jar",
+      "jar_path": "web/allods.jar",
       "category": "nokia_rpg",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -127,7 +127,7 @@
       "final_frame_hash": 9309207190026127392
     },
     "spyro": {
-      "jar_path": "/Users/foolvan/Desktop/Rust_j2me_emulator/web/spyro.jar",
+      "jar_path": "web/spyro.jar",
       "category": "2d_platformer",
       "verdict": "HARD_ANOMALY",
       "failure_class": "WallTimeout",
@@ -142,7 +142,7 @@
       "final_frame_hash": 0
     },
     "BrickBubbleRev": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BrickBubbleRev.jar",
+      "jar_path": "Games/BrickBubbleRev.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -157,7 +157,7 @@
       "final_frame_hash": 7546644218293106553
     },
     "HeroesLore-320x240": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/HeroesLore-320x240.jar",
+      "jar_path": "Games/HeroesLore-320x240.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -172,7 +172,7 @@
       "final_frame_hash": 13723216581215197904
     },
     "LOC": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LOC.jar",
+      "jar_path": "Games/LOC.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -187,7 +187,7 @@
       "final_frame_hash": 10050055324531824275
     },
     "FlynnsAdventures-DE-176": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FlynnsAdventures-DE-176.jar",
+      "jar_path": "Games/FlynnsAdventures-DE-176.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -202,7 +202,7 @@
       "final_frame_hash": 13238371702240733539
     },
     "CaliforniaCircus": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CaliforniaCircus.jar",
+      "jar_path": "Games/CaliforniaCircus.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -217,7 +217,7 @@
       "final_frame_hash": 955715047856066032
     },
     "3DCrystal": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/3DCrystal.jar",
+      "jar_path": "Games/3DCrystal.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -232,7 +232,7 @@
       "final_frame_hash": 5695377939193099205
     },
     "StarWarsBattleForTheRepublic-240": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/StarWarsBattleForTheRepublic-240.jar",
+      "jar_path": "Games/StarWarsBattleForTheRepublic-240.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -247,7 +247,7 @@
       "final_frame_hash": 1844584973159861775
     },
     "CreepIs": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CreepIs.jar",
+      "jar_path": "Games/CreepIs.jar",
       "category": "golden100_audio",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -262,7 +262,7 @@
       "final_frame_hash": 3714296074767224953
     },
     "LegendOfChiyanHeroicSoul-240": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/LegendOfChiyanHeroicSoul-240.jar",
+      "jar_path": "Games/LegendOfChiyanHeroicSoul-240.jar",
       "category": "golden100_audio",
       "verdict": "HARD_ANOMALY",
       "failure_class": "WallTimeout",
@@ -277,7 +277,7 @@
       "final_frame_hash": 0
     },
     "Mr.RacoonsTightropeAct": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mr.RacoonsTightropeAct.jar",
+      "jar_path": "Games/Mr.RacoonsTightropeAct.jar",
       "category": "golden100_audio",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",
@@ -292,7 +292,7 @@
       "final_frame_hash": 11984570233658929723
     },
     "BecherCave-cz-se": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BecherCave-cz-se.jar",
+      "jar_path": "Games/BecherCave-cz-se.jar",
       "category": "golden100_gameplay",
       "verdict": "HARD_ANOMALY",
       "failure_class": "FatalGuestException",
@@ -307,7 +307,7 @@
       "final_frame_hash": 11734909998977550711
     },
     "Argon-240": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Argon-240.jar",
+      "jar_path": "Games/Argon-240.jar",
       "category": "golden100_gameplay",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",
@@ -322,7 +322,7 @@
       "final_frame_hash": 5866647718099119288
     },
     "BabeWatch": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BabeWatch.jar",
+      "jar_path": "Games/BabeWatch.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -337,7 +337,7 @@
       "final_frame_hash": 3000704091740742359
     },
     "BunnyShot-240": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/BunnyShot-240.jar",
+      "jar_path": "Games/BunnyShot-240.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -352,7 +352,7 @@
       "final_frame_hash": 794855068534441343
     },
     "CasinoWar": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/CasinoWar.jar",
+      "jar_path": "Games/CasinoWar.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "SilentAudio",
@@ -367,7 +367,7 @@
       "final_frame_hash": 4761521072628807080
     },
     "Chuzzle-N5200-160": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Chuzzle-N5200-160.jar",
+      "jar_path": "Games/Chuzzle-N5200-160.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -382,7 +382,7 @@
       "final_frame_hash": 11872913194540962417
     },
     "DiamondRush-240-v1.0.3": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DiamondRush-240-v1.0.3.jar",
+      "jar_path": "Games/DiamondRush-240-v1.0.3.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -397,7 +397,7 @@
       "final_frame_hash": 12727821735864800859
     },
     "DominateDeluxe": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/DominateDeluxe.jar",
+      "jar_path": "Games/DominateDeluxe.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "SilentAudio",
@@ -412,7 +412,7 @@
       "final_frame_hash": 9664808389255406819
     },
     "FruitFactory2": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/FruitFactory2.jar",
+      "jar_path": "Games/FruitFactory2.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -427,7 +427,7 @@
       "final_frame_hash": 17230567031452609135
     },
     "Heroesof3Kingdoms": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Heroesof3Kingdoms.jar",
+      "jar_path": "Games/Heroesof3Kingdoms.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -442,7 +442,7 @@
       "final_frame_hash": 1246536586001910254
     },
     "JWeichiango": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/JWeichiango.jar",
+      "jar_path": "Games/JWeichiango.jar",
       "category": "golden100_gameplay",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",
@@ -457,7 +457,7 @@
       "final_frame_hash": 9423604039489835372
     },
     "M-Type-1.0": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/M-Type-1.0.jar",
+      "jar_path": "Games/M-Type-1.0.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -472,7 +472,7 @@
       "final_frame_hash": 5023338826573430145
     },
     "Mina3": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Mina3.jar",
+      "jar_path": "Games/Mina3.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -487,7 +487,7 @@
       "final_frame_hash": 3762029502716266401
     },
     "MonstersvsAliens": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/MonstersvsAliens.jar",
+      "jar_path": "Games/MonstersvsAliens.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "SilentAudio",
@@ -502,7 +502,7 @@
       "final_frame_hash": 10719749775132000177
     },
     "Pioo": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/Pioo.jar",
+      "jar_path": "Games/Pioo.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -517,7 +517,7 @@
       "final_frame_hash": 17434755973514368045
     },
     "RealFootball2008": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealFootball2008.jar",
+      "jar_path": "Games/RealFootball2008.jar",
       "category": "golden100_gameplay",
       "verdict": "FULL_GAMEPLAY_PASS",
       "failure_class": "Pass",
@@ -532,7 +532,7 @@
       "final_frame_hash": 7089298801703316547
     },
     "RealMadridFootball2010": {
-      "jar_path": "/Users/foolvan/Desktop/j2me_market/roms/Games/RealMadridFootball2010.jar",
+      "jar_path": "Games/RealMadridFootball2010.jar",
       "category": "golden100_gameplay",
       "verdict": "MENU_REACHED_PASS",
       "failure_class": "Pass",

@@ -6,6 +6,25 @@ use j2me_core::heap::object::{ArrayData, Heap, ObjectData, ObjectId};
 use j2me_core::heap::value::JavaValue;
 
 impl NativeBridge {
+    /// Returns the backing `java.lang.String` of a `StringBuffer`/`StringBuilder` and marks
+    /// `shared = 1` (copy-on-write) so any subsequent mutation allocates a fresh string instead
+    /// of mutating the already-returned immutable `String`.
+    #[inline(always)]
+    pub(in crate::bridge) fn string_buffer_to_string(
+        heap: &mut Heap,
+        r_id: ObjectId,
+    ) -> ObjectId {
+        if let Some(sid) = heap.get_field(r_id, "str").as_object().ok().flatten() {
+            heap.set_field(r_id, "shared", JavaValue::Int(1));
+            sid
+        } else {
+            let sid = heap.alloc_string("");
+            heap.set_field(r_id, "str", JavaValue::Object(Some(sid)));
+            heap.set_field(r_id, "shared", JavaValue::Int(1));
+            sid
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::bridge) fn dispatch_inline_lang(
@@ -72,10 +91,8 @@ impl NativeBridge {
                         return Some(Ok(None));
                     }
                     "toString" => {
-                        if let Some(sid) = heap.get_field(r_id, "str").as_object().ok().flatten() {
-                            heap.set_field(r_id, "shared", JavaValue::Int(1));
-                            return Some(Ok(Some(JavaValue::Object(Some(sid)))));
-                        }
+                        let sid = Self::string_buffer_to_string(heap, r_id);
+                        return Some(Ok(Some(JavaValue::Object(Some(sid)))));
                     }
                     "length" => {
                         let sid = heap.get_field(r_id, "str").as_object().ok().flatten();

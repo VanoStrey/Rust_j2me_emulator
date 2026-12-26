@@ -57,6 +57,12 @@ impl TimerManager {
             .sum()
     }
 
+    pub fn has_active(&self) -> bool {
+        self.timers
+            .values()
+            .any(|t| !t.cancelled && t.tasks.iter().any(|tk| tk.state == TaskState::Scheduled))
+    }
+
     pub fn schedule(
         &mut self,
         timer_id: ObjectId,
@@ -227,7 +233,11 @@ impl TimerManager {
                             task.next_execution_time =
                                 task.next_execution_time.saturating_add(task.period);
                             // Avoid infinite overdue catch-up storms if paused for too long
-                            if task.next_execution_time + task.period * 10 < current_time_ms {
+                            if task
+                                .next_execution_time
+                                .saturating_add(task.period.saturating_mul(10))
+                                < current_time_ms
+                            {
                                 task.next_execution_time =
                                     current_time_ms.saturating_add(task.period);
                             }
@@ -300,10 +310,24 @@ mod tests {
         let task1 = ObjectId(10);
         let task2 = ObjectId(11);
 
+        assert!(!mgr.has_active());
         mgr.schedule(timer, task1, 100, None, false, 0).unwrap();
         mgr.schedule(timer, task2, 100, None, false, 0).unwrap();
+        assert!(mgr.has_active());
 
         mgr.cancel_timer(timer);
+        assert!(!mgr.has_active());
         assert_eq!(mgr.advance(150), vec![]);
+    }
+
+    #[test]
+    fn fixed_rate_huge_period_does_not_overflow() {
+        let mut mgr = TimerManager::new();
+        let timer = ObjectId(1);
+        let task = ObjectId(10);
+        mgr.schedule(timer, task, 0, Some(u64::MAX / 2), true, 100)
+            .unwrap();
+        let ready = mgr.advance(100);
+        assert_eq!(ready, vec![task]);
     }
 }

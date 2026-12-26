@@ -55,7 +55,9 @@ pub(super) fn m3g_link_parsed_records(
                     }
                 }
                 if matches!(*otype, 5 | 9 | 12 | 14 | 15 | 16 | 17 | 18 | 22) {
-                    if let Some(mat) = m3g_parse_transformable(data) {
+                    if let Some(comp) = m3g_parse_transformable(data) {
+                        let mat = comp.composite_mat4();
+                        context.m3g_transform_components.insert(oid, comp);
                         context.m3g_transforms.insert(oid, mat);
                     }
                 }
@@ -469,7 +471,6 @@ pub(super) fn m3g_link_parsed_records(
                                 .and_then(|i| resolve_m3g_ref(i, &all_stream_objs, &mut referenced))
                             {
                                 heap.set_field(oid, "keyframeSequence", JavaValue::Object(Some(ks)));
-                                heap.set_field(oid, "sequence", JavaValue::Object(Some(ks)));
                             }
                             if let Some(ac) = read_u32_le(data, off + 4)
                                 .and_then(|i| resolve_m3g_ref(i, &all_stream_objs, &mut referenced))

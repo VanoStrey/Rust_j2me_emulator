@@ -1,6 +1,7 @@
 use super::midi::{MidiSequence, MidiSynthesizer};
 use super::wav::WavDecoder;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub const STATE_UNREALIZED: i32 = 100;
 pub const STATE_REALIZED: i32 = 200;
@@ -217,12 +218,24 @@ impl AudioRingBuffer {
     }
 }
 
+/// Computes a deterministic 64-bit FNV-1a hash of raw media payload bytes.
+pub fn compute_media_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 pub struct Player {
     pub id: i32,
     pub state: i32,
     pub content_type: String,
     pub volume: i32,
-    pub media_data: Vec<u8>,
+    pub media_data: Arc<Vec<u8>>,
+    pub media_source_jar_path: Option<String>,
+    pub media_hash: u64,
     pub loop_count: i32,
     pub sample_rate: u32,
     pub wav_decoder: Option<WavDecoder>,
@@ -231,7 +244,17 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(id: i32, content_type: &str, media_data: Vec<u8>, sample_rate: u32) -> Self {
+    /// Computes a deterministic 64-bit FNV-1a hash of raw media payload bytes.
+    #[inline]
+    pub fn compute_media_hash(bytes: &[u8]) -> u64 {
+        compute_media_hash(bytes)
+    }
+
+    fn decode_media(
+        content_type: &str,
+        media_data: &[u8],
+        sample_rate: u32,
+    ) -> (Option<MidiSynthesizer>, Option<WavDecoder>) {
         let ct_lower = content_type.to_ascii_lowercase();
         let is_rmid = media_data.len() >= 12
             && &media_data[0..4] == b"RIFF"
@@ -248,21 +271,25 @@ impl Player {
         let is_tone_seq = ct_lower.contains("tone-seq") || ct_lower.contains("tone_seq");
         let is_nokia_ott = ct_lower.contains("nokia-ott")
             || ct_lower.contains("ringing-tone")
-            || (media_data.len() >= 3 && media_data[0] == 0x02 && media_data[1] == 0x4A && media_data[2] == 0x3A);
+            || (media_data.len() >= 3
+                && media_data[0] == 0x02
+                && media_data[1] == 0x4A
+                && media_data[2] == 0x3A);
         let is_au = ct_lower.contains("audio/basic")
             || ct_lower.contains("audio/au")
             || (media_data.len() >= 4 && &media_data[0..4] == b".snd");
         let is_wav = !is_rmid
-            && (ct_lower.contains("wav") || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF"));
-        let is_amr =
-            ct_lower.contains("amr") || (media_data.len() >= 6 && &media_data[0..6] == b"#!AMR\n");
+            && (ct_lower.contains("wav")
+                || (media_data.len() >= 4 && &media_data[0..4] == b"RIFF"));
+        let is_amr = ct_lower.contains("amr")
+            || (media_data.len() >= 6 && &media_data[0..6] == b"#!AMR\n");
         let is_mp3 = ct_lower.contains("mp3")
             || ct_lower.contains("mpeg")
             || (media_data.len() >= 3 && &media_data[0..3] == b"ID3")
             || (media_data.len() >= 2 && media_data[0] == 0xFF && (media_data[1] & 0xE0) == 0xE0);
 
         let midi_synth = if is_midi {
-            match MidiSequence::parse(&media_data) {
+            match MidiSequence::parse(media_data) {
                 Ok(seq) => Some(MidiSynthesizer::new(seq, sample_rate)),
                 Err(_) => None,
             }
@@ -276,29 +303,42 @@ impl Player {
             let signed: Vec<i8> = media_data.iter().map(|&b| b as i8).collect();
             WavDecoder::parse_tone_sequence(&signed, sample_rate).ok()
         } else if is_nokia_ott {
-            WavDecoder::parse_nokia_ott(&media_data, sample_rate).ok()
+            WavDecoder::parse_nokia_ott(media_data, sample_rate).ok()
         } else if is_au {
-            WavDecoder::parse_au(&media_data, sample_rate).ok()
+            WavDecoder::parse_au(media_data, sample_rate).ok()
         } else if is_smaf {
-            WavDecoder::parse_smaf(&media_data, sample_rate).ok()
+            WavDecoder::parse_smaf(media_data, sample_rate).ok()
         } else if is_wav {
-            WavDecoder::parse(&media_data, sample_rate).ok()
+            WavDecoder::parse(media_data, sample_rate).ok()
         } else if is_amr {
-            WavDecoder::parse_amr(&media_data, sample_rate).ok()
+            WavDecoder::parse_amr(media_data, sample_rate).ok()
         } else if is_mp3 {
-            WavDecoder::parse_mp3(&media_data, sample_rate).ok()
+            WavDecoder::parse_mp3(media_data, sample_rate).ok()
         } else if !media_data.is_empty() {
             // Best-effort probe for unlabeled audio streams
-            WavDecoder::parse(&media_data, sample_rate)
-                .or_else(|_| WavDecoder::parse_au(&media_data, sample_rate))
-                .or_else(|_| WavDecoder::parse_amr(&media_data, sample_rate))
-                .or_else(|_| WavDecoder::parse_mp3(&media_data, sample_rate))
-                .or_else(|_| WavDecoder::parse_smaf(&media_data, sample_rate))
-                .or_else(|_| WavDecoder::parse_nokia_ott(&media_data, sample_rate))
+            WavDecoder::parse(media_data, sample_rate)
+                .or_else(|_| WavDecoder::parse_au(media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_amr(media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_mp3(media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_smaf(media_data, sample_rate))
+                .or_else(|_| WavDecoder::parse_nokia_ott(media_data, sample_rate))
                 .ok()
         } else {
             None
         };
+
+        (midi_synth, wav_decoder)
+    }
+
+    pub fn new(
+        id: i32,
+        content_type: &str,
+        media_data: impl Into<Arc<Vec<u8>>>,
+        sample_rate: u32,
+    ) -> Self {
+        let media_data: Arc<Vec<u8>> = media_data.into();
+        let media_hash = Self::compute_media_hash(&media_data);
+        let (midi_synth, wav_decoder) = Self::decode_media(content_type, &media_data, sample_rate);
 
         Self {
             id,
@@ -306,11 +346,106 @@ impl Player {
             content_type: content_type.to_string(),
             volume: 100,
             media_data,
+            media_source_jar_path: None,
+            media_hash,
             loop_count: 1,
             sample_rate,
             wav_decoder,
             wav_play_head: 0,
             midi_synth,
+        }
+    }
+
+    /// Updates the player's output sample rate, performing a one-shot PCM re-decode or
+    /// resample when the rate changes and rescaling `wav_play_head` proportionally.
+    pub fn set_sample_rate(&mut self, sr: u32) {
+        let target_sr = if sr == 0 {
+            44_100
+        } else {
+            sr.clamp(8_000, 192_000)
+        };
+        if target_sr == self.sample_rate {
+            if let Some(ref mut synth) = self.midi_synth {
+                synth.sample_rate = target_sr;
+            }
+            return;
+        }
+        let old_sr = self.sample_rate.max(1);
+        self.sample_rate = target_sr;
+        if let Some(ref mut synth) = self.midi_synth {
+            synth.sample_rate = target_sr;
+        }
+        if let Some(ref mut wav) = self.wav_decoder {
+            let old_head = self.wav_play_head;
+            let old_len = wav.samples.len();
+            let redecoded = if !self.media_data.is_empty() {
+                Self::decode_media(&self.content_type, &self.media_data, target_sr).1
+            } else {
+                None
+            };
+            if let Some(dec) = redecoded {
+                *wav = dec;
+            } else if !wav.samples.is_empty() {
+                let src_sr = if wav.sample_rate > 0 {
+                    wav.sample_rate
+                } else {
+                    old_sr
+                };
+                wav.samples = WavDecoder::resample(&wav.samples, src_sr, target_sr);
+                wav.sample_rate = target_sr;
+            } else {
+                wav.sample_rate = target_sr;
+            }
+            let new_len = wav.samples.len();
+            if old_len > 0 && old_head >= old_len {
+                self.wav_play_head = new_len;
+            } else {
+                let scaled = ((old_head as f64) * (target_sr as f64) / (old_sr as f64)).round();
+                let scaled_idx = if scaled.is_finite() && scaled > 0.0 {
+                    scaled as usize
+                } else {
+                    0
+                };
+                self.wav_play_head = scaled_idx.min(new_len);
+            }
+        }
+    }
+
+    /// Restores saved playback state, volume, loop count, and playhead position
+    /// (e.g., on `J2SS` save-state import) without rewinding `wav_play_head` to 0.
+    pub fn restore_playback(
+        &mut self,
+        state: i32,
+        volume: i32,
+        loop_count: i32,
+        media_time_ms: i64,
+    ) {
+        self.set_volume(volume);
+        self.set_loop_count(loop_count);
+        self.state = match state {
+            STATE_CLOSED | STATE_UNREALIZED | STATE_REALIZED | STATE_PREFETCHED | STATE_STARTED => {
+                state
+            }
+            _ => STATE_UNREALIZED,
+        };
+
+        if self.state == STATE_CLOSED {
+            if let Some(ref mut synth) = self.midi_synth {
+                synth.stop();
+            }
+            return;
+        }
+
+        let _ = self.set_media_time(media_time_ms.max(0));
+
+        if let Some(ref mut synth) = self.midi_synth {
+            synth.loop_count = self.loop_count;
+            synth.volume = self.volume;
+            if self.state == STATE_STARTED {
+                synth.start();
+            } else {
+                synth.stop();
+            }
         }
     }
 
@@ -328,6 +463,9 @@ impl Player {
     }
 
     pub fn start(&mut self, _audio: &mut AudioRingBuffer) {
+        if self.state == STATE_CLOSED {
+            return;
+        }
         self.prefetch();
         self.state = STATE_STARTED;
 
@@ -382,6 +520,41 @@ impl Player {
         if let Some(ref mut synth) = self.midi_synth {
             synth.volume = self.volume;
         }
+    }
+
+    /// Current playback position in microseconds (JSR-135 MMAPI time unit).
+    pub fn media_time_us(&self) -> i64 {
+        if let Some(ref synth) = self.midi_synth {
+            return synth.media_time_us();
+        }
+        if let Some(ref wav) = self.wav_decoder {
+            if wav.samples.is_empty() || self.sample_rate == 0 {
+                return 0;
+            }
+            return ((self.wav_play_head as f64 / self.sample_rate as f64) * 1_000_000.0) as i64;
+        }
+        0
+    }
+
+    /// Seeks to `us` microseconds, clamped to the clip length, and returns the
+    /// position the player actually landed on in microseconds (JSR-135 `setMediaTime`).
+    pub fn set_media_time_us(&mut self, us: i64) -> i64 {
+        let us = us.max(0);
+
+        if let Some(ref mut synth) = self.midi_synth {
+            return synth.seek_us(us);
+        }
+
+        if let Some(ref wav) = self.wav_decoder {
+            if self.sample_rate == 0 {
+                return 0;
+            }
+            let index = ((us as f64 / 1_000_000.0) * self.sample_rate as f64) as usize;
+            self.wav_play_head = index.min(wav.samples.len());
+            return self.media_time_us();
+        }
+
+        0
     }
 
     /// Current playback position in milliseconds.
@@ -470,42 +643,53 @@ impl Player {
                 self.state = STATE_PREFETCHED;
             }
         } else if let Some(ref wav) = self.wav_decoder {
-            let vol = self.volume.clamp(0, 100) as f32 / 100.0;
-            let available = wav.samples.len().saturating_sub(self.wav_play_head);
-            let chunk_size = count.min(available);
             let total_len = wav.samples.len();
-            let fade_len = ((self.sample_rate as f32 * 0.0025).round() as usize).clamp(8, (total_len / 4).max(8));
-
-            dest.reserve(chunk_size);
-            for i in 0..chunk_size {
-                let current_idx = self.wav_play_head + i;
-                let mut s = wav.samples[current_idx];
-
-                // Smooth loop boundary crossfade and end-of-clip fade-out to prevent pops
-                if total_len > fade_len * 2 && current_idx + fade_len >= total_len {
-                    let remaining = total_len - 1 - current_idx;
-                    let fade = remaining as f32 / fade_len as f32;
-                    if self.loop_count < 0 || self.loop_count > 1 {
-                        let start_idx = fade_len.saturating_sub(remaining);
-                        let start_s = if start_idx < wav.samples.len() { wav.samples[start_idx] } else { 0.0 };
-                        s = s * fade + start_s * (1.0 - fade);
-                    } else {
-                        s *= fade;
-                    }
-                }
-
-                dest.push(s * vol);
+            if total_len == 0 {
+                self.state = STATE_PREFETCHED;
+                return;
             }
-            self.wav_play_head += chunk_size;
+            let vol = self.volume.clamp(0, 100) as f32 / 100.0;
+            let fade_len = ((self.sample_rate as f32 * 0.0025).round() as usize)
+                .clamp(8, (total_len / 4).max(8));
 
-            if self.wav_play_head >= wav.samples.len() {
-                if self.loop_count < 0 || self.loop_count > 1 {
-                    if self.loop_count > 1 {
-                        self.loop_count -= 1;
+            dest.reserve(count);
+            let mut remaining = count;
+            while remaining > 0 {
+                let available = total_len.saturating_sub(self.wav_play_head);
+                let chunk_size = remaining.min(available);
+
+                for i in 0..chunk_size {
+                    let current_idx = self.wav_play_head + i;
+                    let mut s = wav.samples[current_idx];
+
+                    // Smooth loop boundary crossfade and end-of-clip fade-out to prevent pops
+                    if total_len > fade_len * 2 && current_idx + fade_len >= total_len {
+                        let rem_tail = total_len - 1 - current_idx;
+                        let fade = rem_tail as f32 / fade_len as f32;
+                        if self.loop_count < 0 || self.loop_count > 1 {
+                            let start_idx = fade_len.saturating_sub(rem_tail);
+                            let start_s = wav.samples.get(start_idx).copied().unwrap_or(0.0);
+                            s = s * fade + start_s * (1.0 - fade);
+                        } else {
+                            s *= fade;
+                        }
                     }
-                    self.wav_play_head = 0;
-                } else {
-                    self.state = STATE_PREFETCHED;
+
+                    dest.push(s * vol);
+                }
+                self.wav_play_head += chunk_size;
+                remaining -= chunk_size;
+
+                if self.wav_play_head >= total_len {
+                    if self.loop_count < 0 || self.loop_count > 1 {
+                        if self.loop_count > 1 {
+                            self.loop_count -= 1;
+                        }
+                        self.wav_play_head = 0;
+                    } else {
+                        self.state = STATE_PREFETCHED;
+                        break;
+                    }
                 }
             }
         }
@@ -889,5 +1073,61 @@ mod tests {
         wav.advance_silent(500);
         assert_eq!(wav.state, STATE_PREFETCHED);
         assert_eq!(audio.len(), 0);
+    }
+
+    #[test]
+    fn closed_player_cannot_be_restarted() {
+        let mut player = wav_player();
+        let mut audio = AudioRingBuffer::new(8000);
+        player.close();
+        assert_eq!(player.state, STATE_CLOSED);
+        player.start(&mut audio);
+        assert_eq!(player.state, STATE_CLOSED, "start() on STATE_CLOSED must be a no-op");
+    }
+
+    #[test]
+    fn short_looping_wav_fills_full_chunk_without_gap() {
+        let mut player = Player::new(1, "audio/x-wav", wav_bytes(8000, 16, 0.5), 8000);
+        player.set_loop_count(-1);
+        let mut audio = AudioRingBuffer::new(8000);
+        player.start(&mut audio);
+
+        let mut out = Vec::new();
+        player.render_audio_samples(100, &mut out);
+        assert_eq!(out.len(), 100, "looping short WAV must fill full requested sample count");
+        assert_eq!(player.wav_play_head, 100 % 16);
+        assert_eq!(player.state, STATE_STARTED);
+    }
+
+    #[test]
+    fn media_time_us_set_sample_rate_and_restore_playback() {
+        let mut player = wav_player(); // 800 samples @ 8000 Hz = 100 ms = 100_000 us
+        let mut audio = AudioRingBuffer::new(8000);
+        assert_ne!(player.media_hash, 0);
+        assert_eq!(player.media_hash, Player::compute_media_hash(&player.media_data));
+
+        player.start(&mut audio);
+        let landed_us = player.set_media_time_us(50_000);
+        assert_eq!(landed_us, 50_000);
+        assert_eq!(player.wav_play_head, 400);
+        assert_eq!(player.media_time_us(), 50_000);
+
+        // Resample to 16000 Hz: playhead should scale from 400 -> 800 (still 50_000 us)
+        player.set_sample_rate(16_000);
+        assert_eq!(player.sample_rate, 16_000);
+        assert_eq!(player.wav_play_head, 800);
+        assert!((player.media_time_us() - 50_000).abs() <= 100);
+
+        // Restore playback without rewinding to 0
+        let mut restored = wav_player();
+        restored.restore_playback(STATE_STARTED, 60, -1, 50);
+        assert_eq!(restored.state, STATE_STARTED);
+        assert_eq!(restored.volume, 60);
+        assert_eq!(restored.loop_count, -1);
+        assert_eq!(restored.wav_play_head, 400, "restore_playback must preserve seek position");
+
+        // Reusing an existing player during rewind to 0 ms must seek back to 0
+        restored.restore_playback(STATE_STARTED, 60, -1, 0);
+        assert_eq!(restored.wav_play_head, 0);
     }
 }

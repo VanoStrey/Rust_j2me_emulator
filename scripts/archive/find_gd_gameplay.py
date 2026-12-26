@@ -2,7 +2,7 @@ import subprocess
 import os
 import shutil
 
-jar_path = "/Users/foolvan/Desktop/j2me_market/roms/raw/gravity_defied.jar"
+jar_path = "../j2me_market/roms/raw/gravity_defied.jar"
 cli_path = "./target/release/j2me-cli"
 
 # We know at tick 210-450 the menu is visible.

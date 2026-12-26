@@ -121,6 +121,12 @@ impl WavDecoder {
         }
 
         let pcm_bytes = raw_data.ok_or_else(|| "WAV missing 'data' chunk".to_string())?;
+        let sample_rate = sample_rate.clamp(4_000, 192_000);
+        let target_rate = if target_sample_rate == 0 {
+            44_100
+        } else {
+            target_sample_rate.clamp(4_000, 192_000)
+        };
 
         // Decode raw bytes into source mono f32 samples
         let src_samples = Self::decode_pcm(
@@ -132,14 +138,19 @@ impl WavDecoder {
         )?;
 
         // Resample to target sample rate if needed
-        let resampled = if sample_rate != target_sample_rate && !src_samples.is_empty() {
-            Self::resample(&src_samples, sample_rate, target_sample_rate)
+        let resampled = if sample_rate != target_rate && !src_samples.is_empty() {
+            Self::resample(&src_samples, sample_rate, target_rate)
         } else {
-            src_samples
+            let max_samples = (target_rate as usize).saturating_mul(60);
+            if src_samples.len() > max_samples {
+                src_samples[..max_samples].to_vec()
+            } else {
+                src_samples
+            }
         };
 
         Ok(Self {
-            sample_rate: target_sample_rate,
+            sample_rate: target_rate,
             channels: 1,
             bits_per_sample: 16,
             samples: resampled,
@@ -181,10 +192,10 @@ impl WavDecoder {
 
         let mut out = Vec::new();
         let mut pos = 0usize;
-        while pos + ch * 4 <= data.len() {
-            let end = (pos + blk).min(data.len());
+        while pos.checked_add(ch * 4).is_some_and(|hdr_end| hdr_end <= data.len()) {
+            let end = pos.saturating_add(blk).min(data.len());
             let block = &data[pos..end];
-            pos += blk;
+            pos = pos.saturating_add(blk);
 
             if ch == 1 {
                 let mut predictor = i16::from_le_bytes([block[0], block[1]]) as i32;
@@ -377,7 +388,7 @@ impl WavDecoder {
         let data_offset = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
         let data_size = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
         let encoding = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
-        let sample_rate = u32::from_be_bytes([data[16], data[17], data[18], data[19]]).max(4000);
+        let sample_rate = u32::from_be_bytes([data[16], data[17], data[18], data[19]]).clamp(4_000, 192_000);
         let channels = u32::from_be_bytes([data[20], data[21], data[22], data[23]]).clamp(1, 2) as usize;
 
         if data_offset >= data.len() {
@@ -908,13 +919,21 @@ impl WavDecoder {
         })
     }
 
-    fn resample(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    pub fn resample(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
         if src.is_empty() || src_rate == 0 || dst_rate == 0 {
             return Vec::new();
         }
 
-        let ratio = src_rate as f64 / dst_rate as f64;
-        let dst_len = ((src.len() as f64) / ratio).ceil() as usize;
+        let clamped_src_rate = src_rate.clamp(4_000, 192_000);
+        let clamped_dst_rate = dst_rate.clamp(4_000, 192_000);
+        let ratio = clamped_src_rate as f64 / clamped_dst_rate as f64;
+        let max_dst_len = (clamped_dst_rate as usize).saturating_mul(60);
+        let raw_dst_len = ((src.len() as f64) / ratio).ceil();
+        let dst_len = if !raw_dst_len.is_finite() || raw_dst_len <= 0.0 {
+            0
+        } else {
+            (raw_dst_len.min(max_dst_len as f64)) as usize
+        };
         let mut out = Vec::with_capacity(dst_len);
 
         for i in 0..dst_len {
@@ -1382,5 +1401,20 @@ mod tests {
         let seq_rec: &[i8] = &[-2, 1, -5, 0, 60, 8, -7, 0, -6, 0, -7, 0];
         let rec = WavDecoder::parse_tone_sequence(seq_rec, 8000).expect("recursive block guard");
         assert!(!rec.samples.is_empty());
+    }
+
+    #[test]
+    fn clamps_malformed_sample_rate_and_caps_resample_length_to_60s() {
+        // Malformed WAV claiming sample_rate = 1 Hz must be clamped to 4000 Hz, not OOM.
+        let pcm = vec![0u8; 2 * 400]; // 400 frames
+        let wav = wav_file(1, 1, 1, 16, &pcm);
+        let dec = WavDecoder::parse(&wav, 44_100).expect("clamped wav");
+        // 400 frames @ 4000 Hz -> ~4410 frames @ 44100 Hz (not 17.6M frames!)
+        assert!(dec.samples.len() <= 5_000, "unexpected len {}", dec.samples.len());
+
+        // Direct resample cap: 120 seconds of 4000 Hz PCM upsampled to 8000 Hz must cap at 60s (480_000 samples).
+        let long_src = vec![0.25f32; 4_000 * 120];
+        let capped = WavDecoder::resample(&long_src, 4_000, 8_000);
+        assert_eq!(capped.len(), 8_000 * 60);
     }
 }

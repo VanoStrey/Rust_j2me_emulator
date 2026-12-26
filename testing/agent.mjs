@@ -13,7 +13,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const WEB_DIR = path.join(ROOT_DIR, 'web');
-const MARKET_DIR = '/Users/foolvan/Desktop/j2me_market';
+const MARKET_DIR = process.env.J2ME_MARKET_DIR || path.resolve(ROOT_DIR, '../j2me_market');
 const EXPERIMENTS_DIR = path.join(ROOT_DIR, 'experiments', 'bug_hunter_artifacts');
 
 if (!fs.existsSync(EXPERIMENTS_DIR)) {

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -30,6 +31,18 @@ VERDICT_RANK = {
     "LOAD_ERROR": 0,
     "PANIC": 0,
 }
+
+
+def _resolve_portable_jar(raw_path: str) -> str:
+    p = Path(raw_path)
+    if p.is_absolute() or p.exists():
+        return str(p.resolve())
+    roms_env = os.environ.get("J2ME_ROMS_DIR", "").strip()
+    roms_root = Path(roms_env) if roms_env else Path(os.environ.get("J2ME_MARKET_DIR", "../j2me_market")) / "roms"
+    cand = roms_root / p
+    if cand.exists():
+        return str(cand.resolve())
+    return str(p)
 
 
 def run_step(label: str, cmd: list[str]) -> tuple[bool, float, str]:
@@ -51,16 +64,25 @@ def compare_golden(baseline_path: Path, run_jsonl: Path) -> list[str]:
     baselines: dict[str, dict[str, Any]] = base_doc.get("baselines", {})
 
     actual_by_path: dict[str, dict[str, Any]] = {}
+    actual_by_name: dict[str, dict[str, Any]] = {}
     for line in run_jsonl.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         rec = json.loads(line)
-        actual_by_path[rec["jar_path"]] = rec
+        raw = rec["jar_path"]
+        actual_by_path[raw] = rec
+        actual_by_path[_resolve_portable_jar(raw)] = rec
+        actual_by_name[Path(raw).name] = rec
 
     regressions: list[str] = []
     for game_id, base in baselines.items():
-        act = actual_by_path.get(base["jar_path"])
+        base_jar = base["jar_path"]
+        act = (
+            actual_by_path.get(base_jar)
+            or actual_by_path.get(_resolve_portable_jar(base_jar))
+            or actual_by_name.get(Path(base_jar).name)
+        )
         if not act:
             regressions.append(f"{game_id}: missing from bench run")
             continue

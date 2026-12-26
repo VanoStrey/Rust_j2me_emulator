@@ -19,11 +19,12 @@ function runRustCliScenario(scenarioPath, outDir) {
   return new Promise((resolve, reject) => {
     const cmd = 'cargo';
     const args = ['run', '--release', '-p', 'j2me-cli', '--', '--scenario', scenarioPath, '--out-dir', outDir];
+    const cargoBin = process.env.CARGO_HOME ? `${process.env.CARGO_HOME}/bin:` : '';
     const proc = spawn(cmd, args, {
       cwd: path.resolve(__dirname, '../..'),
       env: {
         ...process.env,
-        PATH: `/Users/foolvan/AntigravityProfiles/1/.rustup/toolchains/stable-aarch64-apple-darwin/bin:${process.env.PATH}`
+        PATH: `${cargoBin}${process.env.PATH}`
       }
     });
 
@@ -120,21 +121,21 @@ export async function runDifferentialScenario(scenarioFile, freeRunner = null) {
         boundingBox: diffResult.boundingBox
       };
     } else {
-      // Standalone verification when reference capture is deferred
+      // No FreeJ2ME reference frame available — never fabricate synthetic 100% / 1.0 parity metrics
       comparison = {
         tick: snap.tick,
         metrics: {
-          exactPixelMatchPct: snap.non_black_pixels > 0 ? 100.0 : 0.0,
-          meanAbsoluteError: 0.0,
-          rootMeanSquareError: 0.0,
-          percentageChangedPixelsStrict: 0.0,
-          percentageChangedPixelsTolerant: 0.0,
-          structuralSimilarityIndex: 1.0
+          exactPixelMatchPct: null,
+          meanAbsoluteError: null,
+          rootMeanSquareError: null,
+          percentageChangedPixelsStrict: null,
+          percentageChangedPixelsTolerant: null,
+          structuralSimilarityIndex: null
         },
-        differingPixels: 0,
+        differingPixels: null,
         totalPixels: snap.width * snap.height,
-        primaryCategory: 'SELF_VERIFIED',
-        categoryExplanation: `Rust standalone frame published ${snap.non_black_pixels} non-black pixels.`,
+        primaryCategory: 'NO_REFERENCE',
+        categoryExplanation: `No FreeJ2ME reference frame available (Rust frame published ${snap.non_black_pixels} non-black pixels).`,
         diffPpmFile: null,
         boundingBox: null
       };

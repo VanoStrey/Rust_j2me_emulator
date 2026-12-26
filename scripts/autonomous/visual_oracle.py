@@ -3,7 +3,7 @@
 
 Two tiers of visual reference:
   1. Fast catalog reference: compares Rust-rendered PNG frames against
-     `/Users/foolvan/Desktop/j2me_market/catalog/covers/<slug>{,_gameplay}.png`
+     `$J2ME_MARKET_DIR/catalog/covers/<slug>{,_gameplay}.png`
      and `catalog/games/<slug>/screenshots/*.png` using:
        - aspect-ratio consistency
        - 16-bin per-channel RGB color histogram cosine similarity
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -156,7 +157,10 @@ def main() -> int:
     parser.add_argument("--jar", required=True, help="Path to target .jar file")
     parser.add_argument("--slug", required=True, help="Catalog slug for reference screenshot lookup")
     parser.add_argument("--cli", default="./target/release/j2me-cli", help="Path to j2me-cli binary")
-    parser.add_argument("--market-dir", default="/Users/foolvan/Desktop/j2me_market")
+    parser.add_argument(
+        "--market-dir",
+        default=os.environ.get("J2ME_MARKET_DIR", "../j2me_market"),
+    )
     parser.add_argument("--ticks", type=int, default=180)
     parser.add_argument("--freej2me", action="store_true", help="Also run local FreeJ2ME HeadlessRunner")
     parser.add_argument("--out-json", default=None)

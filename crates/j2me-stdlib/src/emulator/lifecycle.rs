@@ -144,19 +144,22 @@ impl J2meEmulator {
         if self.context.jar.is_some() {
             let strict_mode = self.context.strict_mode;
             let whitebox_enabled = self.context.whitebox.is_some();
+            let sound_enabled = self.context.sound_enabled;
+            let device_profile = self.device_profile;
             let target_fps = self.target_fps;
+            let rewind_enabled = self.rewind.enabled;
             let sample_rate = self.context.audio.sample_rate;
             let w = self.context.screen_width;
             let h = self.context.screen_height;
-            let jad = self.context.jad.take();
-            let prev_filename = self.context.jar_filename.take();
             *self = Self::new(w, h, sample_rate);
             self.set_strict_mode(strict_mode);
             self.set_whitebox_enabled(whitebox_enabled);
+            self.set_sound_enabled(sound_enabled);
+            self.set_device_profile(device_profile);
             self.set_target_fps(target_fps);
-            self.context.jad = jad;
-            self.context.jar_filename = prev_filename;
+            self.enable_rewind(rewind_enabled);
         }
+        self.context.clear_media_blob_cache();
 
         if let Some(f) = filename {
             self.context.jar_filename = Some(f.to_string());
@@ -365,9 +368,8 @@ impl J2meEmulator {
 
     /// Loads and parses an Application Descriptor (JAD) file.
     pub fn load_jad(&mut self, jad_bytes: &[u8]) {
-        if let Ok(text) = std::str::from_utf8(jad_bytes) {
-            self.load_jad_str(text);
-        }
+        let text = j2me_core::jar::jar_loader::decode_text_utf8_or_cp1251(jad_bytes);
+        self.load_jad_str(&text);
     }
 
     /// Loads and parses an Application Descriptor (JAD) string.
@@ -610,5 +612,74 @@ impl J2meEmulator {
 
     pub fn is_strict_mode(&self) -> bool {
         self.context.strict_mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulator::DeviceProfile;
+
+    #[test]
+    fn load_jad_decodes_cp1251_bytes() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        // "MIDlet-Name: Привет\n" in CP1251: П=0xCF, р=0xF0, и=0xE8, в=0xE2, е=0xE5, т=0xF2
+        let mut cp1251 = b"MIDlet-Name: ".to_vec();
+        cp1251.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, b'\n']);
+        emu.load_jad(&cp1251);
+        assert_eq!(emu.get_app_property("MIDlet-Name"), Some("Привет"));
+    }
+
+    #[test]
+    fn reload_jar_preserves_host_prefs_and_does_not_leak_jad_or_filename() {
+        let jar_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("web/bounce_tales.jar"));
+        let Some(path) = jar_path else { return };
+        let Ok(jar_bytes) = std::fs::read(&path) else {
+            return;
+        };
+
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        emu.set_sound_enabled(false);
+        emu.set_device_profile(DeviceProfile::MotorolaV3_176x220);
+        emu.enable_rewind(true);
+        emu.set_app_property("Leaked-Key", "old_game_val");
+        emu.load_jar_with_filename(&jar_bytes, Some("game1.jar"))
+            .expect("first load");
+        emu.rewind.keyframes.push_back((15, vec![1, 2, 3]));
+        emu.context
+            .cache_media_blob(42, std::sync::Arc::new(vec![9u8; 16]));
+
+        // Reload without passing filename or JAD
+        emu.load_jar_with_filename(&jar_bytes, None)
+            .expect("second load");
+
+        assert!(!emu.context.sound_enabled, "sound_enabled must be preserved");
+        assert_eq!(emu.device_profile, DeviceProfile::MotorolaV3_176x220);
+        assert_eq!(
+            emu.context.platform_name,
+            DeviceProfile::MotorolaV3_176x220.platform_name()
+        );
+        assert_eq!(emu.get_target_fps(), 25, "25 FPS must be preserved");
+        assert!(emu.rewind.enabled, "rewind.enabled must be preserved");
+        assert!(
+            emu.rewind.keyframes.is_empty(),
+            "rewind keyframes must be cleared on reload"
+        );
+        assert!(
+            emu.context.media_blob_cache.is_empty(),
+            "media_blob_cache must be cleared on reload"
+        );
+        assert_eq!(
+            emu.get_app_property("Leaked-Key"),
+            None,
+            "old JAD properties must not leak into new game"
+        );
+        assert_eq!(
+            emu.context.jar_filename, None,
+            "old jar_filename must not leak into new game"
+        );
     }
 }

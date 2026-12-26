@@ -2,9 +2,9 @@ import os
 import subprocess
 
 def main():
-    jar_path = "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar"
-    jad_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/heroes_lore.jad"
-    dump_dir = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/level_dump"
+    jar_path = "../j2me_market/roms/raw/heroes_lore.jar"
+    jad_path = "experiments/heroes_lore/heroes_lore.jad"
+    dump_dir = "experiments/heroes_lore/level_dump"
     os.makedirs(dump_dir, exist_ok=True)
 
     # 1. Splash at tick 200 -> press 53 (FIRE)
@@ -25,7 +25,7 @@ def main():
     # 7. Action: press and hold DOWN (key 56) from tick 1310 to 1420.
     # 8. At tick 1450: Action frame!
 
-    script_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/input_level.txt"
+    script_path = "experiments/heroes_lore/input_level.txt"
     lines = [
         # Title -> Char creation
         "200:KEY_PRESS:53",

@@ -16,7 +16,8 @@ use crate::threads::green_thread::{GreenThread, ThreadState};
 use std::sync::Arc;
 
 impl Interpreter {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(super) fn step_slow_instruction<O: ExecutionObserver, N: NativeCallHandler>(
         thread: &mut GreenThread,
         class_loader: &mut ClassLoader,
@@ -338,7 +339,7 @@ impl Interpreter {
                                 v[idx] = val as i8;
                             }
                             ArrayData::Boolean(v) => {
-                                v[idx] = val != 0;
+                                v[idx] = (val & 1) != 0;
                             }
                             ArrayData::Char(v) => {
                                 v[idx] = val as u16;

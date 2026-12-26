@@ -102,7 +102,6 @@ impl J2meEmulator {
         for (&parent_id, children) in &self.context.m3g_children {
             for &c in children {
                 native_edges.push((parent_id, c));
-                native_edges.push((c, parent_id));
             }
         }
         for (&p_id, &vc_id) in &self.context.player_volume_controls {
@@ -161,6 +160,9 @@ impl J2meEmulator {
             .m3g_transforms
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context
+            .m3g_transform_components
+            .retain(|id, _| self.heap.get(*id).is_some());
+        self.context
             .m3g_camera_projections
             .retain(|id, _| self.heap.get(*id).is_some());
         self.context.m3g_children.retain(|id, children| {
@@ -215,6 +217,14 @@ impl J2meEmulator {
         self.context
             .game_canvas_suppress_keys
             .retain(|id, _| self.heap.get(*id).is_some());
+        if let Some(id) = self.last_displayable {
+            if self.heap.get(id).is_none() {
+                self.last_displayable = None;
+            }
+        }
+        self.context
+            .call_serially_executed_this_tick
+            .retain(|id| self.heap.get(*id).is_some());
 
         let live_bytes = self.total_managed_bytes();
         self.next_gc_bytes = live_bytes
@@ -222,7 +232,143 @@ impl J2meEmulator {
             .max(DEFAULT_GC_BYTE_WATERMARK);
         let live_objs = self.heap.live_objects();
         self.next_gc_objects = live_objs.saturating_add(live_objs / 2).max(25_000);
+        self.last_periodic_gc_ms = self.scheduler.current_time_ms;
+
+        #[cfg(debug_assertions)]
+        {
+            if let Some(id) = self.context.current_displayable {
+                debug_assert!(
+                    self.heap.get(id).is_some(),
+                    "GC invariant violated: current_displayable {:?} points to freed slot",
+                    id
+                );
+            }
+            if let Some(id) = self.midlet_obj {
+                debug_assert!(
+                    self.heap.get(id).is_some(),
+                    "GC invariant violated: midlet_obj {:?} points to freed slot",
+                    id
+                );
+            }
+            if let Some(id) = self.last_displayable {
+                debug_assert!(
+                    self.heap.get(id).is_some(),
+                    "GC invariant violated: last_displayable {:?} points to freed slot",
+                    id
+                );
+            }
+            debug_assert!(self.context.images.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.graphics_contexts.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .dg_to_graphics
+                .iter()
+                .all(|(k, v)| self.heap.get(*k).is_some() && self.heap.get(*v).is_some()));
+            debug_assert!(self.context.lists.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.text_boxes.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.forms.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.string_items.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.tiled_layers.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.sprites.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.dates.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.layer_managers.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.m3g_transforms.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .m3g_transform_components
+                .keys()
+                .all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .m3g_camera_projections
+                .keys()
+                .all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.m3g_children.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.volume_controls.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .player_volume_controls
+                .iter()
+                .all(|(k, v)| self.heap.get(*k).is_some() && self.heap.get(*v).is_some()));
+            debug_assert!(self.context.players.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self.context.message_digests.keys().all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .displayable_commands
+                .keys()
+                .all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .game_canvas_suppress_keys
+                .keys()
+                .all(|id| self.heap.get(*id).is_some()));
+            debug_assert!(self
+                .context
+                .game_canvas_buffers
+                .keys()
+                .all(|id| self.heap.get(*id).is_some() || active_gc_targets.contains(id)));
+            debug_assert!(self
+                .context
+                .call_serially_executed_this_tick
+                .iter()
+                .all(|id| self.heap.get(*id).is_some()));
+        }
 
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::context::M3gTransformComponents;
+    use j2me_core::heap::value::JavaValue;
+    use j2me_core::vm::frame::Frame;
+    use std::sync::Arc;
+
+    #[test]
+    fn m3g_child_does_not_pin_parent_world_and_transform_components_are_swept() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let world = emu.heap.alloc_instance("javax/microedition/m3g/World");
+        let child = emu.heap.alloc_instance("javax/microedition/m3g/Mesh");
+        let dead_node = emu.heap.alloc_instance("javax/microedition/m3g/Node");
+
+        emu.context.m3g_children.insert(world, vec![child]);
+        emu.context
+            .m3g_transform_components
+            .insert(dead_node, M3gTransformComponents::default());
+        emu.context
+            .m3g_transform_components
+            .insert(child, M3gTransformComponents::default());
+
+        // Root ONLY child (NOT world) on a thread local
+        let mut frame = Frame::new(
+            "Test".into(),
+            "run".into(),
+            "()V".into(),
+            Arc::new(Vec::new()),
+            1,
+            1,
+            Vec::new(),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        frame.set_local(0, JavaValue::Object(Some(child)));
+        emu.scheduler.spawn("main", frame, None);
+
+        // Also seed dangling last_displayable & call_serially_executed_this_tick
+        emu.last_displayable = Some(dead_node);
+        emu.context.call_serially_executed_this_tick.insert(dead_node);
+
+        emu.force_gc();
+
+        assert!(
+            emu.heap.get(world).is_none(),
+            "Unreferenced parent World must NOT be pinned by child"
+        );
+        assert!(emu.heap.get(child).is_some(), "Rooted child must survive");
+        assert!(emu.context.m3g_transform_components.contains_key(&child));
+        assert!(!emu.context.m3g_transform_components.contains_key(&dead_node));
+        assert_eq!(emu.last_displayable, None);
+        assert!(emu.context.call_serially_executed_this_tick.is_empty());
     }
 }

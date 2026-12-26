@@ -40,13 +40,13 @@ impl ConstantPool {
         if reader.len() < 2 {
             return Err("Unexpected EOF reading constant pool count".to_string());
         }
-        let count = u16::from_be_bytes([reader[0], reader[1]]);
+        let count = u16::from_be_bytes([reader[0], reader[1]]) as usize;
         *reader = &reader[2..];
 
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::with_capacity(count.min(reader.len() / 3 + 1));
         entries.push(ConstantPoolEntry::Empty); // Entry 0 is unused in JVM spec
 
-        let mut i = 1;
+        let mut i: usize = 1;
         while i < count {
             if reader.is_empty() {
                 return Err("Unexpected EOF reading constant pool tag".to_string());
@@ -93,6 +93,12 @@ impl ConstantPool {
                 }
                 5 => {
                     // Long (takes 2 slots)
+                    if i + 1 >= count {
+                        return Err(
+                            "VerifyError: Long constant pool entry overflows constant_pool_count"
+                                .to_string(),
+                        );
+                    }
                     if reader.len() < 8 {
                         return Err("Unexpected EOF reading Long".to_string());
                     }
@@ -107,6 +113,12 @@ impl ConstantPool {
                 }
                 6 => {
                     // Double (takes 2 slots)
+                    if i + 1 >= count {
+                        return Err(
+                            "VerifyError: Double constant pool entry overflows constant_pool_count"
+                                .to_string(),
+                        );
+                    }
                     if reader.len() < 8 {
                         return Err("Unexpected EOF reading Double".to_string());
                     }
@@ -309,5 +321,41 @@ impl ConstantPool {
         char::decode_utf16(utf16)
             .map(|r| r.unwrap_or('\u{FFFD}'))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_long_and_double_at_last_constant_pool_slot() {
+        // count = 2 -> only slot 1 exists; Long/Double require slots 1 and 2
+        let mut long_bytes = Vec::new();
+        long_bytes.extend_from_slice(&2u16.to_be_bytes());
+        long_bytes.push(5); // Long tag
+        long_bytes.extend_from_slice(&42i64.to_be_bytes());
+        let mut r = long_bytes.as_slice();
+        let err = ConstantPool::parse(&mut r).expect_err("Long at last slot must fail");
+        assert!(err.contains("VerifyError"));
+
+        let mut double_bytes = Vec::new();
+        double_bytes.extend_from_slice(&2u16.to_be_bytes());
+        double_bytes.push(6); // Double tag
+        double_bytes.extend_from_slice(&3.5f64.to_bits().to_be_bytes());
+        let mut r2 = double_bytes.as_slice();
+        let err2 = ConstantPool::parse(&mut r2).expect_err("Double at last slot must fail");
+        assert!(err2.contains("VerifyError"));
+
+        // count = 3 -> slots 1 and 2 exist; Long succeeds and produces exactly 3 entries
+        let mut ok_bytes = Vec::new();
+        ok_bytes.extend_from_slice(&3u16.to_be_bytes());
+        ok_bytes.push(5);
+        ok_bytes.extend_from_slice(&123456789i64.to_be_bytes());
+        let mut r3 = ok_bytes.as_slice();
+        let cp = ConstantPool::parse(&mut r3).expect("Long with 2 available slots must succeed");
+        assert_eq!(cp.entries.len(), 3);
+        assert_eq!(cp.entries[1], ConstantPoolEntry::Long(123456789));
+        assert_eq!(cp.entries[2], ConstantPoolEntry::Empty);
     }
 }

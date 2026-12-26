@@ -12,9 +12,9 @@ def get_sha256(path):
     return h.hexdigest()
 
 def main():
-    jar_path = "/Users/foolvan/Desktop/j2me_market/roms/raw/heroes_lore.jar"
-    jad_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/heroes_lore.jad"
-    dump_dir = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/gameplay_dump"
+    jar_path = "../j2me_market/roms/raw/heroes_lore.jar"
+    jad_path = "experiments/heroes_lore/heroes_lore.jad"
+    dump_dir = "experiments/heroes_lore/gameplay_dump"
     os.makedirs(dump_dir, exist_ok=True)
 
     # Let's write an input script that:
@@ -30,7 +30,7 @@ def main():
     # 10. Action: hold DOWN (key 56 or key -2) from tick 1110 to 1180.
     # 11. Action frame at tick 1200.
 
-    script_path = "/Users/foolvan/Desktop/Rust_j2me_emulator/experiments/heroes_lore/gameplay_input.txt"
+    script_path = "experiments/heroes_lore/gameplay_input.txt"
     lines = [
         # Tick 200: Fire on Title
         "200:KEY_PRESS:53",
