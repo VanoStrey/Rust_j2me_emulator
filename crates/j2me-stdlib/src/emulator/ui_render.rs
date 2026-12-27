@@ -24,48 +24,158 @@ fn list_scroll_top(selected_index: i32, screen_height: i32, softkey_bar_height: 
 }
 
 impl J2meEmulator {
+    /// Returns `true` when `render_softkey_bar` actively draws a native MIDP softkey bar
+    /// for `disp_id` (and therefore intercepts taps along the bottom bar).
+    fn is_native_softkey_bar_visible(&self, disp_id: ObjectId, cls: &str) -> bool {
+        if self.context.screen_height <= self.context.softkey_bar_height() {
+            return false;
+        }
+        if self.context.command_menu_open {
+            return true;
+        }
+        let is_nokia_full = self
+            .class_loader
+            .is_instance_of(cls, "com/nokia/mid/ui/FullCanvas");
+        let (is_full_screen, has_listener_commands) = self
+            .context
+            .displayable_commands
+            .get(&disp_id)
+            .map(|e| (e.is_full_screen, !e.commands.is_empty() && e.listener.is_some()))
+            .unwrap_or((false, false));
+        if is_nokia_full || (is_full_screen && !has_listener_commands) {
+            return false;
+        }
+        let (soft1_cmd, soft2_cmd) = self.context.get_soft_commands(disp_id, &self.heap);
+        soft1_cmd.is_some() || soft2_cmd.is_some()
+    }
+
+    /// Returns `true` when the active LCDUI screen or `Canvas` handles pointer/touch events:
+    /// - native LCDUI is active (`command_menu_open`, `List`/`Form`/`Alert`/`TextBox`, or visible native softkey bar), OR
+    /// - active `Canvas` (including `GameCanvas` / Nokia `FullCanvas` inheritance via `class_loader.find_method`)
+    ///   overrides at least one of `pointerPressed(II)V`, `pointerReleased(II)V`, `pointerDragged(II)V`
+    ///   with a non-empty body (`instructions.len() > 1`).
+    ///
+    /// Returns `false` for keypad-only games where the frontend can safely map screen taps to softkeys/FIRE.
+    pub fn canvas_handles_pointer(&self) -> bool {
+        if self.context.command_menu_open {
+            return true;
+        }
+        let Some(disp_id) = self.context.current_displayable else {
+            return false;
+        };
+        if self.context.lists.contains_key(&disp_id)
+            || self.context.forms.contains_key(&disp_id)
+            || self.context.text_boxes.contains_key(&disp_id)
+        {
+            return true;
+        }
+        let Some(ObjectData::Instance(inst)) = self.heap.get(disp_id) else {
+            return false;
+        };
+        let cls = inst.class_name.as_str();
+        if matches!(
+            cls,
+            "javax/microedition/lcdui/List"
+                | "javax/microedition/lcdui/Form"
+                | "javax/microedition/lcdui/Alert"
+                | "javax/microedition/lcdui/TextBox"
+        ) || self
+            .class_loader
+            .is_instance_of(cls, "javax/microedition/lcdui/List")
+            || self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/Form")
+            || self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/Alert")
+            || self
+                .class_loader
+                .is_instance_of(cls, "javax/microedition/lcdui/TextBox")
+        {
+            return true;
+        }
+        if self.is_native_softkey_bar_visible(disp_id, cls) {
+            return true;
+        }
+        for method_name in ["pointerPressed", "pointerReleased", "pointerDragged"] {
+            if let Some(m) = self.class_loader.find_method(cls, method_name, "(II)V") {
+                if m.instructions.len() > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolves current live left/right softkey labels:
+    /// 1. Native MIDP `Command`s (or active system Command Menu `Select`/`Cancel`),
+    /// 2. Fallback to lightweight bottom-strip `drawString`/`drawSubstring`/`drawChars` capture,
+    /// 3. Empty string (frontend renders default `LS`/`RS`).
+    pub fn get_live_softkeys(&self) -> (String, String) {
+        if self.context.command_menu_open {
+            return ("Select".to_string(), "Cancel".to_string());
+        }
+
+        let mut native_left: Option<String> = None;
+        let mut native_right: Option<String> = None;
+
+        if let Some(disp_id) = self.context.current_displayable {
+            let command_label = |cmd: ObjectId| -> Option<String> {
+                let label = self.heap.get_field(cmd, "label");
+                if let Ok(Some(str_id)) = label.as_object() {
+                    self.heap
+                        .get_string_utf8(str_id)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            };
+
+            if self.context.has_command_menu(disp_id) {
+                native_left = Some("Menu".to_string());
+                native_right = self
+                    .context
+                    .get_menu_soft2_command(disp_id, &self.heap)
+                    .and_then(command_label);
+            } else {
+                let (soft1_cmd, soft2_cmd) = self.context.get_soft_commands(disp_id, &self.heap);
+                native_left = soft1_cmd.and_then(command_label);
+                native_right = soft2_cmd.and_then(command_label);
+            }
+        }
+
+        let (captured_left, captured_right) = self.context.live_captured_softkeys();
+        let left = native_left
+            .or_else(|| captured_left.map(str::to_string))
+            .unwrap_or_default();
+        let right = native_right
+            .or_else(|| captured_right.map(str::to_string))
+            .unwrap_or_default();
+        (left, right)
+    }
+
     /// Renders standard LCDUI softkey bar for non-FullCanvas displayables.
     pub fn render_softkey_bar(&mut self) {
+        self.context.commit_bottom_softkeys_on_frame_end();
+
         let disp_id = match self.context.current_displayable {
             Some(id) => id,
             None => return,
         };
 
-        // Check if FullCanvas or full screen mode
-        let (is_nokia_full, is_full_screen) =
-            if let Some(ObjectData::Instance(inst)) = self.heap.get(disp_id) {
-                let cls = inst.class_name.clone();
-                (
-                    self.class_loader
-                        .is_instance_of(&cls, "com/nokia/mid/ui/FullCanvas"),
-                    self.context
-                        .displayable_commands
-                        .get(&disp_id)
-                        .map(|e| e.is_full_screen)
-                        .unwrap_or(false),
-                )
-            } else {
-                return;
-            };
+        let cls = if let Some(ObjectData::Instance(inst)) = self.heap.get(disp_id) {
+            inst.class_name.clone()
+        } else {
+            return;
+        };
 
-        let has_listener_commands = self
-            .context
-            .displayable_commands
-            .get(&disp_id)
-            .map(|e| !e.commands.is_empty() && e.listener.is_some())
-            .unwrap_or(false);
-
-        if (is_nokia_full || (is_full_screen && !has_listener_commands))
-            && !self.context.command_menu_open
-        {
+        if !self.is_native_softkey_bar_visible(disp_id, &cls) {
             return;
         }
 
         let has_menu = self.context.has_command_menu(disp_id);
         let (soft1_cmd, soft2_cmd) = self.context.get_soft_commands(disp_id, &self.heap);
-        if !self.context.command_menu_open && soft1_cmd.is_none() && soft2_cmd.is_none() {
-            return;
-        }
 
         let w = self.context.screen_width as usize;
         let h = self.context.screen_height as usize;
@@ -889,6 +999,7 @@ impl J2meEmulator {
                             }
                             paint_frame.set_local(0, JavaValue::Object(Some(disp_id)));
                             paint_frame.set_local(1, JavaValue::Object(Some(g_id)));
+                            self.context.reset_bottom_softkeys();
                             self.context.paint_calls_count += 1;
                             self.context.repaints_this_tick += 1;
                             self.scheduler
@@ -1101,6 +1212,7 @@ impl J2meEmulator {
                                     .flatten()
                                 {
                                     self.context.current_displayable = Some(next_disp);
+                                    self.context.reset_bottom_softkeys();
                                     if let Some(wb) = self.context.whitebox.as_mut() {
                                         wb.clear_frame_texts();
                                     }
@@ -1444,5 +1556,327 @@ mod tests {
         emu.context.graphics.current_color = 0xFF12_3456;
         emu.render_form(form_id);
         assert_eq!(emu.context.graphics.current_color, 0xFF12_3456);
+    }
+
+    fn define_test_class(
+        emu: &mut J2meEmulator,
+        this_class: &str,
+        super_class: &str,
+        methods: Vec<(&str, &str, Vec<u8>)>,
+    ) {
+        use j2me_core::classfile::attributes::{AttributeInfo, CodeAttribute};
+        use j2me_core::classfile::class_file::{ClassFile, MethodInfo, ACC_PUBLIC};
+        use j2me_core::classfile::constant_pool::ConstantPool;
+
+        let method_infos = methods
+            .into_iter()
+            .map(|(name, desc, code)| MethodInfo {
+                access_flags: ACC_PUBLIC,
+                name: name.to_string(),
+                descriptor: desc.to_string(),
+                attributes: vec![AttributeInfo::Code(CodeAttribute {
+                    max_stack: 4,
+                    max_locals: 4,
+                    code,
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                })],
+            })
+            .collect();
+
+        emu.class_loader.define_class(ClassFile {
+            magic: 0xCAFEBABE,
+            minor_version: 0,
+            major_version: 47,
+            constant_pool: ConstantPool::default(),
+            access_flags: ACC_PUBLIC,
+            this_class: this_class.to_string(),
+            super_class: Some(super_class.to_string()),
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: method_infos,
+            attributes: Vec::new(),
+        });
+    }
+
+    fn alloc_command(emu: &mut J2meEmulator, label: &str, cmd_type: i32, priority: i32) -> ObjectId {
+        let cmd = emu.heap.alloc_instance("javax/microedition/lcdui/Command");
+        let label_id = emu.heap.alloc_string(label);
+        emu.heap
+            .set_field(cmd, "label", JavaValue::Object(Some(label_id)));
+        emu.heap
+            .set_field(cmd, "commandType", JavaValue::Int(cmd_type));
+        emu.heap.set_field(cmd, "priority", JavaValue::Int(priority));
+        cmd
+    }
+
+    #[test]
+    fn canvas_handles_pointer_detects_fullcanvas_and_gamecanvas_inheritance() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        // No displayable active -> false
+        assert!(!emu.canvas_handles_pointer());
+
+        // (a1) Base FullCanvas subclass with non-empty pointerPressed (iload_1; pop; return)
+        define_test_class(
+            &mut emu,
+            "game/BaseFull",
+            "com/nokia/mid/ui/FullCanvas",
+            vec![("pointerPressed", "(II)V", vec![0x1B, 0x57, 0xB1])],
+        );
+        // Derived class inherits pointerPressed without overriding it
+        define_test_class(&mut emu, "game/ChildFull", "game/BaseFull", vec![]);
+        let full_id = emu.heap.alloc_instance("game/ChildFull");
+        emu.context.current_displayable = Some(full_id);
+        assert!(
+            emu.canvas_handles_pointer(),
+            "inherited non-empty FullCanvas.pointerPressed must return true"
+        );
+
+        // (a2) GameCanvas subclass with non-empty pointerReleased
+        define_test_class(
+            &mut emu,
+            "game/TouchGameCanvas",
+            "javax/microedition/lcdui/game/GameCanvas",
+            vec![("pointerReleased", "(II)V", vec![0x1C, 0x57, 0xB1])],
+        );
+        let gc_id = emu.heap.alloc_instance("game/TouchGameCanvas");
+        emu.context.current_displayable = Some(gc_id);
+        assert!(
+            emu.canvas_handles_pointer(),
+            "non-empty GameCanvas.pointerReleased must return true"
+        );
+
+        // (a3) Canvas subclass with non-empty pointerDragged
+        define_test_class(
+            &mut emu,
+            "game/DragCanvas",
+            "javax/microedition/lcdui/Canvas",
+            vec![("pointerDragged", "(II)V", vec![0x1B, 0x57, 0xB1])],
+        );
+        let drag_id = emu.heap.alloc_instance("game/DragCanvas");
+        emu.context.current_displayable = Some(drag_id);
+        assert!(
+            emu.canvas_handles_pointer(),
+            "non-empty Canvas.pointerDragged must return true"
+        );
+    }
+
+    #[test]
+    fn canvas_handles_pointer_returns_false_for_empty_stub_and_keypad_canvas() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+
+        // Empty stub `{}` compiles to a single `return` (0xB1) opcode -> instructions.len() == 1
+        define_test_class(
+            &mut emu,
+            "game/StubFullCanvas",
+            "com/nokia/mid/ui/FullCanvas",
+            vec![
+                ("pointerPressed", "(II)V", vec![0xB1]),
+                ("pointerReleased", "(II)V", vec![0xB1]),
+                ("pointerDragged", "(II)V", vec![0xB1]),
+            ],
+        );
+        let stub_id = emu.heap.alloc_instance("game/StubFullCanvas");
+        emu.context.current_displayable = Some(stub_id);
+        assert!(
+            !emu.canvas_handles_pointer(),
+            "empty pointer stubs (instructions.len() == 1) must return false"
+        );
+
+        // Keypad-only Canvas with no pointer overrides and no native softkey bar -> false
+        define_test_class(
+            &mut emu,
+            "game/KeypadCanvas",
+            "javax/microedition/lcdui/Canvas",
+            vec![("keyPressed", "(I)V", vec![0x1B, 0x57, 0xB1])],
+        );
+        let keypad_id = emu.heap.alloc_instance("game/KeypadCanvas");
+        emu.context.current_displayable = Some(keypad_id);
+        assert!(!emu.canvas_handles_pointer());
+    }
+
+    #[test]
+    fn canvas_handles_pointer_returns_true_for_native_lcdui_widgets_menu_and_softkey_bar() {
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+
+        // Native List -> true
+        let list_id = emu.heap.alloc_instance("javax/microedition/lcdui/List");
+        emu.context.lists.insert(list_id, ListState::default());
+        emu.context.current_displayable = Some(list_id);
+        assert!(emu.canvas_handles_pointer());
+
+        // Native Form -> true
+        let form_id = emu.heap.alloc_instance("javax/microedition/lcdui/Form");
+        emu.context.current_displayable = Some(form_id);
+        assert!(emu.canvas_handles_pointer());
+
+        // Native Alert -> true
+        let alert_id = emu.heap.alloc_instance("javax/microedition/lcdui/Alert");
+        emu.context.current_displayable = Some(alert_id);
+        assert!(emu.canvas_handles_pointer());
+
+        // Native TextBox -> true
+        let tb_id = emu.heap.alloc_instance("javax/microedition/lcdui/TextBox");
+        emu.context.current_displayable = Some(tb_id);
+        assert!(emu.canvas_handles_pointer());
+
+        // Keypad Canvas with command_menu_open -> true
+        let canvas_id = emu.heap.alloc_instance("javax/microedition/lcdui/Canvas");
+        emu.context.current_displayable = Some(canvas_id);
+        assert!(!emu.canvas_handles_pointer());
+        emu.context.command_menu_open = true;
+        assert!(emu.canvas_handles_pointer());
+        emu.context.command_menu_open = false;
+        assert!(!emu.canvas_handles_pointer());
+
+        // Keypad non-fullscreen Canvas with native MIDP Command (softkey bar visible) -> true
+        let ok_cmd = alloc_command(&mut emu, "OK", 4, 1);
+        emu.context.add_command(canvas_id, ok_cmd, &emu.heap);
+        assert!(emu.canvas_handles_pointer());
+    }
+
+    #[test]
+    fn live_softkeys_cascade_midp_command_and_bottom_strip_capture_filtering_numbers() {
+        use crate::bridge::context::GraphicsTarget;
+        use crate::bridge::native_bridge::NativeBridge;
+        use crate::midp::lcdui::graphics::RIGHT;
+        use j2me_core::heap::object::ArrayData;
+
+        let mut emu = J2meEmulator::new(240, 320, 44100);
+        let full_id = emu.heap.alloc_instance("com/nokia/mid/ui/FullCanvas");
+        emu.context.current_displayable = Some(full_id);
+        assert_eq!(emu.get_live_softkeys(), ("".to_string(), "".to_string()));
+
+        let g_id = emu.heap.alloc_instance("javax/microedition/lcdui/Graphics");
+        emu.context
+            .get_or_create_graphics(g_id, GraphicsTarget::Display);
+
+        let draw_str = |emu: &mut J2meEmulator, s: &str, x: i32, y: i32, anchor: i32| {
+            let sid = emu.heap.alloc_string(s);
+            let res = NativeBridge::dispatch(
+                "javax/microedition/lcdui/Graphics",
+                "drawString",
+                "(Ljava/lang/String;III)V",
+                Some(g_id),
+                &[
+                    JavaValue::Object(Some(sid)),
+                    JavaValue::Int(x),
+                    JavaValue::Int(y),
+                    JavaValue::Int(anchor),
+                ],
+                &mut emu.heap,
+                &mut emu.class_loader,
+                &mut emu.scheduler,
+                &mut emu.context,
+                0,
+            );
+            assert!(res.is_ok());
+        };
+
+        // Mid-screen text is ignored
+        draw_str(&mut emu, "Title", 10, 100, 0);
+        assert_eq!(emu.get_live_softkeys(), ("".to_string(), "".to_string()));
+
+        // Numeric / timer / score HUD text in bottom strip MUST be ignored
+        draw_str(&mut emu, "00:45", 8, 300, 0);
+        draw_str(&mut emu, "1200", 232, 300, RIGHT);
+        draw_str(&mut emu, "99/100", 6, 305, 0);
+        draw_str(&mut emu, "+50%", 230, 305, RIGHT);
+        assert_eq!(emu.get_live_softkeys(), ("".to_string(), "".to_string()));
+
+        // Overlong (>12 chars) bottom-strip text is ignored
+        draw_str(&mut emu, "Press Fire To Start", 4, 305, 0);
+        assert_eq!(emu.get_live_softkeys(), ("".to_string(), "".to_string()));
+
+        // Valid bottom-strip drawString (left & right with RIGHT anchor)
+        draw_str(&mut emu, " Play ", 6, 304, 0);
+        draw_str(&mut emu, "Exit", 236, 304, RIGHT);
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("Play".to_string(), "Exit".to_string())
+        );
+
+        // drawSubstring and drawChars also update bottom-strip capture
+        let full_str = emu.heap.alloc_string("XXMenuYY");
+        assert!(NativeBridge::dispatch(
+            "javax/microedition/lcdui/Graphics",
+            "drawSubstring",
+            "(Ljava/lang/String;IIIII)V",
+            Some(g_id),
+            &[
+                JavaValue::Object(Some(full_str)),
+                JavaValue::Int(2),
+                JavaValue::Int(4),
+                JavaValue::Int(8),
+                JavaValue::Int(305),
+                JavaValue::Int(0),
+            ],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .is_ok());
+        let chars: Vec<u16> = "Back".encode_utf16().collect();
+        let char_arr = emu.heap.alloc_array(ArrayData::Char(chars));
+        assert!(NativeBridge::dispatch(
+            "javax/microedition/lcdui/Graphics",
+            "drawChars",
+            "([CIIIII)V",
+            Some(g_id),
+            &[
+                JavaValue::Object(Some(char_arr)),
+                JavaValue::Int(0),
+                JavaValue::Int(4),
+                JavaValue::Int(200),
+                JavaValue::Int(305),
+                JavaValue::Int(0),
+            ],
+            &mut emu.heap,
+            &mut emu.class_loader,
+            &mut emu.scheduler,
+            &mut emu.context,
+            0,
+        )
+        .is_ok());
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("Menu".to_string(), "Back".to_string())
+        );
+
+        // Priority (1): Native MIDP Command overrides bottom-strip capture
+        let ok_cmd = alloc_command(&mut emu, "OK", 4, 1); // Command.OK -> Soft1
+        let quit_cmd = alloc_command(&mut emu, "Quit", 6, 1); // Command.EXIT -> Soft2
+        emu.context.add_command(full_id, ok_cmd, &emu.heap);
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("OK".to_string(), "Back".to_string())
+        );
+        emu.context.add_command(full_id, quit_cmd, &emu.heap);
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("OK".to_string(), "Quit".to_string())
+        );
+
+        // Active system Command Menu reports Select / Cancel
+        emu.context.command_menu_open = true;
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("Select".to_string(), "Cancel".to_string())
+        );
+        emu.context.command_menu_open = false;
+
+        // Frame flush without new softkey text clears stale bottom-strip labels
+        emu.context.displayable_commands.remove(&full_id);
+        emu.context.paint_calls_count += 1;
+        emu.render_softkey_bar(); // commits Frame 1 ("Menu", "Back")
+        assert_eq!(
+            emu.get_live_softkeys(),
+            ("Menu".to_string(), "Back".to_string())
+        );
+        emu.context.paint_calls_count += 1;
+        emu.render_softkey_bar(); // Frame 2 had no bottom-strip text -> cleared
+        assert_eq!(emu.get_live_softkeys(), ("".to_string(), "".to_string()));
     }
 }

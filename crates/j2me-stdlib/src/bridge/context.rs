@@ -173,6 +173,12 @@ pub struct VmContext {
     pub next_player_id: i32,
     pub sound_enabled: bool,
     pub track_native_telemetry: bool,
+    pub bottom_left_softkey: Option<String>,
+    pub bottom_right_softkey: Option<String>,
+    bottom_softkey_capture_displayable: Option<ObjectId>,
+    bottom_softkey_dirty_since_flush: bool,
+    bottom_softkey_committed: bool,
+    bottom_softkey_last_paint_count: u64,
     pub whitebox: Option<Box<crate::bridge::whitebox::WhiteBoxState>>,
 }
 
@@ -558,6 +564,12 @@ impl VmContext {
             next_player_id: 1,
             sound_enabled: true,
             track_native_telemetry: !cfg!(target_arch = "wasm32"),
+            bottom_left_softkey: None,
+            bottom_right_softkey: None,
+            bottom_softkey_capture_displayable: None,
+            bottom_softkey_dirty_since_flush: false,
+            bottom_softkey_committed: false,
+            bottom_softkey_last_paint_count: 0,
             whitebox: None,
         };
         ctx.render_standby();
@@ -734,6 +746,128 @@ impl VmContext {
                 graphics: Graphics::new(w, h),
                 target,
             })
+    }
+
+    /// Resets lightweight bottom-strip softkey captures at the start of a new paint/screen cycle.
+    #[inline]
+    pub fn reset_bottom_softkeys(&mut self) {
+        self.bottom_left_softkey = None;
+        self.bottom_right_softkey = None;
+        self.bottom_softkey_capture_displayable = self.current_displayable;
+        self.bottom_softkey_dirty_since_flush = false;
+        self.bottom_softkey_committed = false;
+    }
+
+    /// Synchronizes bottom-strip softkey capture state across flushed frames (including `GameCanvas.flushGraphics`)
+    /// and displayable switches without `WhiteBoxObserver` overhead.
+    #[inline]
+    pub fn commit_bottom_softkeys_on_frame_end(&mut self) {
+        if self.bottom_softkey_capture_displayable.is_some()
+            && self.bottom_softkey_capture_displayable != self.current_displayable
+        {
+            self.reset_bottom_softkeys();
+            self.bottom_softkey_last_paint_count = self.paint_calls_count;
+            return;
+        }
+        if self.paint_calls_count != self.bottom_softkey_last_paint_count {
+            if !self.bottom_softkey_dirty_since_flush {
+                self.bottom_left_softkey = None;
+                self.bottom_right_softkey = None;
+                self.bottom_softkey_committed = false;
+            } else {
+                self.bottom_softkey_dirty_since_flush = false;
+                self.bottom_softkey_committed = true;
+            }
+            self.bottom_softkey_last_paint_count = self.paint_calls_count;
+        }
+    }
+
+    /// Returns captured `(left, right)` bottom-strip softkey labels if they belong to the active displayable.
+    #[inline]
+    pub fn live_captured_softkeys(&self) -> (Option<&str>, Option<&str>) {
+        if self.bottom_softkey_capture_displayable.is_some()
+            && self.bottom_softkey_capture_displayable != self.current_displayable
+        {
+            return (None, None);
+        }
+        (
+            self.bottom_left_softkey.as_deref(),
+            self.bottom_right_softkey.as_deref(),
+        )
+    }
+
+    /// Lightweight bottom-strip softkey label capture invoked from `Graphics.drawString`/`drawSubstring`/`drawChars`.
+    /// Zero allocations on non-bottom-strip or filtered text.
+    #[inline]
+    pub fn capture_bottom_softkey(
+        &mut self,
+        text: &str,
+        abs_x: i32,
+        abs_y: i32,
+        anchor: i32,
+        target: GraphicsTarget,
+    ) {
+        let sw = self.screen_width as i32;
+        let sh = self.screen_height as i32;
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let strip_h = 28u32.max(self.screen_height / 8);
+        let min_y = self.screen_height.saturating_sub(strip_h) as i32;
+        if abs_y < min_y || abs_y > sh + 4 {
+            return;
+        }
+        match target {
+            GraphicsTarget::Display | GraphicsTarget::GameCanvas(_) => {}
+            GraphicsTarget::Image(img_id) => {
+                let is_backbuffer = self.images.get(&img_id).is_some_and(|img| {
+                    img.width as u32 >= self.screen_width.saturating_sub(8)
+                        && img.height as u32 >= self.screen_height.saturating_sub(strip_h)
+                });
+                if !is_backbuffer {
+                    return;
+                }
+            }
+        }
+        let is_right_anchor = (anchor & crate::midp::lcdui::graphics::RIGHT) != 0;
+        let is_left_slot = if is_right_anchor && abs_x >= sw / 3 && abs_x <= sw + 4 {
+            false
+        } else if !is_right_anchor && abs_x >= -4 && abs_x < sw / 3 {
+            true
+        } else if abs_x > (sw * 2) / 3 && abs_x <= sw + 4 {
+            false
+        } else {
+            return;
+        };
+
+        let trimmed = text.trim();
+        let char_len = trimmed.chars().count();
+        if !(1..=12).contains(&char_len) || trimmed.chars().any(|c| c.is_control()) {
+            return;
+        }
+        if trimmed.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, ':' | '.' | '/' | '-' | '+' | '%' | ' ')
+        }) {
+            return;
+        }
+
+        let disp_changed = self.bottom_softkey_capture_displayable.is_some()
+            && self.bottom_softkey_capture_displayable != self.current_displayable;
+        if disp_changed || self.bottom_softkey_committed {
+            self.bottom_left_softkey = None;
+            self.bottom_right_softkey = None;
+            self.bottom_softkey_committed = false;
+        }
+        self.bottom_softkey_capture_displayable = self.current_displayable;
+        self.bottom_softkey_dirty_since_flush = true;
+        let slot = if is_left_slot {
+            &mut self.bottom_left_softkey
+        } else {
+            &mut self.bottom_right_softkey
+        };
+        if slot.as_deref() != Some(trimmed) {
+            *slot = Some(trimmed.to_string());
+        }
     }
 
     pub fn render_standby(&mut self) {

@@ -1991,11 +1991,14 @@ impl NativeBridge {
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &s, x, y, anchor);
                             });
+                            let abs_x = x + g_copy.trans_x;
+                            let abs_y = y + g_copy.trans_y;
+                            context.capture_bottom_softkey(&s, abs_x, abs_y, anchor, target);
                             if let Some(wb) = context.whitebox.as_mut() {
                                 wb.record_text(
                                     s,
-                                    x + g_copy.trans_x,
-                                    y + g_copy.trans_y,
+                                    abs_x,
+                                    abs_y,
                                     anchor,
                                     graphics_target_name(target),
                                 );
@@ -2024,11 +2027,14 @@ impl NativeBridge {
                             with_graphics_target_mut(context, target, |buf| {
                                 g_copy.draw_string(buf, &sub, x, y, anchor);
                             });
+                            let abs_x = x + g_copy.trans_x;
+                            let abs_y = y + g_copy.trans_y;
+                            context.capture_bottom_softkey(&sub, abs_x, abs_y, anchor, target);
                             if let Some(wb) = context.whitebox.as_mut() {
                                 wb.record_text(
                                     sub,
-                                    x + g_copy.trans_x,
-                                    y + g_copy.trans_y,
+                                    abs_x,
+                                    abs_y,
                                     anchor,
                                     graphics_target_name(target),
                                 );
@@ -2088,11 +2094,14 @@ impl NativeBridge {
                                 with_graphics_target_mut(context, target, |buf| {
                                     g_copy.draw_string(buf, &s, x, y, anchor);
                                 });
+                                let abs_x = x + g_copy.trans_x;
+                                let abs_y = y + g_copy.trans_y;
+                                context.capture_bottom_softkey(&s, abs_x, abs_y, anchor, target);
                                 if let Some(wb) = context.whitebox.as_mut() {
                                     wb.record_text(
                                         s,
-                                        x + g_copy.trans_x,
-                                        y + g_copy.trans_y,
+                                        abs_x,
+                                        abs_y,
                                         anchor,
                                         graphics_target_name(target),
                                     );

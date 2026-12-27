@@ -18,6 +18,7 @@ struct WasmState {
     parity_state_buffer: Vec<u8>,
     auto_healing_sig_buffer: Vec<u8>,
     observability_buffer: Vec<u8>,
+    softkey_state_buffer: Vec<u8>,
     jit_wasm_buffer: Vec<u8>,
     allocations: HashMap<usize, usize>,
 }
@@ -159,6 +160,7 @@ pub extern "C" fn emu_init(width: u32, height: u32, sample_rate: u32) {
         let mut st = s.borrow_mut();
         st.rms_export_buffer.clear();
         st.savestate_export_buffer.clear();
+        st.softkey_state_buffer.clear();
         st.jit_wasm_buffer.clear();
         st.emulator = Some(J2meEmulator::new(width, height, sample_rate));
     });
@@ -655,6 +657,7 @@ pub extern "C" fn emu_destroy() {
         st.parity_state_buffer = Vec::new();
         st.auto_healing_sig_buffer = Vec::new();
         st.observability_buffer = Vec::new();
+        st.softkey_state_buffer = Vec::new();
         st.jit_wasm_buffer.clear();
         st.jit_wasm_buffer.shrink_to_fit();
     });
@@ -1156,6 +1159,52 @@ pub extern "C" fn emu_get_observability_report_len() -> usize {
     STATE.with(|s| s.borrow().observability_buffer.len())
 }
 
+/// Query whether the active LCDUI screen/Canvas handles pointer events (`1` = true, `0` = false/uninitialized)
+#[no_mangle]
+pub extern "C" fn emu_canvas_handles_pointer() -> i32 {
+    STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(ref emu) = st.emulator {
+            if emu.canvas_handles_pointer() {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    })
+}
+
+/// Serialize current live softkey labels `{"left":"...","right":"..."}` to internal buffer and return pointer
+#[no_mangle]
+pub extern "C" fn emu_get_softkey_state_ptr() -> *const u8 {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let json_opt = st.emulator.as_ref().map(|emu| {
+            let (left, right) = emu.get_live_softkeys();
+            format!(
+                "{{\"left\":{},\"right\":{}}}",
+                json_str(&left),
+                json_str(&right)
+            )
+        });
+        if let Some(json) = json_opt {
+            st.softkey_state_buffer = json.into_bytes();
+            st.softkey_state_buffer.as_ptr()
+        } else {
+            st.softkey_state_buffer.clear();
+            std::ptr::null()
+        }
+    })
+}
+
+/// Length in bytes of JSON softkey state buffer returned by `emu_get_softkey_state_ptr`
+#[no_mangle]
+pub extern "C" fn emu_get_softkey_state_len() -> usize {
+    STATE.with(|s| s.borrow().softkey_state_buffer.len())
+}
+
 fn detect_jar_profile_impl(bytes: &[u8]) -> String {
     let jar = match j2me_core::jar::JarArchive::parse(bytes) {
         Ok(j) => j,
@@ -1501,5 +1550,57 @@ mod tests {
         assert_eq!(ss_after_rms, ss_snapshot.as_slice());
 
         emu_destroy();
+    }
+
+    #[test]
+    fn test_wasm_abi_canvas_handles_pointer_and_softkey_state_json() {
+        emu_destroy();
+        // Uninitialized state returns 0 / null / 0
+        assert_eq!(emu_canvas_handles_pointer(), 0);
+        assert!(emu_get_softkey_state_ptr().is_null());
+        assert_eq!(emu_get_softkey_state_len(), 0);
+
+        emu_init(240, 320, 44100);
+        assert_eq!(emu_canvas_handles_pointer(), 0);
+
+        let ptr = emu_get_softkey_state_ptr();
+        let len = emu_get_softkey_state_len();
+        assert!(!ptr.is_null());
+        let json = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+        assert_eq!(json, "{\"left\":\"\",\"right\":\"\"}");
+
+        // Verify JSON escaping for quotes and backslashes + command_menu_open pointer detection
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let emu = st.emulator.as_mut().unwrap();
+            let canvas = emu.heap.alloc_instance("com/nokia/mid/ui/FullCanvas");
+            emu.context.current_displayable = Some(canvas);
+            emu.context.bottom_left_softkey = Some("Go \"1\"".to_string());
+            emu.context.bottom_right_softkey = Some("Back\\X".to_string());
+        });
+        assert_eq!(emu_canvas_handles_pointer(), 0);
+
+        let ptr = emu_get_softkey_state_ptr();
+        let len = emu_get_softkey_state_len();
+        assert!(!ptr.is_null());
+        let raw = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["left"], "Go \"1\"");
+        assert_eq!(parsed["right"], "Back\\X");
+
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.emulator.as_mut().unwrap().context.command_menu_open = true;
+        });
+        assert_eq!(emu_canvas_handles_pointer(), 1);
+        let ptr = emu_get_softkey_state_ptr();
+        let len = emu_get_softkey_state_len();
+        let raw = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+        assert_eq!(raw, "{\"left\":\"Select\",\"right\":\"Cancel\"}");
+
+        emu_destroy();
+        assert_eq!(emu_canvas_handles_pointer(), 0);
+        assert!(emu_get_softkey_state_ptr().is_null());
+        assert_eq!(emu_get_softkey_state_len(), 0);
     }
 }
