@@ -2074,7 +2074,7 @@ impl NativeBridge {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dump_tone_wav_if_enabled(dec: &crate::media::wav::WavDecoder, seq_bytes: &[i8]) {
-    let dir = match std::env::var("RETROJAR_DUMP_TONE_DIR") {
+    let dir = match std::env::var("J2MEKIOSK_DUMP_TONE_DIR") {
         Ok(d) if !d.is_empty() => d,
         _ => return,
     };
